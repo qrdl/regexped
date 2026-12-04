@@ -32,7 +32,7 @@ Every export signals failure with a negative value, and the values are disjoint 
 | value | name | meaning |
 |---|---|---|
 | `-1` | `NoMatch` | the input does not match — an ordinary, reliable answer |
-| `-2` | `BTStackOverflow` | the Backtracking engine could not get the memory the search needed; whether the input matches is **unknown** |
+| `-2` | `BTStackOverflow` | the search could not get the memory it needed — every stub reports it as its OUT OF MEMORY error; whether the input matches is **unknown** |
 
 The same two values apply to the `i64` find exports, sign-extended (`i64.const -1` / `-2`). No legitimate packed `(start << 32 | end)` result can be confused with either, because `start` is a non-negative `i32` so bit 63 is always clear.
 
@@ -274,6 +274,63 @@ For standalone use (JS/TS/browser), the compiled WASM is used directly with no m
 
 ---
 
+## Streams
+
+> **STABILITY: the raw ABI may change without notice.** Everything in this
+> document below the generated stubs — export signatures, descriptors, state
+> blocks, sentinels — is regexped's internal ABI. A caller may use it, but
+> nothing guarantees it will not break in a following version: the generated
+> stubs and the Component Model interface are the stable APIs.
+
+A [streaming](streaming.md) entry exports, per streamable export `<f>`, a set of
+STREAM functions instead of the whole-input one. Every call takes `a`, the
+address of the stream's STATE BLOCK, which the CALLER holds — in memory 0 in
+every build (the host's in an embedded one). The module stores positions and
+offsets in it, never an address, so the block may move between calls; and the
+module allocates nothing for a stream. Its address is not checked: a block
+handed over must be the one `open` initialised. Sizes come from the compile
+(`compile.StreamSize`, which the stub generators read): the state block, the
+answer area, a find stream's results per call, its smallest input buffer
+(K + 4) and its largest notes buffer.
+
+**One-shot** — `match_func`, and a set's `scan_any`, `scan_all`, `match_any`,
+`match_all` — scans each chunk where it is:
+
+| Export | Signature | |
+|---|---|---|
+| `<f>_open` | `(a, a_size) -> i32` | 0, or −8 for a block smaller than the module needs |
+| `<f>_push` | `(a, ptr, len, out) -> i64` | scans `len` bytes at `ptr` in place; HIGH 32 bits the status — 0, −1 COMPLETE (not an error), < 0 an error — LOW 32 bits the answers written to `out` |
+| `<f>_finish` | `(a, out) -> i64` | the same i64: the answers that needed the end |
+| `<f>_rebase` | `(a, y) -> i32` | `match_func` only: the next byte pushed is position y |
+
+`out` holds one answer: the input's end (u32), an id, or for `scan_all` /
+`match_all` the ids newly found in the `_all` form (a bitmask up to 64 ids,
+else a bitmap of `ID_SPACE` bits), cleared by every call that writes it.
+
+**Find** — `find_func`, a set's `find` — reads an input buffer I the CALLER
+owns, and tells the module what it did to it:
+
+| Export | Signature | |
+|---|---|---|
+| `<f>_open` | `(a, a_size) -> i32` | 0, or −8 |
+| `<f>_discardable` | `(a) -> i32` | the bytes at I's start the module does not need any more |
+| `<f>_push` | `(a, dropped, written) -> i32` | the caller dropped `dropped` bytes from I's start (moving the rest to the front) and appended `written`; 0, −1 COMPLETE, or an error |
+| `<f>_next` | `(a, i, n, n_size, out, cap) -> i32` | reads I at `i`: n ≥ 1 results written to `out` (8 bytes each, start and end; 12 for a set, id first), 0 NEED INPUT with the keep count (u32) in `out`, `0x40000000` DONE, `0x40000001` WANT NOTES with the size wanted (u32) in `out`, < 0 an error |
+| `<f>_finish` | `(a) -> i32` | the end of the input |
+| `<f>_rebase` | `(a, y) -> i32` | the next byte pushed is position y |
+
+The caller's push is four steps: ask `_discardable`; when the chunk does not
+fit at I's end, drop those bytes and move the rest to the front; grow I when it
+still does not fit, under `max_input_buffer`; copy, then call `_push`. On WANT
+NOTES it allocates (or grows, keeping the old records at their offsets) a notes
+buffer N of the size asked, any contents — the module clears what it uses — and
+calls `_next` again with it; N is never freed while the stream lives. Errors:
+−12 stream finished, −13 below floor, −14 position overflow, −15
+unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal);
+a find stream answers −2 from no call of its own — out of memory is the
+caller's, when it cannot grow I or N. `internal/streamstub` is the harnesses'
+copy of exactly what a stub does.
+
 ## Component Model exports
 
 Everything above describes `wasm_format: module`, and is unchanged by the
@@ -370,7 +427,7 @@ element option<tuple<u32,u32>>                           size 12, align 4
 ```
 
 The `-1`, `-2`, `-4` and `-6` sentinels are translated here: `-1` becomes
-`ok(none)`, `-2` becomes `err(backtrack-overflow)`, and `-4` and `-6` — which
+`ok(none)`, `-2` becomes `err(out-of-memory)`, and `-4` and `-6` — which
 only a set `find` returns — become `err(malformed-cache)` and `err(out-of-order)`; `-7`, the set `find` asking
 for its answer cache's region, never reaches the consumer: `next` answers it and calls again. A group is unset iff its
 START slot is negative, which is the same test the generated stubs apply, so all
@@ -407,6 +464,9 @@ because its blocks come back from the free lists.
 See [component.md](component.md) for the user-facing contract.
 
 ## Memory layout
+
+[memory.md](memory.md) compares the three output kinds — what each holds,
+allocates and copies — for the whole-input API and for streams.
 
 ### Embedded (Rust/Go via wasm-merge)
 

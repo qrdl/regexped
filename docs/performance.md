@@ -62,6 +62,25 @@ instructions executed the same averages are 5.5× and 10.6×.
 | Which `[a-z]{n}[0-9]{m}` tokens appear? (32 patterns, 100 KB, dense) | `scan_all` | regex-automata | 10× | 4.5× |
 | Is a 100 KB input one of 4–32 formats? (rejected within a few bytes) | `match_any`, `match_all` | regex-automata | 3.6–142× | too short to time |
 
+**Streams** — what reading the input in chunks costs against regexped's own
+whole-input exports, in instructions executed (the comparison with `regex` is
+the whole-input rows above). A pattern's find stream at 4 KB chunks against
+its whole-input find drive, over perftest's 39 find inputs (`make -C
+tools/perftest stream-column`, measured 2026-12-03); a set's streams against
+the same set's whole-input exports (`perftest -stream-fuel-sets`):
+
+| Stream | Against | Instructions executed, stream ÷ whole-input |
+|---|---|---|
+| `find_func`, 4 KB chunks | the whole-input `find` drive | p50 1.10×; 0.54× to 24.7× |
+| set `find` (log levels, secrets, prefixed tokens) | the set's `find` | 1.27× to 3.2× |
+| set `scan_all` | the set's `scan_all` | 1.1× to 2.9× |
+
+The streams that cost most are finds whose whole-input body jumps with a SIMD
+scan to a literal in the MIDDLE of the pattern (a URL's `://`, an e-mail
+domain's `@`): a stream walks every byte instead. A prefix literal keeps its
+SIMD scan in a stream too. A streaming set's module is 13× to 40× the size of
+the whole-input set's: it carries product automata over its members.
+
 ## How these are measured
 
 The figures on this page were measured on 2026-10-16, at commit `4dd86d3`;

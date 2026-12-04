@@ -3,7 +3,8 @@
         seed-caps seed-batch seed-iteration \
         fuzz-match fuzz-groups fuzz-engines fuzz-bodies fuzz-set \
         seed-unicode fuzz-unicode fuzz-unicode-groups fuzz-unicode-set \
-        seed-long seed-set-routes fuzz-long-input fuzz-set-routes
+        seed-long seed-set-routes fuzz-long-input fuzz-set-routes \
+        seed-stream fuzz-stream
 
 # FRESH=1 starts a fuzzing goal from its target's seeds only, not from the
 # inputs earlier runs saved: go test re-runs every saved input before it fuzzes
@@ -46,7 +47,7 @@ fuzz-long:
 
 # Replay every Layer-2 target's seed corpus.
 seed-all: seed seed-match seed-groups seed-engines seed-bodies seed-set seed-caps seed-batch seed-iteration \
-          seed-long seed-set-routes
+          seed-long seed-set-routes seed-stream
 
 seed-match:                     ## anchored match (full-consumption oracle)
 	go test -run=FuzzMatch .
@@ -68,6 +69,8 @@ seed-long:                      ## built patterns + long witness inputs, byte an
 	go test -run='FuzzLongInput$$' .
 seed-set-routes:                ## built sets + long inputs, every route of find agreeing with Go
 	go test -run='FuzzSetRoutes$$' .
+seed-stream:                    ## built patterns and sets, every stream over cut inputs, against Go
+	go test -run='FuzzStreamCuts$$' .
 
 # Each fuzz-* goal pairs -fuzz with a matching -run. Without the -run filter,
 # `go test -fuzz=X` still replays EVERY other target's seed corpus first, so one
@@ -94,6 +97,8 @@ fuzz-long-input:
 	$(fresh) go test -run='FuzzLongInput$$' -fuzz='FuzzLongInput$$' -fuzztime=$(FUZZTIME) -parallel=1 . $(FRESH_ARGS)
 fuzz-set-routes:
 	$(fresh) go test -run='FuzzSetRoutes$$' -fuzz='FuzzSetRoutes$$' -fuzztime=$(FUZZTIME) -parallel=1 . $(FRESH_ARGS)
+fuzz-stream:
+	$(fresh) go test -run='FuzzStreamCuts$$' -fuzz='FuzzStreamCuts$$' -fuzztime=$(FUZZTIME) -parallel=1 . $(FRESH_ARGS)
 
 # ---------------------------------------------------------------------------
 # Unicode mode: the same targets with every pattern compiled in Unicode mode

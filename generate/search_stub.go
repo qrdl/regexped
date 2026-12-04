@@ -331,8 +331,8 @@ func jsWithSearch(src, funcName string, sz compile.SearchSize, ts, groups bool, 
 
 // rustSearchPreamble is emitted once per Rust stub that has a notes-keeping
 // export: the setter import, the block type and the notes helper.
-func rustSearchPreamble(importModule string) string {
-	return fmt.Sprintf(`#[link(wasm_import_module = %[1]q)]
+func rustSearchPreamble(importModule string, mc *memCount) string {
+	src := fmt.Sprintf(`#[link(wasm_import_module = %[1]q)]
 unsafe extern "C" {
     #[link_name = %[2]q]
     #[allow(dead_code)] // a sets-only stub hands its blocks over in the descriptor
@@ -352,7 +352,7 @@ struct SearchBlock([u8; %[3]d]);
 /// module then reads and writes on every later call of the search.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) when the notes cannot be allocated: the
+/// Err(Error::OutOfMemory) when the notes cannot be allocated: the
 /// search cannot continue at its bound, and its answer is unknown.
 #[allow(dead_code)]
 fn search_notes(blk: &mut SearchBlock, notes: &mut Vec<u8>, len: usize, nb: usize) -> Result<()> {
@@ -361,7 +361,7 @@ fn search_notes(blk: &mut SearchBlock, notes: &mut Vec<u8>, len: usize, nb: usiz
         return Ok(());
     }
     let n = (len + 1) * nb;
-    notes.try_reserve_exact(n).map_err(|_| Error::BacktrackOverflow)?;
+    notes.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
     notes.resize(n, 0);
     blk.0[%[5]d..%[5]d + 4].copy_from_slice(&(notes.as_ptr() as usize as u32).to_le_bytes());
     blk.0[%[6]d..%[6]d + 4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -372,7 +372,7 @@ fn search_notes(blk: &mut SearchBlock, notes: &mut Vec<u8>, len: usize, nb: usiz
 /// nb zeroed bytes its fallback keeps for the rest of the search.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) when the memo cannot be allocated.
+/// Err(Error::OutOfMemory) when the memo cannot be allocated.
 #[allow(dead_code)]
 fn search_btmemo(blk: &mut SearchBlock, memo: &mut Vec<u8>, len: usize, nb: usize) -> Result<()> {
     let field = |b: &SearchBlock, at: usize| u32::from_le_bytes([b.0[at], b.0[at + 1], b.0[at + 2], b.0[at + 3]]);
@@ -380,7 +380,7 @@ fn search_btmemo(blk: &mut SearchBlock, memo: &mut Vec<u8>, len: usize, nb: usiz
         return Ok(());
     }
     let n = (len + 1) * nb;
-    memo.try_reserve_exact(n).map_err(|_| Error::BacktrackOverflow)?;
+    memo.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
     memo.resize(n, 0);
     blk.0[%[8]d..%[8]d + 4].copy_from_slice(&(memo.as_ptr() as usize as u32).to_le_bytes());
     blk.0[%[9]d..%[9]d + 4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -389,6 +389,20 @@ fn search_btmemo(blk: &mut SearchBlock, memo: &mut Vec<u8>, len: usize, nb: usiz
 
 `, importModule, abi.SearchExport, abi.SearchBlockBytes, abi.SearchArmedOff, abi.SearchNotesOff, abi.SearchNotesCapOff,
 		abi.SearchBTStateOff, abi.SearchBTMemoOff, abi.SearchBTMemoCapOff, abi.SearchBTTripped)
+	if mc == nil {
+		return src
+	}
+	// Counted (memcount.go): the helpers take the iterator's count, refuse what
+	// would pass max_memory, and add what they allocated.
+	for _, f := range []string{"notes", "memo"} {
+		src = strings.Replace(src, "&mut Vec<u8>, len: usize, nb: usize) -> Result<()> {",
+			"&mut Vec<u8>, len: usize, nb: usize, held: &mut u64) -> Result<()> {", 1)
+		src = strings.Replace(src, "    "+f+".try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;\n",
+			"    if !rx_take(n as u64) {\n        return Err(Error::OutOfMemory);\n    }\n"+
+				"    if "+f+".try_reserve_exact(n).is_err() {\n        rx_give(n as u64);\n        return Err(Error::OutOfMemory);\n    }\n"+
+				"    *held += n as u64;\n", 1)
+	}
+	return src
 }
 
 // rustWithSearch adds the block to a generated Rust find or groups iterator
@@ -451,8 +465,8 @@ func rustWithSearch(src, funcName, iterName string, sz compile.SearchSize, group
 
 // goSearchPreamble is emitted once per Go stub that has a notes-keeping
 // export.
-func goSearchPreamble(importModule string) string {
-	return fmt.Sprintf(`// searchBlock is one search's block (docs/wasm.md, "The search block"):
+func goSearchPreamble(importModule string, mc *memCount) string {
+	src := fmt.Sprintf(`// searchBlock is one search's block (docs/wasm.md, "The search block"):
 // opaque, zeroed with its iterator and handed to the module before every call.
 // It lives inside the iterator, so two iterators in flight never share notes;
 // Go does not move heap objects, so its address holds for the iterator's life.
@@ -491,11 +505,30 @@ func searchBTMemo(blk *searchBlock, memo *[]byte, length, nb int) {
 `, importModule, abi.SearchExport, abi.SearchBlockBytes/8, abi.SearchBlockBytes/4,
 		abi.SearchArmedOff/4, abi.SearchNotesOff/4, abi.SearchNotesCapOff/4,
 		abi.SearchBTStateOff/4, abi.SearchBTMemoOff/4, abi.SearchBTMemoCapOff/4, abi.SearchBTTripped)
+	if mc == nil {
+		return src
+	}
+	// Counted (memcount.go): the helpers take the iterator's count and answer
+	// false, allocating nothing, when the bytes would pass max_memory.
+	for _, f := range []string{"notes", "memo"} {
+		src = strings.Replace(src, "*[]byte, length, nb int) {\n", "*[]byte, length, nb int, held *uint64) bool {\n", 1)
+		src = strings.Replace(src, "] != 0 {\n\t\treturn\n\t}\n\t*"+f+" = make([]byte, (length+1)*nb)\n",
+			"] != 0 {\n\t\treturn true\n\t}\n\tn := uint64((length + 1) * nb)\n\tif !rxMemTake(n) {\n\t\treturn false\n\t}\n\t*held += n\n\t*"+f+" = make([]byte, (length+1)*nb)\n", 1)
+		src = strings.Replace(src, "] = uint32(len(*"+f+"))\n}\n", "] = uint32(len(*"+f+"))\n\treturn true\n}\n", 1)
+	}
+	return src
 }
 
 // goWithSearch adds the block to a generated Go find or groups iterator
 // (genGoFindStub / genGoGroupsStub), or returns src unchanged when nb is 0.
 func goWithSearch(src, funcName, ffi string, sz compile.SearchSize, groups bool) string {
+	return goWithSearchCounted(src, funcName, ffi, sz, groups, nil)
+}
+
+// goWithSearchCounted is goWithSearch with the max_memory count (memcount.go):
+// notes or a memo the count refuses are this call's ErrOutOfMemory, returned
+// once the match the call found has been delivered.
+func goWithSearchCounted(src, funcName, ffi string, sz compile.SearchSize, groups bool, mc *memCount) string {
 	if !sz.Block() {
 		return src
 	}
@@ -510,10 +543,10 @@ func goWithSearch(src, funcName, ffi string, sz compile.SearchSize, groups bool)
 		"\tsearch searchBlock\n\tnotes  []byte\n\tbtmemo []byte\n"
 	notes := ""
 	if sz.NotesBytes > 0 {
-		notes += fmt.Sprintf("\t\t\tsearchNotes(&iter.search, &iter.notes, len(input), %d)\n", sz.NotesBytes)
+		notes += goHelperCall(fmt.Sprintf("searchNotes(&iter.search, &iter.notes, len(input), %d", sz.NotesBytes), "\t\t\t", mc)
 	}
 	if sz.BTMemoBytes > 0 {
-		notes += fmt.Sprintf("\t\t\tsearchBTMemo(&iter.search, &iter.btmemo, len(input), %d)\n", sz.BTMemoBytes)
+		notes += goHelperCall(fmt.Sprintf("searchBTMemo(&iter.search, &iter.btmemo, len(input), %d", sz.BTMemoBytes), "\t\t\t", mc)
 	}
 	set := "\t\t\tffi_regexped_search(unsafe.Pointer(&iter.search))\n"
 	if !groups {
@@ -571,7 +604,7 @@ extern void rx_search_set_(unsigned long long *blk);
    enough to go quadratic — its notes: (len + 1) × nb zeroed bytes the module
    reads and writes on every later call of the search. given is the caller's
    zeroed buffer for them (<func>_set_notes), used in preference to calloc and
-   never freed; 0 for none. Returns 0, or RX_ERR_BT_OVERFLOW when they cannot
+   never freed; 0 for none. Returns 0, or RX_ERR_OUT_OF_MEMORY when they cannot
    be allocated: the answer is then unknown. With neither an allocator
    (RX_SEARCH_NOTES 0) nor a buffer it does nothing. */
 __attribute__((unused)) static int rx_search_notes_(unsigned long long *blk, unsigned char **notes, size_t len, size_t nb, unsigned char *given) {
@@ -582,7 +615,7 @@ __attribute__((unused)) static int rx_search_notes_(unsigned long long *blk, uns
 #if RX_SEARCH_NOTES
     if (!p) {
         p = (unsigned char *)calloc(n, 1);
-        if (!p) return RX_ERR_BT_OVERFLOW;
+        if (!p) return RX_ERR_OUT_OF_MEMORY;
         *notes = p;
     }
 #else
@@ -596,7 +629,7 @@ __attribute__((unused)) static int rx_search_notes_(unsigned long long *blk, uns
 
 /* Gives a Backtracking search whose work budget TRIPPED its memo: (len + 1) ×
    nb zeroed bytes its fallback keeps for the rest of the search, from given
-   when the caller handed a buffer over. Returns 0, or RX_ERR_BT_OVERFLOW when
+   when the caller handed a buffer over. Returns 0, or RX_ERR_OUT_OF_MEMORY when
    it cannot be allocated. */
 __attribute__((unused)) static int rx_search_btmemo_(unsigned long long *blk, unsigned char **memo, size_t len, size_t nb, unsigned char *given) {
     unsigned *w = (unsigned *)blk;
@@ -606,7 +639,7 @@ __attribute__((unused)) static int rx_search_btmemo_(unsigned long long *blk, un
 #if RX_SEARCH_NOTES
     if (!p) {
         p = (unsigned char *)calloc(n, 1);
-        if (!p) return RX_ERR_BT_OVERFLOW;
+        if (!p) return RX_ERR_OUT_OF_MEMORY;
         *memo = p;
     }
 #else
@@ -715,43 +748,66 @@ func cWithSearch(h, c, funcName, iterType, ffi string, sz compile.SearchSize, gr
 
 // asSearchPreamble is emitted once per AssemblyScript stub that has a
 // notes-keeping export.
-func asSearchPreamble(importModule string) string {
+func asSearchPreamble(importModule string, mc *memCount) string {
+	take := ""
+	if mc != nil {
+		take = "  if (!_rxMemTake(<u64>n)) return _RX_REFUSED;\n"
+	}
 	return fmt.Sprintf(`@external(%[1]q, %[2]q)
 declare function _ffi_regexped_search(blk: usize): void;
 
 /** Gives a search the module has marked ARMED — it read past its matches
  *  often enough to go quadratic — its notes: (len + 1) * nb zeroed bytes the
  *  module reads and writes on every later call of the search (docs/wasm.md,
- *  "The search block"). null when it has not armed or already has them. A
- *  failed allocation traps, as every AssemblyScript allocation does.
- *  The block is an ADDRESS, not a managed reference: a set's blocks sit inside
- *  one array, and a reference to the middle of an object, held across the
- *  allocation below, is one the collector may treat as an object header. */
-function _searchNotes(b: usize, len: i32, nb: i32): StaticArray<u8> | null {
-  if (load<u32>(b + %[3]d) == 0 || load<u32>(b + %[4]d) != 0) return null;
-  const notes = new StaticArray<u8>((len + 1) * nb);
-  store<u32>(b + %[4]d, u32(changetype<usize>(notes)));
-  store<u32>(b + %[5]d, u32((len + 1) * nb));
+ *  "The search block"), from heap.alloc and given back by the iterator's
+ *  free(). 0 when it has not armed or already has them%[10]s. A failed
+ *  allocation traps, as every AssemblyScript allocation does. */
+function _searchNotes(b: usize, len: i32, nb: i32): usize {
+  if (load<u32>(b + %[3]d) == 0 || load<u32>(b + %[4]d) != 0) return 0;
+  const n = <usize>(len + 1) * <usize>nb;
+%[11]s  const notes = _rxZeroed(n);
+  store<u32>(b + %[4]d, u32(notes));
+  store<u32>(b + %[5]d, u32(n));
   return notes;
 }
 
 /** Gives a Backtracking search whose work budget TRIPPED its memo: (len + 1)
- *  * nb zeroed bytes its fallback keeps for the rest of the search. */
-function _searchBTMemo(b: usize, len: i32, nb: i32): StaticArray<u8> | null {
-  if (load<u32>(b + %[6]d) != %[9]d || load<u32>(b + %[7]d) != 0) return null;
-  const memo = new StaticArray<u8>((len + 1) * nb);
-  store<u32>(b + %[7]d, u32(changetype<usize>(memo)));
-  store<u32>(b + %[8]d, u32((len + 1) * nb));
+ *  * nb zeroed bytes its fallback keeps for the rest of the search, given back
+ *  like the notes. */
+function _searchBTMemo(b: usize, len: i32, nb: i32): usize {
+  if (load<u32>(b + %[6]d) != %[9]d || load<u32>(b + %[7]d) != 0) return 0;
+  const n = <usize>(len + 1) * <usize>nb;
+%[11]s  const memo = _rxZeroed(n);
+  store<u32>(b + %[7]d, u32(memo));
+  store<u32>(b + %[8]d, u32(n));
   return memo;
 }
 
 `, importModule, abi.SearchExport, abi.SearchArmedOff, abi.SearchNotesOff, abi.SearchNotesCapOff,
-		abi.SearchBTStateOff, abi.SearchBTMemoOff, abi.SearchBTMemoCapOff, abi.SearchBTTripped)
+		abi.SearchBTStateOff, abi.SearchBTMemoOff, abi.SearchBTMemoCapOff, abi.SearchBTTripped,
+		asRefusedDoc(mc), take)
+}
+
+// asRefusedDoc is the notes helpers' third answer, with a count.
+func asRefusedDoc(mc *memCount) string {
+	if mc == nil {
+		return ""
+	}
+	return ", and _RX_REFUSED when max_memory leaves no room for them"
 }
 
 // asWithSearch adds the block to a generated AssemblyScript find or groups
 // iterator, or returns src unchanged when nb is 0.
 func asWithSearch(src, funcName, ffi string, sz compile.SearchSize, groups bool) string {
+	return asWithSearchCounted(src, funcName, ffi, sz, groups, nil)
+}
+
+// asWithSearchCounted is asWithSearch with the max_memory count. The block,
+// the notes and the memo are explicit memory (heap.alloc), the block taken at
+// the first next() and every one of them given back by free(). Notes or a memo
+// the count refuses are returned by the NEXT call, so the match of the call
+// that asked for them is delivered.
+func asWithSearchCounted(src, funcName, ffi string, sz compile.SearchSize, groups bool, mc *memCount) string {
 	if !sz.Block() {
 		return src
 	}
@@ -761,28 +817,49 @@ func asWithSearch(src, funcName, ffi string, sz compile.SearchSize, groups bool)
 		}
 		src = strings.Replace(src, old, new, 1)
 	}
-	fields := "  // This search's block and, once it arms, its notes (docs/wasm.md). The\n" +
-		"  // block is a StaticArray, so its address IS its data and does not move.\n" +
-		fmt.Sprintf("  private search: StaticArray<u64> = new StaticArray<u64>(%d);\n", abi.SearchBlockBytes/8) +
-		"  private notes: StaticArray<u8> | null = null;\n" +
-		"  private btmemo: StaticArray<u8> | null = null;\n"
-	set := "      _ffi_regexped_search(changetype<usize>(this.search));\n"
+	fields := "  // This search's block and, once it arms, its notes; once its Backtracking\n" +
+		"  // budget trips, its memo (docs/wasm.md). From heap.alloc, given back by\n" +
+		"  // free(); pending is notes or a memo that could not be had.\n" +
+		"  private search: usize = 0;\n  private notes: usize = 0;\n  private btmemo: usize = 0;\n  private pending: bool = false;\n"
+	errRet := "RX_ERR_OUT_OF_MEMORY"
+	if groups {
+		errRet = "RX_ITER_ERROR"
+	}
+	alloc := "    if (this.pending) { this.pending = false; this.done = true; return " + errRet + "; }\n" +
+		"    if (this.search == 0 && !this.done) {\n"
+	if mc != nil {
+		alloc += fmt.Sprintf("      if (!_rxMemTake(%[1]d)) { this.done = true; return %[2]s; }\n      this.held += %[1]d;\n", abi.SearchBlockBytes, errRet)
+	}
+	alloc += fmt.Sprintf("      this.search = _rxZeroed(%d);\n    }\n", abi.SearchBlockBytes)
+	set := "      _ffi_regexped_search(this.search);\n"
+	call := func(helper, field string, nb int) string {
+		if mc == nil {
+			return fmt.Sprintf("      { const a = %s(this.search, len, %d); if (a != 0) this.%s = a; }\n", helper, nb, field)
+		}
+		return fmt.Sprintf("      {\n        const a = %[1]s(this.search, len, %[2]d);\n"+
+			"        if (a == _RX_REFUSED) this.pending = true;\n"+
+			"        else if (a != 0) { this.%[3]s = a; this.held += <u64>(len + 1) * %[2]d; }\n      }\n", helper, nb, field)
+	}
 	notes := ""
 	if sz.NotesBytes > 0 {
-		notes += fmt.Sprintf("      const armed = _searchNotes(changetype<usize>(this.search), len, %d);\n      if (armed != null) this.notes = armed;\n", sz.NotesBytes)
+		notes += call("_searchNotes", "notes", sz.NotesBytes)
 	}
 	if sz.BTMemoBytes > 0 {
-		notes += fmt.Sprintf("      const tripped = _searchBTMemo(changetype<usize>(this.search), len, %d);\n      if (tripped != null) this.btmemo = tripped;\n", sz.BTMemoBytes)
+		notes += call("_searchBTMemo", "btmemo", sz.BTMemoBytes)
 	}
+	free := "    if (this.notes != 0) { heap.free(this.notes); this.notes = 0; }\n" +
+		"    if (this.btmemo != 0) { heap.free(this.btmemo); this.btmemo = 0; }\n" +
+		"    if (this.search != 0) { heap.free(this.search); this.search = 0; }\n"
+	rep("    /*FREE*/\n", free)
+	rep("  private done: bool = false;\n", "  private done: bool = false;\n"+fields)
+	rep("    /*ALLOC*/\n", alloc)
 	if !groups {
-		rep("  private done: bool = false;\n  constructor", "  private done: bool = false;\n"+fields+"  constructor")
 		rep("      const packed = "+ffi+"(", set+"      const packed = "+ffi+"(")
 		rep("      if (packed < 0) { this.done = true; return -1; }\n", "      if (packed < 0) { this.done = true; return -1; }\n"+notes)
 		return src
 	}
-	rep("  private slots: Int32Array = new Int32Array(", fields+"  private slots: Int32Array = new Int32Array(")
 	rep("      const status = "+ffi+"(", set+"      const status = "+ffi+"(")
-	rep("      const start = this.slots[0];\n", notes+"      const start = this.slots[0];\n")
+	rep("      const start = load<i32>(this.slots);\n", notes+"      const start = load<i32>(this.slots);\n")
 	return src
 }
 
@@ -918,6 +995,11 @@ func jsSetWithBlocks(section, find string, blocks []compile.SearchSize, ts bool)
 // goSetWithBlocks adds the members' blocks to a generated Go set iterator
 // (genGoSetBody), or returns body unchanged when blocks is empty.
 func goSetWithBlocks(body, find string, blocks []compile.SearchSize) string {
+	return goSetWithBlocksCounted(body, find, blocks, nil)
+}
+
+// goSetWithBlocksCounted is goSetWithBlocks with the max_memory count.
+func goSetWithBlocksCounted(body, find string, blocks []compile.SearchSize, mc *memCount) string {
 	if len(blocks) == 0 {
 		return body
 	}
@@ -951,10 +1033,10 @@ func goSetWithBlocks(body, find string, blocks []compile.SearchSize) string {
 	var notes strings.Builder
 	for k, sz := range blocks {
 		if sz.NotesBytes > 0 {
-			fmt.Fprintf(&notes, "\t\t\tsearchNotes(&iter.blocks[%d], &iter.notes[%d], len(input), %d)\n", k, k, sz.NotesBytes)
+			notes.WriteString(goHelperCall(fmt.Sprintf("searchNotes(&iter.blocks[%d], &iter.notes[%d], len(input), %d", k, k, sz.NotesBytes), "\t\t\t", mc))
 		}
 		if sz.BTMemoBytes > 0 {
-			fmt.Fprintf(&notes, "\t\t\tsearchBTMemo(&iter.blocks[%d], &iter.btmemos[%d], len(input), %d)\n", k, k, sz.BTMemoBytes)
+			notes.WriteString(goHelperCall(fmt.Sprintf("searchBTMemo(&iter.blocks[%d], &iter.btmemos[%d], len(input), %d", k, k, sz.BTMemoBytes), "\t\t\t", mc))
 		}
 	}
 	rep("\t\t\titer.pending, iter.consumed = tupleCount, 0\n", notes.String()+"\t\t\titer.pending, iter.consumed = tupleCount, 0\n")

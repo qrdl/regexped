@@ -512,6 +512,30 @@ automaton is BUILT up to the same limit, so a member that fits it gets its DFA:
 `.{0,870}` (7,832 states) used to stop at a fixed 2,048, and with its
 Backtracking program over 20,000 instructions the set compiled without it.
 
+### Streaming sets
+
+`streaming:` on a set turns EVERY capability it declares into a stream
+([streaming.md](streaming.md)): the input is pushed in chunks, and the set
+answers as it reads them.
+
+- `scan_any` / `scan_all` answer each member as it is FOUND — from the push
+  that found it — and the stream is COMPLETE once every member was found
+  (`scan_all`) or one was (`scan_any`). `scan_any`'s id is the first member
+  found, which can depend on where the input was cut.
+- `match_any` / `match_all` answer after `finish`, and are COMPLETE as soon as
+  no member can match the whole input any more.
+- `find` gives every member's matches, each member's in input order (Go's
+  `FindAll`), and the ORDER BETWEEN MEMBERS UNSPECIFIED: a member's match at
+  offset 900 may come before another member's at offset 100. There is no gate
+  array and no batching; `results_per_call` sets how many matches one step
+  collects.
+
+Internally a streaming set's `find` runs its members in lockstep PRODUCTS where
+they fit and side by side where they do not, each automaton reading at most
+`set_switch_window` bytes ahead of the one furthest behind; the full
+`--verbose` report shows the split. `overlapping: true`, `hints: [batch-find]`
+and the `prefer-*` hints are load errors on a streaming set.
+
 ## The gate array
 
 The default (non-overlapping) `find` needs to remember, per pattern, where that
@@ -1252,9 +1276,9 @@ would turn giving up into a confident wrong answer, so it gets its own channel:
 | `find`'s batch entry | the cursor's resume-position word is `0xFFFFFFFE`, beside `0xFFFFFFFF` for "done", with a zero count |
 
 The generated stubs surface it the way that language reports an unanswerable
-call — Rust returns `Err(Error::BacktrackOverflow)`, Go returns
-`ErrBacktrackOverflow`, JS and TS **throw**, AssemblyScript returns `null` /
-`RX_ITER_ERROR`, and C returns `RX_ERR_BT_OVERFLOW`. What none of them do is
+call — Rust returns `Err(Error::OutOfMemory)`, Go returns
+`ErrOutOfMemory`, JS and TS **throw**, AssemblyScript returns `null` /
+`RX_ITER_ERROR`, and C returns `RX_ERR_OUT_OF_MEMORY`. What none of them do is
 quietly report "nothing matched".
 
 **When it can happen.** A member's ordinary Backtracking body works within a

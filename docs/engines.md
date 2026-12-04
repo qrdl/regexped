@@ -597,10 +597,10 @@ The engine gives up only when it cannot get the memory a search needs — linear
 
 | stub | behaviour |
 |---|---|
-| Rust | `Err(Error::BacktrackOverflow)` — the iterators put it on the item and are fused |
+| Rust | `Err(Error::OutOfMemory)` — the iterators put it on the item and are fused |
 | Go | an `error` return; `Err()` after the loop for the lazy iterators |
 | JS, TS | `throw` |
-| C, AssemblyScript | return the sentinel: `RX_ERR_BT_OVERFLOW`, or `RX_ITER_ERROR` where a pointer return has no negative value to spend |
+| C, AssemblyScript | return the sentinel: `RX_ERR_OUT_OF_MEMORY`, or `RX_ITER_ERROR` where a pointer return has no negative value to spend |
 
 Each is that **language's own** way of saying "this call cannot be answered". Two shapes that look inconsistent across languages are correct if each is right at home.
 

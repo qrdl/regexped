@@ -213,6 +213,9 @@ type SetConfig struct {
 	// mode; the rules that combine this key with its members' are in the
 	// compiler, because a member's own choice can come from its pattern text.
 	Unicode *bool `yaml:"unicode"`
+	// Streaming turns every capability of the set into a STREAM that reads
+	// the input in chunks (streaming.go). Off when absent.
+	Streaming StreamingConfig `yaml:"streaming"`
 }
 
 // SetCapability is one (yaml key, export name) pair from a set entry.
@@ -995,6 +998,10 @@ type PatternEntry struct {
 	// entry carrying it has a find to scan with.
 	AnchorLiteral string `yaml:"anchor_literal"`
 
+	// Streaming turns the entry's match_func and find_func into STREAMS that
+	// read the input in chunks (streaming.go). Off when absent.
+	Streaming StreamingConfig `yaml:"streaming"`
+
 	// Expanded is set by ExpandReferences when the regexp used a reference:
 	// Regexp then holds the expanded text, and Expanded the text as written
 	// and the patterns it used. Nil otherwise. Not a config key.
@@ -1156,6 +1163,9 @@ func LoadConfig(configPath string) (BuildConfig, error) {
 		return BuildConfig{}, fmt.Errorf("config %s: %w", configPath, err)
 	}
 	if err := validateSetMembers(&cfg); err != nil {
+		return BuildConfig{}, fmt.Errorf("config %s: %w", configPath, err)
+	}
+	if err := validateStreaming(raw, &cfg); err != nil {
 		return BuildConfig{}, fmt.Errorf("config %s: %w", configPath, err)
 	}
 	if err := validateHints(&cfg); err != nil {

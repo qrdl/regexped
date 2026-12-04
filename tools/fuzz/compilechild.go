@@ -34,6 +34,8 @@ import (
 	"time"
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
+	"github.com/goccy/go-yaml"
+
 	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/searchblock"
@@ -62,6 +64,7 @@ const (
 	jobSelect                      // compile.SelectEngine
 	jobShape                       // compile.SetOverlapCacheShape
 	jobWarm                        // nothing to compile: only the wasmtime build of Wasm
+	jobStream                      // compile.CompileFileWithSearchSizes of the config YAML, its stream sizes
 	jobCrash                       // tests only: the child panics
 )
 
@@ -80,6 +83,9 @@ type compileJob struct {
 	Pattern     string
 	// Wasm is jobWarm's module.
 	Wasm []byte
+	// YAML is jobStream's config, as written: a streaming setting is a
+	// config.MemorySize, which JSON cannot carry.
+	YAML string
 	// Warm asks the child to build the compiled module with wasmtime too and
 	// return it serialized, so a module too slow for Cranelift is killed with
 	// the compile.
@@ -145,6 +151,10 @@ type compileResult struct {
 	DropsAll, DropsAnchored map[int]bool
 	Engine                  compile.EngineType
 	Shape                   compile.OverlapCacheShape
+	// Top and Streams are jobStream's table top and stream sizes (with no
+	// MaxInputBuffer: the caller wrote the YAML and knows it).
+	Top     int64
+	Streams map[string]compile.StreamSize
 	// Module is Wasm built by wasmtime and serialized (Warm), nil when the
 	// build failed: instantiate then builds it again and reports the error.
 	Module []byte
@@ -216,6 +226,19 @@ func (j compileJob) run() (compileResult, error) {
 		r.Shape, err = compile.SetOverlapCacheShape(j.Set, j.Config)
 	case jobWarm:
 		r.Wasm = j.Wasm
+	case jobStream:
+		var cfg config.BuildConfig
+		if err = yaml.Unmarshal([]byte(j.YAML), &cfg); err != nil {
+			break
+		}
+		var sizes map[string]compile.SearchSize
+		r.Wasm, r.Top, sizes, err = compile.CompileFileWithSearchSizes(cfg)
+		r.Streams = map[string]compile.StreamSize{}
+		for name, sz := range sizes {
+			if sz.Stream != nil {
+				r.Streams[name] = *sz.Stream
+			}
+		}
 	case jobCrash:
 		panic("tools/fuzz: jobCrash, a compile child that dies by itself")
 	default:

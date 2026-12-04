@@ -1,0 +1,243 @@
+package generate
+
+// The Rust COMPONENT stub's streams: the module stub's public API (rust_stream.go)
+// — `<f>() -> Result<<F>Stream>`, push, step, finish, rebase — over the stream
+// RESOURCES the component exports (compile/component_stream.go). The component
+// holds the stream's memory; the stub keeps only what step has not given yet,
+// and hands a find stream at most max_input_buffer bytes per push (A6, user
+// 2026-11-29: a larger chunk is lowered, copied in full, and taken in part).
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/config"
+)
+
+// genRustComponentStream is one streaming export's wrapper; iface is the WIT
+// interface's module (matcher or sets).
+func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSize) string {
+	t := streamTypeName(f)
+	res := rustResourceType(kebab)
+	r := strings.NewReplacer("{I}", iface, "{F}", f, "{T}", t, "{R}", res)
+	if field == "find_func" || field == "find" {
+		limit := "usize::MAX"
+		if sz != nil && sz.MaxInputBuffer.IsSet() {
+			limit = fmt.Sprint(sz.MaxInputBuffer.Bytes())
+		}
+		item, step, conv := "(usize, usize)", "FindStep", "(x.0 as usize, x.1 as usize)"
+		if field == "find" {
+			item, step, conv = "SetMatch", "SetStep", "SetMatch { pattern_id: x.id as i32, start: x.start as usize, end: x.end as usize }"
+		}
+		return strings.NewReplacer("{ITEM}", item, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
+/// time, in stream positions. The stream lives in the regexp component.
+pub struct {T} {
+    inner: {I}::{R},
+    batch: std::collections::VecDeque<{ITEM}>,
+}
+
+/// Opens a stream of {F}.
+///
+/// # Errors
+/// None here: the component traps when it cannot hold a new stream.
+pub fn {F}() -> Result<{T}> {
+    Ok({T} { inner: {I}::{R}::new(), batch: std::collections::VecDeque::new() })
+}
+
+impl {T} {
+    /// Pushes the next bytes of the input (at most max_input_buffer of them
+    /// cross into the component): Taken(n) with n below the slice's length
+    /// when the input buffer is full — step, then push the rest.
+    ///
+    /// # Errors
+    /// Err(Error::OutOfMemory) when the input buffer cannot grow (nothing
+    /// taken); Err(Error::StreamFinished) after finish; Err(Error::PositionOverflow)
+    /// past 4 GiB (rebase first); a dead stream's error.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Pushed> {
+        let chunk = &chunk[..chunk.len().min({LIMIT})];
+        match self.inner.push(chunk) {
+            Ok({I}::PushResult::Taken(n)) => Ok(Pushed::Taken(n as usize)),
+            Ok({I}::PushResult::Complete) => Ok(Pushed::Complete),
+            Err(e) => Err(Error::from(e)),
+        }
+    }
+
+    /// Marks the end of the input: the matches that needed it come from step.
+    ///
+    /// # Errors
+    /// Err(Error::StreamFinished) when called twice; a dead stream's error.
+    pub fn finish(&mut self) -> Result<()> {
+        self.inner.finish().map_err(Error::from)
+    }
+
+    /// Makes the next byte pushed position y; allowed on a new stream and
+    /// after NeedInput(keep) until a push takes a byte, with y >= keep.
+    ///
+    /// # Errors
+    /// Err(Error::BelowFloor), Err(Error::RebaseNotNow), Err(Error::PositionOverflow).
+    pub fn rebase(&mut self, y: usize) -> Result<()> {
+        if y > u32::MAX as usize {
+            return Err(Error::PositionOverflow);
+        }
+        self.inner.rebase(y as u32).map_err(Error::from)
+    }
+
+    /// The next match, NeedInput(keep) once every byte pushed is read, or Done.
+    ///
+    /// # Errors
+    /// Err(Error::OutOfMemory), Err(Error::UnboundedBufferCap), Err(Error::AttemptTooOld):
+    /// the stream is dead, every later call answers the same.
+    pub fn step(&mut self) -> Result<Step<{ITEM}>> {
+        if let Some(m) = self.batch.pop_front() {
+            return Ok(Step::Match(m));
+        }
+        match self.inner.next().map_err(Error::from)? {
+            {I}::{STEP}::Results(v) => {
+                for x in v {
+                    self.batch.push_back({CONV});
+                }
+                match self.batch.pop_front() {
+                    Some(m) => Ok(Step::Match(m)),
+                    None => Ok(Step::NeedInput(0)),
+                }
+            }
+            {I}::{STEP}::NeedInput(k) => Ok(Step::NeedInput(k as usize)),
+            {I}::{STEP}::Done => Ok(Step::Done),
+        }
+    }
+}
+
+`))
+	}
+	push := map[string]string{
+		"match_func": "Ok(c) => { self.complete |= c; c }",
+		"match_any":  "Ok(c) => { self.complete |= c; c }",
+		"scan_any": `Ok(p) => {
+                if let Some(id) = p.found {
+                    if !self.found {
+                        self.found = true;
+                        self.pending.push_back(id as usize);
+                    }
+                }
+                self.complete |= p.complete;
+                p.complete
+            }`,
+	}[field]
+	if push == "" {
+		push = `Ok(p) => {
+                for id in p.found {
+                    self.pending.push_back(id as usize);
+                }
+                self.complete |= p.complete;
+                p.complete
+            }`
+	}
+	finish := `if let Some(v) = self.inner.finish().map_err(Error::from)? {
+            if !self.found {
+                self.found = true;
+                self.pending.push_back(v as usize);
+            }
+        }`
+	if field == "scan_all" || field == "match_all" {
+		finish = `for id in self.inner.finish().map_err(Error::from)? {
+            self.pending.push_back(id as usize);
+        }`
+	}
+	rebase := ""
+	if field == "match_func" {
+		rebase = `    /// Makes the next byte pushed position y: answers then count from there.
+    ///
+    /// # Errors
+    /// Err(Error::PositionOverflow) when y does not fit 32 bits.
+    pub fn rebase(&mut self, y: usize) -> Result<()> {
+        if y > u32::MAX as usize {
+            return Err(Error::PositionOverflow);
+        }
+        self.inner.rebase(y as u32).map_err(Error::from)
+    }
+
+`
+	}
+	// found: whether the one answer of a match_func, match_any or scan_any
+	// stream was taken; scan_all and match_all answer every id they find.
+	foundField, foundInit := "    found: bool,\n", " found: false,"
+	if field == "scan_all" || field == "match_all" {
+		foundField, foundInit = "", ""
+	}
+	return strings.NewReplacer("{PUSH}", push, "{FINISH}", finish, "{REBASE}", rebase,
+		"{FOUND}\n", foundField, " {FOUNDINIT}", foundInit).Replace(r.Replace(`/// A stream of {F}: the whole input pushed in chunks, its answers one step
+/// at a time. The stream lives in the regexp component.
+pub struct {T} {
+    inner: {I}::{R},
+    pending: std::collections::VecDeque<usize>,
+{FOUND}
+    complete: bool,
+    finished: bool,
+}
+
+/// Opens a stream of {F}.
+///
+/// # Errors
+/// None here: the component traps when it cannot hold a new stream.
+pub fn {F}() -> Result<{T}> {
+    Ok({T} { inner: {I}::{R}::new(), pending: std::collections::VecDeque::new(), {FOUNDINIT} complete: false, finished: false })
+}
+
+impl {T} {
+    /// Pushes the next bytes of the input, scanned in the component; the slice
+    /// is free when push returns.
+    ///
+    /// # Errors
+    /// Err(Error::StreamFinished) after finish.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Pushed> {
+        let complete = match self.inner.push(chunk) {
+            {PUSH}
+            Err(e) => return Err(Error::from(e)),
+        };
+        if complete {
+            return Ok(Pushed::Complete);
+        }
+        Ok(Pushed::Taken(chunk.len()))
+    }
+
+    /// Marks the end of the input: what needed it comes from step.
+    ///
+    /// # Errors
+    /// Err(Error::StreamFinished) when called twice.
+    pub fn finish(&mut self) -> Result<()> {
+        {FINISH}
+        self.finished = true;
+        Ok(())
+    }
+
+{REBASE}    /// The next answer, then Done once the stream is complete or finished;
+    /// NeedInput(0) before.
+    pub fn step(&mut self) -> Result<Step<usize>> {
+        if let Some(v) = self.pending.pop_front() {
+            return Ok(Step::Match(v));
+        }
+        if self.complete || self.finished {
+            return Ok(Step::Done);
+        }
+        Ok(Step::NeedInput(0))
+    }
+}
+
+`))
+}
+
+// rustComponentStreamErrors are the From arms of the stream error cases, for
+// a config that streams.
+func rustComponentStreamErrors(iface string, cfg config.BuildConfig) string {
+	if !cfg.AnyStreaming() {
+		return ""
+	}
+	var b strings.Builder
+	for _, x := range [][2]string{{"StreamFinished", "StreamFinished"}, {"BelowFloor", "BelowFloor"},
+		{"PositionOverflow", "PositionOverflow"}, {"UnboundedBufferCap", "UnboundedBufferCap"},
+		{"RebaseNotNow", "RebaseNotNow"}, {"AttemptTooOld", "AttemptTooOld"}} {
+		fmt.Fprintf(&b, "            %s::ErrorCode::%s => Error::%s,\n", iface, x[0], x[1])
+	}
+	return b.String()
+}

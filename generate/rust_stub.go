@@ -14,27 +14,33 @@ import (
 // out is the full output path or "-" for stdout.
 func rustStub(cfg config.BuildConfig, out string) error {
 	sizes := searchSizesFor(cfg)
-	singleInner, err := genRustStubsInnerSized(cfg.Patterns, cfg.ImportModule, sizes)
+	mc := memCountFor(cfg)
+	singleInner, err := genRustStubsInnerCounted(cfg.Patterns, cfg.ImportModule, sizes, mc)
 	if err != nil {
 		return fmt.Errorf("generate Rust stub: %w", err)
 	}
-	setInner := genRustSetInnerSized(cfg, sizes)
+	setInner := genRustSetInnerCounted(cfg, sizes, mc)
 	if singleInner == "" && strings.Contains(setInner, "SearchBlock") {
 		// The block type and the notes helper ride with the single-pattern
 		// part, which a sets-only config does not have. Keyed on the TYPE, not
 		// on a call to the notes helper: a set whose blocks keep only a
 		// Backtracking budget (a merged build gives them no memo) names the
 		// type and calls nothing.
-		setInner = rustSearchPreamble(cfg.ImportModule) + setInner
+		setInner = rustSearchPreamble(cfg.ImportModule, mc) + setInner
 	}
 	allInner := singleInner + setInner
 	if allInner == "" {
 		return nil
 	}
+	allInner = rustCountPreamble(mc) + allInner
 	// `pub mod` is a Rust IDENTIFIER, so it takes rust_module; the
 	// #[link(wasm_import_module = …)] inside keeps the WIRE name. Both default
 	// to import_module, so a config setting neither is unchanged.
-	combined := lineCommentHeader + "\n" + wrapRustModule(rustErrorPreamble()+allInner, cfg.RustModuleName())
+	errs := rustErrorPreamble()
+	if cfg.AnyStreaming() {
+		errs = rustStreamErrorPreamble(true)
+	}
+	combined := lineCommentHeader + "\n" + wrapRustModule(errs+allInner, cfg.RustModuleName())
 	if out == "-" {
 		_, err := os.Stdout.WriteString(combined)
 		return err
@@ -57,6 +63,12 @@ func genRustSetInner(cfg config.BuildConfig) string {
 // genRustSetInnerSized is genRustSetInner with each set's split member
 // search blocks (search_stub.go); nil sizes means none.
 func genRustSetInnerSized(cfg config.BuildConfig, sizes map[string]compile.SearchSize) string {
+	return genRustSetInnerCounted(cfg, sizes, nil)
+}
+
+// genRustSetInnerCounted is genRustSetInnerSized with the max_memory count
+// (memcount.go); nil mc means none.
+func genRustSetInnerCounted(cfg config.BuildConfig, sizes map[string]compile.SearchSize, mc *memCount) string {
 	if !hasSetExports(cfg) {
 		return ""
 	}
@@ -73,6 +85,17 @@ func genRustSetInnerSized(cfg config.BuildConfig, sizes map[string]compile.Searc
 		fmt.Fprintf(&out, "/// Number of patterns in set %q. Sizes the match buffer: `find` can\n/// report at most this many matches at one position.\npub const %s: usize = %d;\n\n", s.Name, konst, n)
 		fmt.Fprintf(&out, "/// One past the largest pattern id set %q can report. Pattern ids index\n/// `patterns:` (then the set's own `regexps:`), so a set holding a few late-declared\n/// patterns has a small count and a large id space. Everything indexed BY an\n/// id — the gate array, the `_all` bitmask — is sized from this.\npub const %s: usize = %d;\n\n", s.Name, idKonst, idN)
 
+		if s.Streaming.On {
+			// A streaming set's capabilities are all streams (rust_stream.go).
+			for _, c := range s.Capabilities() {
+				src, err := genRustSetStream(cfg.ImportModule, c.Field, c.Name, sizes[c.Name].Stream, mc)
+				if err != nil {
+					src = "compile_error!(\"" + err.Error() + "\");\n"
+				}
+				out.WriteString(src)
+			}
+			continue
+		}
 		fmt.Fprintf(&out, "#[link(wasm_import_module = %q)]\nunsafe extern \"C\" {\n", cfg.ImportModule)
 		// Parameter lists come from the ONE descriptor in set_stub.go; only
 		// the Rust spelling of each is decided here.
@@ -88,8 +111,7 @@ func genRustSetInnerSized(cfg config.BuildConfig, sizes map[string]compile.Searc
 /// A set is unordered, so which id you get is unspecified when several match.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) if a member pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget: the engine
+/// Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine
 /// cannot tell whether the input matches, so Ok(None) — a definite "no" —
 /// would be a lie.
 pub fn %s(input: &[u8]) -> Result<Option<i32>> {
@@ -97,11 +119,11 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
     // Tested EXACTLY, not as "negative": -1 is a real answer (nothing matched)
     // and the sentinel means the engine gave up. Folding the two — which this
     // did — turns "unknown" into a confident "no".
-    if r == %d { return Err(Error::BacktrackOverflow); }
+    if r == %d { return Err(Error::OutOfMemory); }
     if r < 0 { Ok(None) } else { Ok(Some(r)) }
 }
 
-`, s.MatchAny, s.MatchAny, btOverflow)
+`, s.MatchAny, s.MatchAny, outOfMemory)
 		}
 		if s.MatchAll != "" {
 			fmt.Fprintf(&out, "/// Yields the id of every pattern matching the whole input.\n"+
@@ -112,14 +134,14 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
 				"pub fn %s(input: &[u8]) -> Result<impl Iterator<Item = i32> + '_> {\n", s.MatchAll)
 			if wide {
 				fmt.Fprintf(&out, `    let mut bits = [0u8; (%s + 7) / 8];
-    let n = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, bits.as_mut_ptr()) };
-    // The wide form returns a COUNT, so -2 can only be the sentinel: a
+%s    let n = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, bits.as_mut_ptr()) };
+%s    // The wide form returns a COUNT, so -2 can only be the sentinel: a
     // member's Backtracking probe gave up, and the bitmap is unknown, not empty.
-    if n == %d { return Err(Error::BacktrackOverflow); }
+    if n == %d { return Err(Error::OutOfMemory); }
     Ok((0..%s as i32).filter(move |k| bits[(*k / 8) as usize] & (1u8 << (*k %% 8)) != 0))
 }
 
-`, idKonst, s.MatchAll, btOverflow, idKonst)
+`, idKonst, rustCallTake(mc, (idN+7)/8), s.MatchAll, rustCallGive(mc, (idN+7)/8), outOfMemory, idKonst)
 			} else {
 				fmt.Fprintf(&out, `    let raw = unsafe { ffi_%s(input.as_ptr(), input.len() as i32) };
     // NO overflow sentinel here: the narrow form's return IS the bitmask, so
@@ -140,20 +162,20 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
 				"/// names a genuinely matching pattern, and no position is reported.\n"+
 				"///\n"+
 				"/// # Errors\n"+
-				"/// Err(Error::BacktrackOverflow) if a member pattern compiled to the\n"+
-				"/// Backtracking engine and the input exhausted its frame budget: the\n"+
+				"/// Err(Error::OutOfMemory) if the search could not get the memory it\n"+
+				"/// needed: the\n"+
 				"/// engine cannot tell whether the input matches, so Ok(None) — a definite\n"+
 				"/// \"no\" — would be a lie.\n"+
 				`pub fn %s(input: &[u8], offset: usize) -> Result<Option<i32>> {
     let r = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, offset as i32) };
     // -1 is a legitimate "no match", so the sentinel has to be tested for
     // exactly rather than folded into the r < 0 test below.
-    if r == %d { return Err(Error::BacktrackOverflow); }
+    if r == %d { return Err(Error::OutOfMemory); }
     if r < 0 { return Ok(None); }
     Ok(Some(r))
 }
 
-`, s.ScanAny, s.ScanAny, btOverflow)
+`, s.ScanAny, s.ScanAny, outOfMemory)
 		}
 		if s.ScanAll != "" {
 			fmt.Fprintf(&out, "/// Yields the id of every pattern matching somewhere at or after `offset`.\n"+
@@ -161,14 +183,14 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
 				"pub fn %s(input: &[u8], offset: usize) -> Result<impl Iterator<Item = i32> + '_> {\n", s.ScanAll)
 			if wide {
 				fmt.Fprintf(&out, `    let mut bits = [0u8; (%s + 7) / 8];
-    let n = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, offset as i32, bits.as_mut_ptr()) };
-    // The wide form returns a COUNT, so -2 can only be the sentinel: the
+%s    let n = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, offset as i32, bits.as_mut_ptr()) };
+%s    // The wide form returns a COUNT, so -2 can only be the sentinel: the
     // bitmap is then unknown, not empty.
-    if n == %d { return Err(Error::BacktrackOverflow); }
+    if n == %d { return Err(Error::OutOfMemory); }
     Ok((0..%s as i32).filter(move |k| bits[(*k / 8) as usize] & (1u8 << (*k %% 8)) != 0))
 }
 
-`, idKonst, s.ScanAll, btOverflow, idKonst)
+`, idKonst, rustCallTake(mc, (idN+7)/8), s.ScanAll, rustCallGive(mc, (idN+7)/8), outOfMemory, idKonst)
 			} else {
 				fmt.Fprintf(&out, `    let raw = unsafe { ffi_%s(input.as_ptr(), input.len() as i32, offset as i32) };
     // NO overflow sentinel here: the narrow form's return IS the bitmask, so
@@ -376,11 +398,29 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
             }
 `, abi.OverlapCacheWanted, planFn, config.SetOverlapHdrLazyOff/4)
 				cacheWanted = strings.ReplaceAll(cacheWanted, "%[4]s", onlyFn)
+				if mc != nil {
+					cacheWanted = rustCountCache(cacheWanted)
+				}
 				cacheArgs = "if self.cache.is_empty() { 0 } else { self.cache.as_mut_ptr() as u32 }, " +
 					"(self.cache.len() * 4) as u32"
 			}
 			gateField += cacheField
 			gateInit += cacheInit
+			takeFixed := ""
+			if mc != nil {
+				gateField += "    /// Bytes this iterator holds on the max_memory count; 0 before its first call.\n    held: u64,\n"
+				gateInit += " held: 0,"
+				fixed := 4*gateSlots + 12*n + 16
+				if len(blocks) > 0 {
+					fixed = 4*gateSlots + 12*n + 24 + len(blocks)*abi.SearchBlockBytes
+				}
+				// The cache's header, when the plan gave one, is held from
+				// construction; counted with the rest at the first call.
+				takeFixed = fmt.Sprintf("            if self.held == 0 {\n"+
+					"                let fixed = %d + %s;\n"+
+					"                if !rx_take(fixed) { self.done = true; return Some(Err(Error::OutOfMemory)); }\n"+
+					"                self.held = fixed;\n            }\n", fixed, rustCacheHeldExpr(cacheField != ""))
+			}
 			gateArg := "{ self.scratch = [" + fmt.Sprint(abi.FindScratchMagic) +
 				"u32, self.gates.as_mut_ptr() as u32, " + cacheArgs + "]; self.scratch.as_mut_ptr() }, "
 			afterCall, failCheck := "", ""
@@ -388,14 +428,18 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
 				gateArg = "{ self.scratch = [" + fmt.Sprint(abi.FindScratchMagicBlocks) +
 					"u32, self.gates.as_mut_ptr() as u32, " + cacheArgs + ", self.blocks.as_mut_ptr() as u32, " +
 					fmt.Sprint(len(blocks)) + "]; self.scratch.as_mut_ptr() }, "
+				heldArg := ""
+				if mc != nil {
+					heldArg = ", &mut self.held"
+				}
 				for k, sz := range blocks {
 					if sz.NotesBytes > 0 {
-						afterCall += fmt.Sprintf("            if let Err(e) = search_notes(&mut self.blocks[%d], &mut self.notes[%d], self.input.len(), %d) {\n"+
-							"                self.failed.get_or_insert(e);\n            }\n", k, k, sz.NotesBytes)
+						afterCall += fmt.Sprintf("            if let Err(e) = search_notes(&mut self.blocks[%d], &mut self.notes[%d], self.input.len(), %d%s) {\n"+
+							"                self.failed.get_or_insert(e);\n            }\n", k, k, sz.NotesBytes, heldArg)
 					}
 					if sz.BTMemoBytes > 0 {
-						afterCall += fmt.Sprintf("            if let Err(e) = search_btmemo(&mut self.blocks[%d], &mut self.btmemos[%d], self.input.len(), %d) {\n"+
-							"                self.failed.get_or_insert(e);\n            }\n", k, k, sz.BTMemoBytes)
+						afterCall += fmt.Sprintf("            if let Err(e) = search_btmemo(&mut self.blocks[%d], &mut self.btmemos[%d], self.input.len(), %d%s) {\n"+
+							"                self.failed.get_or_insert(e);\n            }\n", k, k, sz.BTMemoBytes, heldArg)
 					}
 				}
 				if afterCall != "" {
@@ -433,13 +477,13 @@ impl<'a> Iterator for %s<'a> {
                 }));
             }
 %s            if self.done { return None; }
-            let n = unsafe {
+%s            let n = unsafe {
                 ffi_%s(self.input.as_ptr(), self.input.len() as i32, self.from,
                     %sself.buf.as_mut_ptr() as *mut i32, %s as i32)
             };
 %s            // Before the scan-finished test: -2 means the engine gave up and
             // does not know, so ending iteration here would report success.
-            if n == %d { self.done = true; return Some(Err(Error::BacktrackOverflow)); }
+            if n == %d { self.done = true; return Some(Err(Error::OutOfMemory)); }
             // And -4 the same way: the answer cache's header is malformed, so
             // the drive is not finished and cannot say what is left.
             if n == %d { self.done = true; return Some(Err(Error::MalformedCache)); }
@@ -456,14 +500,17 @@ impl<'a> Iterator for %s<'a> {
     }
 }
 
-`, gateDoc, allocDoc, iterName, gateField, bufField, iterName, failCheck, s.Find, gateArg, konst,
-				cacheWanted, btOverflow, malformedCache, outOfOrder, afterCall)
+`, gateDoc, allocDoc, iterName, gateField, bufField, iterName, failCheck, takeFixed, s.Find, gateArg, konst,
+				cacheWanted, outOfMemory, malformedCache, outOfOrder, afterCall)
 			fmt.Fprintf(&out, "impl std::iter::FusedIterator for %s<'_> {}\n\n", iterName)
+			if mc != nil {
+				fmt.Fprintf(&out, "impl Drop for %s<'_> {\n    fn drop(&mut self) {\n        rx_give(self.held);\n    }\n}\n\n", iterName)
+			}
 			fmt.Fprintf(&out, "/// Starts a scan at `offset`. Each step yields one match.\n"+
 				"///\n"+
 				"/// # Errors\n"+
-				"/// An item is Err(Error::BacktrackOverflow) if a member pattern compiled to\n"+
-				"/// the Backtracking engine and the input exhausted its frame budget: the\n"+
+				"/// An item is Err(Error::OutOfMemory) if the search could not get the\n"+
+				"/// memory it needed: the\n"+
 				"/// engine cannot tell whether more matches exist, so simply ending\n"+
 				"/// iteration would be a lie. The iterator is fused, so it yields nothing\n"+
 				"/// after that.\n"+
@@ -503,12 +550,18 @@ func genRustStubsInner(entries []config.PatternEntry, importModule string) (stri
 // genRustStubsInnerSized is genRustStubsInner with each export's search block
 // (search_stub.go); nil sizes means none.
 func genRustStubsInnerSized(entries []config.PatternEntry, importModule string, sizes map[string]compile.SearchSize) (string, error) {
+	return genRustStubsInnerCounted(entries, importModule, sizes, nil)
+}
+
+// genRustStubsInnerCounted is genRustStubsInnerSized with the max_memory count
+// (memcount.go); nil mc means none.
+func genRustStubsInnerCounted(entries []config.PatternEntry, importModule string, sizes map[string]compile.SearchSize, mc *memCount) (string, error) {
 	var bodyParts []string
 	if anySearchBlock(sizes) {
-		bodyParts = append(bodyParts, rustSearchPreamble(importModule))
+		bodyParts = append(bodyParts, rustSearchPreamble(importModule, mc))
 	}
 	for _, re := range entries {
-		body, err := genRustStubsForEntrySized(re, importModule, sizes)
+		body, err := genRustStubsForEntrySized(re, importModule, sizes, mc)
 		if err != nil {
 			return "", err
 		}
@@ -549,17 +602,33 @@ func genRustStubFile(entries []config.PatternEntry, importModule string) (string
 
 // genRustStubsForEntrySized generates the Rust stub content for a single
 // entry, with each export's search block; nil sizes means none.
-func genRustStubsForEntrySized(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize) (string, error) {
+func genRustStubsForEntrySized(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize, mc *memCount) (string, error) {
 	var out string
 	written := false
 
+	if re.Streaming.On {
+		for _, f := range []string{re.MatchFunc, re.FindFunc} {
+			if f == "" {
+				continue
+			}
+			src, err := genRustStream(re, importModule, sizes[f].Stream, mc)
+			if err != nil {
+				return "", err
+			}
+			out += src
+			written = true
+		}
+		re.MatchFunc, re.FindFunc = "", ""
+	}
 	if re.MatchFunc != "" {
 		out += genRustMatchStub(importModule, re.MatchFunc)
 		written = true
 	}
 	if re.FindFunc != "" {
-		out += rustWithSearch(genRustFindIterStub(importModule, re.FindFunc), re.FindFunc,
-			iterTypeName(re.FindFunc), sizes[re.FindFunc], false)
+		sz := sizes[re.FindFunc]
+		src := rustWithSearch(genRustFindIterStub(importModule, re.FindFunc), re.FindFunc,
+			iterTypeName(re.FindFunc), sz, false)
+		out += rustWithCount(src, re.FindFunc, iterTypeName(re.FindFunc), searchFixedBytes(sz), sz, mc, false)
 		written = true
 	}
 	if re.GroupsFunc != "" {
@@ -567,8 +636,10 @@ func genRustStubsForEntrySized(re config.PatternEntry, importModule string, size
 		if err != nil {
 			return "", err
 		}
-		out += rustWithSearch(genRustGroupsIterStub(importModule, re.GroupsFunc, re.GroupsExportName(), true, numGroups),
-			re.GroupsExportName(), iterTypeName(re.GroupsFunc), sizes[re.GroupsFunc], true)
+		sz := sizes[re.GroupsFunc]
+		src := rustWithSearch(genRustGroupsIterStub(importModule, re.GroupsFunc, re.GroupsExportName(), true, numGroups),
+			re.GroupsExportName(), iterTypeName(re.GroupsFunc), sz, true)
+		out += rustWithCount(src, re.GroupsExportName(), iterTypeName(re.GroupsFunc), searchFixedBytes(sz)+numGroups*2*4, sz, mc, true)
 		out += genRustGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups)
 		written = true
 	}
@@ -616,18 +687,17 @@ unsafe extern "C" {
 /// does not match. The match is anchored: it starts at the beginning of input.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) if the pattern compiled to the Backtracking
-/// engine and the input exhausted its frame budget: the engine cannot tell
+/// Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine cannot tell
 /// whether the input matches, so Ok(None) — a definite "no" — would be a lie.
 pub fn %s(input: &[u8]) -> Result<Option<usize>> {
     match unsafe { %s(input.as_ptr(), input.len()) } {
         n if n >= 0 => Ok(Some(n as usize)),
-        %d => Err(Error::BacktrackOverflow),
+        %d => Err(Error::OutOfMemory),
         _ => Ok(None),
     }
 }
 
-`, importModule, funcName, ffiName, funcName, ffiName, btOverflow)
+`, importModule, funcName, ffiName, funcName, ffiName, outOfMemory)
 }
 
 // genRustFindIterStub generates a find iterator.
@@ -668,7 +738,7 @@ impl<'a> Iterator for %s<'a> {
         // search begins, it does not truncate what the engine can see behind
         // it. Positions come back absolute.
         match unsafe { %s(self.input.as_ptr(), self.input.len(), self.offset) } {
-            %d => { self.done = true; Some(Err(Error::BacktrackOverflow)) }
+            %d => { self.done = true; Some(Err(Error::OutOfMemory)) }
             -1 => { self.done = true; None }
             n  => {
                 let abs_start = (n as u64 >> 32) as usize;
@@ -701,8 +771,7 @@ impl std::iter::FusedIterator for %s<'_> {}
 /// real preceding byte rather than a slice edge.
 ///
 /// # Errors
-/// An item is Err(Error::BacktrackOverflow) if the pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget: the engine
+/// An item is Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine
 /// cannot tell whether more matches exist, so simply ending iteration would be
 /// a lie. The iterator is fused, so it yields nothing after that.
 ///
@@ -712,7 +781,7 @@ pub fn %s(input: &[u8], offset: usize) -> %s<'_> {
     %s { input, offset, prev_end: None, done: false }
 }
 
-`, importModule, funcName, ffiName, iterName, iterName, ffiName, btOverflow, iterName, funcName, iterName, iterName)
+`, importModule, funcName, ffiName, iterName, iterName, ffiName, outOfMemory, iterName, funcName, iterName, iterName)
 }
 
 // genRustGroupsIterStub generates a capture-groups iterator.
@@ -759,7 +828,7 @@ impl<'a> Iterator for %s<'a> {
             let r = unsafe { %s(self.input.as_ptr(), self.input.len(), slots.as_mut_ptr(), self.offset) };
             if r == %d {
                 self.done = true;
-                return Some(Err(Error::BacktrackOverflow));
+                return Some(Err(Error::OutOfMemory));
             }
             if r < 0 {
                 // Terminal, not "try the next position". the
@@ -810,14 +879,13 @@ impl std::iter::FusedIterator for %s<'_> {}
 /// Positions are absolute byte offsets.
 ///
 /// # Errors
-/// An item is Err(Error::BacktrackOverflow) if the pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget. The iterator
+/// An item is Err(Error::OutOfMemory) if the search could not get the memory it needed. The iterator
 /// is fused, so it yields nothing after that.
 pub fn %s(input: &[u8], offset: usize) -> %s<'_> {
     %s { input, offset, prev_end: None, done: false }
 }
 
-`, iterName, iterName, slotCount, ffiName, btOverflow, numGroups, numGroups, iterName, funcName, iterName, iterName)
+`, iterName, iterName, slotCount, ffiName, outOfMemory, numGroups, numGroups, iterName, funcName, iterName, iterName)
 }
 
 // rustABIParam spells one set-ABI parameter in Rust. The descriptor in
@@ -936,11 +1004,12 @@ func rustErrorPreamble() string {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The Backtracking engine exhausted its frame budget mid-search. The
-    /// result is UNKNOWN — NOT "no match". Reporting it as "no" would be a
-    /// false negative that scales with input length and carries no diagnostic,
-    /// which is the failure this type exists to prevent.
-    BacktrackOverflow,
+    /// The search could not get the memory it needed: the allocator failed, or
+    /// max_memory would be passed. The result is UNKNOWN — NOT "no match".
+    /// Reporting it as "no" would be a false negative that scales with input
+    /// length and carries no diagnostic, which is the failure this type exists
+    /// to prevent.
+    OutOfMemory,
     /// The overlapping answer cache handed to an overlapping set's find had a
     /// malformed header — a stride below 1, or a layout that does not
     /// describe what the sweep would have written. The scan is
@@ -959,10 +1028,10 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::BacktrackOverflow => write!(
+            Error::OutOfMemory => write!(
                 f,
-                "regexped: backtracking stack overflow — input too large for this \
-                 pattern's frame budget; the match result is unknown, not negative \
+                "regexped: out of memory — the search could not get the memory it \
+                 needed; the match result is unknown, not negative \
                  (see docs/engines.md)"
             ),
             Error::MalformedCache => write!(

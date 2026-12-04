@@ -333,6 +333,8 @@ func ValidateConfig(cfg *BuildConfig) error {
 		}
 	}
 
+	problems = append(problems, streamExportProblems(cfg)...)
+
 	// Reserved words, PER LANGUAGE: the keywords of the one language whose stub
 	// this config generates, and WIT's when a WIT document is produced. A config
 	// that generates no source is not keyword-checked at all.
@@ -574,14 +576,18 @@ func quoteAll(names []string) []string {
 // (TestSharedSymbolsMirrorIsInStep), which is the only thing that keeps a copy
 // honest.
 var stubSharedSymbols = map[string][]string{
-	"go": {"Span", "ErrBacktrackOverflow", "ErrMalformedCache", "ErrOutOfOrder", "SetMatch",
-		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search"},
+	"go": {"Span", "ErrOutOfMemory", "ErrMalformedCache", "ErrOutOfOrder", "SetMatch",
+		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search",
+		"rxMemHeld", "rxMemTake", "rxMemGive", "rxMaxMemory", "rxModuleMemory", "rxStreamError"},
 	"ts": {"SetMatch"},
-	"as": {"SetMatch", "RX_ERR_BT_OVERFLOW", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
+	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
-		"RX_ERR_BT_OVERFLOW", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
+		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
 		"REGEXPED_TYPES_DEFINED", "rx_search_set_",
+		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
+		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR",
+		"RX_ERR_POSITION_OVERFLOW", "RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
 	},
 	// Rust is deliberately absent from the SHARED list for the same reason it
 	// is in generate: `pub mod <import_module>` isolates every stub. Its own
@@ -667,7 +673,24 @@ func cHeaderScopeNames() map[string]string {
 // itself: the shared symbols plus the private helpers.
 func stubHelperNames(stubType string) []string {
 	out := append([]string(nil), stubSharedSymbols[stubType]...)
+	out = append(out, streamSharedSymbols[stubType]...)
 	return append(out, stubPrivateHelpers[stubType]...)
+}
+
+// streamSharedSymbols are the names a STREAMING stub declares that the user
+// did not name: the step and push types and their constants, which take the
+// `namespace:` prefix like the shared symbols above. Kept apart from
+// stubSharedSymbols because no generator emits them yet, and that list
+// mirrors what the generators emit. Denied unconditionally, as the helpers
+// are: turning streaming on must not make a working config's export names
+// collide.
+var streamSharedSymbols = map[string][]string{
+	"rust": {"Step", "Pushed"},
+	"go":   {"Step", "StepKind", "StepMatch", "StepNeedInput", "StepDone"},
+	"js":   {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
+	"ts":   {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
+	"as":   {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
+	"c":    {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
 }
 
 // StubSharedSymbolsForValidation exposes the mirror above so the generate
@@ -953,6 +976,38 @@ func validateExportsForStubType(cfg *BuildConfig, stubType string) []string {
 		}
 	}
 
+	// (3c) The STREAM type a streaming export declares, by the same rule as
+	// the iterator type: Go and TypeScript `<f>Stream`, AssemblyScript the
+	// PascalCase form plus `Stream`. Reserved for every export that CAN
+	// stream, whether or not its entry streams today, so turning streaming on
+	// never makes a working config's names collide. (Rust's `<F>Stream` is a
+	// type and its exports are functions, which Rust keeps apart; C's
+	// `rx_<f>_stream_t` is in derivedHelperNames.)
+	if stubType == "go" || stubType == "ts" || stubType == "as" {
+		streamOf := func(name string) string {
+			if stubType == "as" {
+				return pascalCase(name) + "Stream"
+			}
+			return name + "Stream"
+		}
+		deny := map[string]exportRef{}
+		for _, r := range refs {
+			if streamableFields[r.field] {
+				deny[streamOf(r.name)] = r
+			}
+		}
+		for _, r := range refs {
+			emitted := r.name
+			if stubType == "as" {
+				emitted = pascalCase(r.name)
+			}
+			if owner, clash := deny[emitted]; clash && owner.name != r.name {
+				problems = append(problems, fmt.Sprintf("%s: %s %q collides with the stream type the %s generator declares for %s %s %q when it streams; rename one",
+					r.owner, r.field, r.name, stubType, owner.owner, owner.field, owner.name))
+			}
+		}
+	}
+
 	// (4) Collisions with the constants a generator derives from a SET NAME.
 	// Unlike (1), these are not a fixed list: `<SET>_PATTERN_COUNT` and its
 	// three siblings are built from the set's own name, so what is reserved
@@ -1061,6 +1116,31 @@ func derivedExportSuffixes(field, stubType string) []string {
 // with no cache, a pattern with no notes), so each is denied unconditionally,
 // as the private helpers are.
 func derivedHelperNames(field, name, stubType string) []string {
+	out := baseHelperNames(field, name, stubType)
+	if stubType == "c" && streamableFields[field] {
+		out = append(out, cStreamNames(field, name)...)
+	}
+	return out
+}
+
+// cStreamNames is what the C stub declares for a streaming export `<f>`: the
+// stream type and the functions the caller calls — open, push, step, finish,
+// close, rebase where the stream has one, and for a find stream the
+// caller-owned buffers' setters and sizes. Reserved for every export that can
+// stream, whether or not its entry streams today.
+func cStreamNames(field, name string) []string {
+	out := []string{"rx_" + name + "_stream_t", name + "_open", name + "_push", name + "_step", name + "_finish", name + "_close"}
+	if field == "match_func" || IsFindStreamField(field) {
+		out = append(out, name+"_rebase")
+	}
+	if IsFindStreamField(field) {
+		out = append(out, name+"_set_input", name+"_set_notes", name+"_input_min", name+"_notes_max")
+	}
+	return out
+}
+
+// baseHelperNames is derivedHelperNames without the stream names.
+func baseHelperNames(field, name, stubType string) []string {
 	switch stubType {
 	case "c":
 		iter := []string{name + "_init", name + "_next", name + "_free", name + "_notes_bytes", name + "_set_notes",
@@ -1303,3 +1383,32 @@ func pascalCase(s string) string {
 // it against generate.derivedFuncName. See StubSharedSymbolsForValidation for
 // why the copy exists at all. Not part of the config API otherwise.
 func DerivedNameForValidation(base, suffix string) string { return derivedName(base, suffix) }
+
+// streamExportProblems refuses an export name that is also a module export a
+// streaming export derives (StreamExportNames): `find_func: url` streams as
+// url_open, url_push … and a second export named url_push would duplicate
+// it. Reserved for every export that CAN stream, whether or not its entry
+// streams today, so turning streaming on never makes a working config's names
+// collide — the rule the `_batch` suffix follows.
+func streamExportProblems(cfg *BuildConfig) []string {
+	var problems []string
+	refs := exportNameRefs(cfg)
+	derived := map[string]exportRef{}
+	for _, r := range refs {
+		if !streamableFields[r.field] {
+			continue
+		}
+		// No two exports derive one name: no suffix ends with another, so
+		// a+s1 == b+s2 needs a == b, a duplicate reported elsewhere.
+		for _, n := range StreamExportNames(r.field, r.name) {
+			derived[n] = r
+		}
+	}
+	for _, r := range refs {
+		if owner, clash := derived[r.name]; clash {
+			problems = append(problems, fmt.Sprintf("%s: %s %q collides with the export %q the streaming form of %s %s %q has; rename one",
+				r.owner, r.field, r.name, r.name, owner.owner, owner.field, owner.name))
+		}
+	}
+	return problems
+}

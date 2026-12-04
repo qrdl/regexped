@@ -1,0 +1,691 @@
+package compile
+
+import (
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
+)
+
+// A streaming match_func compiles to its four stream exports and no
+// whole-input match export, in a standalone and an embedded module, beside
+// the entry's other exports and in a config with sets; every module
+// validates. What the exports ANSWER is checked by running them
+// (tools/re2test -stream, tools/fuzz's stream tests): the module has no WASM
+// runtime.
+func TestStreamMatchModule(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	entries := []config.PatternEntry{
+		{Regexp: `a(?:b*c)?`, Name: "p", MatchFunc: "pm", Streaming: on},
+		{Regexp: `(x)y+`, Name: "q", MatchFunc: "qm", GroupsFunc: "qg", Streaming: on},
+		{Regexp: `[^\x00-\x{10FFFF}]`, MatchFunc: "never", Streaming: on}, // dead after any byte
+		{Regexp: `z+`, MatchFunc: "plain"},
+	}
+	for _, standalone := range []bool{true, false} {
+		w, _, err := Compile(entries, 0, standalone)
+		if err != nil {
+			t.Fatalf("standalone=%v: %v", standalone, err)
+		}
+		validateWASM(t, w)
+		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push", "qg", "never_open", "plain"} {
+			if !moduleExports(w, name) {
+				t.Errorf("standalone=%v: no export %q", standalone, name)
+			}
+		}
+		for _, name := range []string{"pm", "qm", "pm_next", "pm_discardable"} {
+			if moduleExports(w, name) {
+				t.Errorf("standalone=%v: export %q", standalone, name)
+			}
+		}
+	}
+	// In a config with sets (the set assembler).
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{
+		{Name: "s", MatchAny: "s_any", Patterns: config.PatternSelector{All: true}},
+	}}
+	for _, out := range []string{"", "merged.wasm"} {
+		cfg.Output = out
+		w, _, err := CompileFile(cfg, "")
+		if err != nil {
+			t.Fatalf("with a set, output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "s_any"} {
+			if !moduleExports(w, name) {
+				t.Errorf("with a set, output %q: no export %q", out, name)
+			}
+		}
+		if moduleExports(w, "pm") {
+			t.Errorf("with a set, output %q: whole-input export pm", out)
+		}
+	}
+}
+
+// The stream's StreamSize reaches the stubs through SearchSizes, under the
+// match_func's name.
+func TestStreamMatchSize(t *testing.T) {
+	cfg := config.BuildConfig{Patterns: []config.PatternEntry{
+		{Regexp: `ab+`, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}},
+		{Regexp: `ab+`, MatchFunc: "w"},
+	}}
+	m, err := SearchSizes(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m["m"].Stream
+	if s == nil || !s.OneShot || s.StateBytes != smBlockBytes || s.OutBytes != abi.StreamOutMinBytes {
+		t.Fatalf("m: %+v", s)
+	}
+	if m["w"].Stream != nil {
+		t.Errorf("w: a whole-input match has a StreamSize")
+	}
+}
+
+// Over max_states, the streaming match_func is a compile error naming
+// streaming and both remedies.
+func TestStreamMatchOverLimit(t *testing.T) {
+	re := config.PatternEntry{Regexp: `(?:a|b)*a(?:a|b){10}`, Name: "big", MatchFunc: "m",
+		Streaming: config.StreamingConfig{On: true, MaxStates: 64}}
+	_, _, err := Compile([]config.PatternEntry{re}, 0, true)
+	if err == nil {
+		t.Fatal("compiled")
+	}
+	for _, w := range []string{"STREAMING", "max_states", "turn streaming off"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("%q lacks %q", err, w)
+		}
+	}
+}
+
+// The tables are the automaton's: a Go walk over the emitted bytes, as push
+// and finish walk them, answers as the whole-input match does (the reference
+// full match), including the end of the input when it matches.
+func TestStreamMatchTables(t *testing.T) {
+	for _, c := range []struct {
+		pat string
+		in  string
+	}{
+		{`a(?:b*c)?`, "abbbx"}, {`a(?:b*c)?`, "abbc"}, {`a(?:b*c)?`, "a"}, {`a+`, "aab"}, {`a|ab`, "ab"},
+		{`a|ab`, "abc"}, {`(?:ab|a)$`, "ab"}, {`x*`, ""}, {`x*`, "y"}, {`\bfoo\b`, "foo"}, {`\bfoo\b`, "foox"},
+		{`[^\x00-\xff]`, "a"},
+	} {
+		re := config.PatternEntry{Regexp: c.pat, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}
+		rp := sfProgTest(t, c.pat, false)
+		m, seg, _, err := buildStreamMatchEmit(re, rp, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := walkMatchTables(m, parseDataSegments(seg)[0].data, []byte(c.in))
+		want := -1
+		if refFullMatch(rp.prog, []byte(c.in)) {
+			want = len(c.in)
+		}
+		if got != want {
+			t.Errorf("%s over %q: tables %d, reference %d", c.pat, c.in, got, want)
+		}
+	}
+}
+
+// walkMatchTables runs the emitted tables over in, as push and finish do: the
+// end of the input when it matches, -1 otherwise.
+func walkMatchTables(m *streamMatchEmit, data []byte, in []byte) int {
+	base := m.cmapOff
+	nc := int32(len(m.auto.reps))
+	st := m.start
+	for _, c := range in {
+		e := binary.LittleEndian.Uint32(data[m.transOff-base+4*(st*nc+int32(data[c])):])
+		if e&smDead != 0 {
+			return -1
+		}
+		st = int32(e & 0xFFFF)
+	}
+	if data[m.acceptOff-base+st] == 0 {
+		return -1
+	}
+	return len(in)
+}
+
+// --verbose names the stream (A7): its shape, automaton and fixed memory, at
+// both levels; the entry's whole-input export is gone from its exports.
+func TestStreamMatchReport(t *testing.T) {
+	cfg := config.BuildConfig{Patterns: []config.PatternEntry{
+		{Regexp: `ab+c`, Name: "p", MatchFunc: "pm", Streaming: config.StreamingConfig{On: true}},
+	}}
+	rep := reportOf(t, cfg)
+	if len(rep.Patterns) != 1 || len(rep.Patterns[0].Streams) != 1 {
+		t.Fatalf("%+v", rep.Patterns)
+	}
+	p := rep.Patterns[0]
+	st := p.Streams[0]
+	if st.Export != "pm" || st.Of != "match_func" || st.Shape != "one-shot" || st.States == 0 ||
+		st.StateBytes != smBlockBytes || st.OutBytes != abi.StreamOutMinBytes {
+		t.Errorf("%+v", st)
+	}
+	if len(p.Exports) != 0 || !strings.Contains(p.EngineReason, "streaming only") {
+		t.Errorf("exports %v, reason %q", p.Exports, p.EngineReason)
+	}
+	for _, level := range []VerboseLevel{VerboseBrief, VerboseFull} {
+		r := &Reporter{}
+		if _, err := CompileModule(cfg, r); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		if err := r.Write(&b, level, VerbosePlain); err != nil {
+			t.Fatal(err)
+		}
+		want := "match(stream)"
+		if level == VerboseFull {
+			want = "stream: match_func pm — one-shot, anchored, whole input"
+		}
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%s: %q lacks %q", level, b.String(), want)
+		}
+	}
+}
+
+func streamMIB(t *testing.T, size string) config.StreamingConfig {
+	t.Helper()
+	m, err := config.ParseMemorySize(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config.StreamingConfig{On: true, MaxInputBuffer: m}
+}
+
+// A streaming find_func compiles to its six stream exports and no
+// whole-input find, standalone and embedded, beside other exports and in a
+// config with sets; every module validates.
+func TestStreamFindModule(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	tru := true
+	entries := []config.PatternEntry{
+		{Regexp: `AKIA[0-9A-Z]{16}\b`, Name: "aws", FindFunc: "af", Streaming: on},
+		{Regexp: `(x)y+`, Name: "q", FindFunc: "qf", GroupsFunc: "qg", MatchFunc: "qm", Streaming: on},
+		{Regexp: `^abc`, FindFunc: "anchored", Streaming: on},
+		{Regexp: `[^\x00-\x{10FFFF}]`, FindFunc: "never", Streaming: on},
+		{Regexp: `x*`, FindFunc: "empty", Streaming: config.StreamingConfig{On: true, ResultsPerCall: 4}},
+		{Regexp: `\pL+`, FindFunc: "uni", Streaming: on},
+		{Regexp: `é*`, FindFunc: "uempty", Streaming: on},                                                                                              // an empty match pending inside a character
+		{Regexp: `(?:a\w*z)?`, FindFunc: "unbrej", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "64KiB").MaxInputBuffer}}, // a row a guard rejects
+		{Regexp: `a\w*z|a`, FindFunc: "unb", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "64KiB").MaxInputBuffer}},
+		{Regexp: `"[^"]*"x|"`, FindFunc: "unbu", Unicode: &tru, Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "1GiB").MaxInputBuffer}},
+		{Regexp: `z+`, FindFunc: "plain"},
+	}
+	for _, standalone := range []bool{true, false} {
+		w, _, err := Compile(entries, 0, standalone)
+		if err != nil {
+			t.Fatalf("standalone=%v: %v", standalone, err)
+		}
+		validateWASM(t, w)
+		for _, name := range append(config.StreamExportNames("find_func", "af"), "qf_next", "qm_push", "qg", "plain", "never_open", "uni_next") {
+			if !moduleExports(w, name) {
+				t.Errorf("standalone=%v: no export %q", standalone, name)
+			}
+		}
+		for _, name := range []string{"af", "qf", "qm"} {
+			if moduleExports(w, name) {
+				t.Errorf("standalone=%v: export %q", standalone, name)
+			}
+		}
+	}
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{
+		{Name: "s", Find: "s_find", Patterns: config.PatternSelector{All: true}},
+	}}
+	for _, out := range []string{"", "merged.wasm"} {
+		cfg.Output = out
+		w, _, err := CompileFile(cfg, "")
+		if err != nil {
+			t.Fatalf("with a set, output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+		if !moduleExports(w, "af_next") || !moduleExports(w, "s_find") {
+			t.Errorf("with a set, output %q: exports", out)
+		}
+	}
+	m, err := SearchSizes(config.BuildConfig{Patterns: entries[:1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := m["af"].Stream; s == nil || s.OneShot || s.ResultsPerCall != 1 || s.OutBytes != 8 || s.InputMin < 5 || s.StateBytes <= sfbRegs {
+		t.Errorf("af: %+v", s)
+	}
+	m, err = SearchSizes(config.BuildConfig{Patterns: entries[len(entries)-3 : len(entries)-1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a\w*z|a: one row; a 64 KiB cap is 65,536 records of 1 byte.
+	if s := m["unb"].Stream; s == nil || s.NotesMax != 65536 || s.InputMin != 65540 || s.StateBytes%8 != 0 {
+		t.Errorf("unb: %+v", s)
+	}
+	// A 1 GiB cap passes 2^30 bytes of notes: capped there.
+	if s := m["unbu"].Stream; s == nil || s.NotesMax <= 1<<29 || s.NotesMax > 1<<30 {
+		t.Errorf("unbu: %+v", s)
+	}
+}
+
+// The streaming find's compile errors: an unbounded read-past opted in is not
+// built yet; max_input_buffer below K + 4 names both numbers.
+func TestStreamFindErrors(t *testing.T) {
+	ub, err := config.ParseMemorySize("64KB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		re   config.PatternEntry
+		want []string
+	}{
+		{config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: ub,
+			MaxInputBuffer: streamMIB(t, "1KB").MaxInputBuffer}},
+			[]string{"max_input_buffer: 1KB", "below the 64004 bytes", "64000 bytes it may keep"}},
+		{config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", Streaming: config.StreamingConfig{On: true}},
+			[]string{"unbounded number of bytes", "unbounded_buffer"}},
+		{config.PatternEntry{Regexp: `abcd|ab`, FindFunc: "f", Streaming: streamMIB(t, "5")},
+			[]string{"max_input_buffer: 5", "below the 6 bytes", "at least 6"}},
+		{config.PatternEntry{Regexp: `(?:a|b)*a(?:a|b){10}`, FindFunc: "f", Streaming: config.StreamingConfig{On: true, MaxStates: 64}},
+			[]string{"over max_states (64 states)"}},
+	} {
+		_, _, err := Compile([]config.PatternEntry{c.re}, 0, true)
+		if err == nil {
+			t.Errorf("%s: compiled", c.re.Regexp)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: %q lacks %q", c.re.Regexp, err, w)
+			}
+		}
+	}
+	if _, _, err := Compile([]config.PatternEntry{{Regexp: `abcd|ab`, FindFunc: "f", Streaming: streamMIB(t, "6")}}, 0, true); err != nil {
+		t.Errorf("max_input_buffer at K + 4: %v", err)
+	}
+}
+
+// The streaming find's report: its shape, automaton, K and the input
+// buffer's bounds, at both levels.
+func TestStreamFindReport(t *testing.T) {
+	cfg := config.BuildConfig{Patterns: []config.PatternEntry{
+		{Regexp: `abcd|ab`, Name: "p", FindFunc: "pf", Streaming: streamMIB(t, "1KiB")},
+	}}
+	rep := reportOf(t, cfg)
+	if len(rep.Patterns) != 1 || len(rep.Patterns[0].Streams) != 1 {
+		t.Fatalf("%+v", rep.Patterns)
+	}
+	st := rep.Patterns[0].Streams[0]
+	if st.Export != "pf" || st.Of != "find_func" || st.Shape != "find" || st.States == 0 ||
+		st.ReadPast != 2 || st.InputMin != 6 || st.MaxInputBuffer != 1024 || st.OutBytes != abi.StreamFindEntryBytes {
+		t.Errorf("%+v", st)
+	}
+	r := &Reporter{}
+	if _, err := CompileModule(cfg, r); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := r.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"stream: find_func pf — find", "reads up to 2 B past a match (K); input buffer at least 6 B, up to max_input_buffer"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%q lacks %q", b.String(), want)
+		}
+	}
+	cfg = config.BuildConfig{Patterns: []config.PatternEntry{
+		{Regexp: `a\w*z|a`, Name: "u", FindFunc: "uf", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "64KiB").MaxInputBuffer}},
+	}}
+	st = reportOf(t, cfg).Patterns[0].Streams[0]
+	if !st.Unbounded || st.ReadPast != 65536 || st.NotesRecordBytes != 1 || st.NotesMaxBytes != 65536 {
+		t.Errorf("%+v", st)
+	}
+	r = &Reporter{}
+	if _, err := CompileModule(cfg, r); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := r.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"reads past a match without bound, keeps at most 65536 B (unbounded_buffer, K)", "notes: 1 B per kept byte, up to 64.0 KiB per open stream"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%q lacks %q", b.String(), want)
+		}
+	}
+
+	// The idle skip each kind of pattern gets, and its line.
+	on := config.StreamingConfig{On: true}
+	for _, c := range []struct{ re, want string }{
+		{`secret[0-9]+`, `prefix literal "secret", SIMD scan`},
+		{`[A-Z]{8,}`, "SIMD probe for 26 bytes that leave idleness"},
+		{`(?:x|y)z`, "SIMD probe for 2 bytes that leave idleness, then 3 that keep the attempt"}, // z, and x / y starting a new one
+		{`[a-zA-Z]{2,8}://x`, ""}, // letters: too dense in text
+	} {
+		cfg = config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: c.re, Name: "s", FindFunc: "sf", Streaming: on}}}
+		if got := reportOf(t, cfg).Patterns[0].Streams[0].IdleSkip; !strings.HasPrefix(got, c.want) || (c.want == "") != (got == "") {
+			t.Errorf("%s: idle skip %q, want %q", c.re, got, c.want)
+		}
+		if c.want == "" {
+			continue
+		}
+		r = &Reporter{}
+		if _, err := CompileModule(cfg, r); err != nil {
+			t.Fatal(err)
+		}
+		b.Reset()
+		if err := r.Write(&b, VerboseFull, VerbosePlain); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(b.String(), "while idle: "+c.want) {
+			t.Errorf("%s: %q lacks the idle skip", c.re, b.String())
+		}
+	}
+}
+
+// The harnesses' oracle: the interpreter of the automaton compile builds —
+// its matches, its keep count, a fresh stream — and its errors.
+func TestStreamFindOracle(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	tru := true
+	byteMode := CompileOptions{ForceByteMode: true}
+	o, err := NewStreamFindOracle(config.PatternEntry{Regexp: `ab+c|b`, FindFunc: "f", Streaming: on}, byteMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Push([]byte("xab"))
+	if k := o.Keep(); k != 2 {
+		t.Errorf("keep after \"xab\": %d", k)
+	}
+	o.Push([]byte("bc b"))
+	o.Finish()
+	if m := o.Matches(); !slices.Equal(m, [][2]int{{1, 5}, {6, 7}}) || o.Keep() != 0 {
+		t.Errorf("matches %v, keep %d", m, o.Keep())
+	}
+	f := o.Fresh()
+	if len(f.Matches()) != 0 || f.Keep() != 0 {
+		t.Errorf("fresh: %v %d", f.Matches(), f.Keep())
+	}
+	a, err := NewStreamFindOracle(config.PatternEntry{Regexp: `a+`, FindFunc: "f", Streaming: on}, byteMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Push([]byte("baa"))
+	if k := a.Keep(); k != 2 {
+		t.Errorf("a+ keep after \"baa\": %d", k)
+	}
+	// [1,2) is recorded by the transition that reads byte 2: one byte past it.
+	if a.Kept() != 1 || a.NotesRows() != 0 {
+		t.Errorf("a+ kept %d, rows %d", a.Kept(), a.NotesRows())
+	}
+	// a\w*z|a over "a" + "b"×3: [0,1) recorded, 3 bytes read past it; armed,
+	// the decision at the end notes the row it walked (positions 1-3).
+	u, err := NewStreamFindOracle(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", Streaming: on}, byteMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ua := u.FreshArmed()
+	ua.Push([]byte("abbb"))
+	if ua.Kept() != 3 || ua.NotesRows() == 0 {
+		t.Errorf("kept %d, rows %d", ua.Kept(), ua.NotesRows())
+	}
+	ua.Finish()
+	if ua.Kept() != 0 || !ua.Noted(0, 2) || ua.Noted(0, 0) {
+		t.Errorf("after finish: kept %d, noted (0,2) %v, (0,0) %v", ua.Kept(), ua.Noted(0, 2), ua.Noted(0, 0))
+	}
+	for _, re := range []config.PatternEntry{
+		{Regexp: `(`, FindFunc: "f", Streaming: on},
+		{Regexp: `(?:a|b)*a(?:a|b){10}`, FindFunc: "f", Streaming: config.StreamingConfig{On: true, MaxStates: 64}},
+	} {
+		if _, err := NewStreamFindOracle(re, byteMode); err == nil {
+			t.Errorf("%s: an oracle", re.Regexp)
+		}
+	}
+	// The entry's own mode keys contradicting each other (the harness forces
+	// no mode).
+	if _, err := NewStreamFindOracle(config.PatternEntry{Regexp: `a`, FindFunc: "f", Streaming: on, Unicode: &tru, ByteMode: true}, CompileOptions{}); err == nil {
+		t.Error("unicode: true with byte_mode: true: an oracle")
+	}
+	// Needed: what `_discardable` keeps — from the read position, from a
+	// recorded match's end, from a pending start, and nothing once done.
+	n := o.Fresh()
+	n.Push([]byte("xab"))
+	if got := n.Needed(); got != 0 {
+		t.Errorf("needed after \"xab\": %d", got)
+	}
+	nu := u.Fresh()
+	nu.Push([]byte("abbb"))
+	if got := nu.Needed(); got != 3 {
+		t.Errorf("a\\w*z|a needed after \"abbb\": %d", got)
+	}
+	nu.Finish()
+	if got := nu.Needed(); got != 0 {
+		t.Errorf("needed after finish: %d", got)
+	}
+	// Unicode mode: \B at 2, after "a\xe2", waits on the next byte — inside a
+	// character or after an invalid one — so the last byte is needed.
+	p, err := NewStreamFindOracle(config.PatternEntry{Regexp: `\B`, FindFunc: "f", Streaming: on}, CompileOptions{Unicode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Push([]byte("a\xe2\x82"))
+	if got := p.Needed(); got != 1 {
+		t.Errorf("\\B needed after \"a\\xe2\\x82\": %d", got)
+	}
+}
+
+// The prefix literal the idle skip scans for: one-byte unfolded instructions
+// from the start, at most 16; a folded one ends it.
+func TestStreamPrefix(t *testing.T) {
+	for _, c := range []struct{ re, want string }{
+		{`secret[0-9]+`, "secret"},
+		{`(ab)c`, "abc"},
+		{`(?i)ab`, ""},
+		{`ab(?i)cd`, "ab"},
+		{`abcdefghijklmnopqrstuvwxyz`, "abcdefghijklmnop"},
+		{`[ab]c`, ""},
+	} {
+		prog := compileBTTestProg(t, c.re)
+		if got := string(streamPrefix(prog)); got != c.want {
+			t.Errorf("%s: %q, want %q", c.re, got, c.want)
+		}
+	}
+}
+
+// A branch to a label that is not open is an emitter bug, caught at once.
+func TestWbufBranchToClosedLabel(t *testing.T) {
+	var w wbuf
+	id := w.block()
+	w.end()
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic")
+		}
+	}()
+	w.br(id)
+}
+
+// The keep count reads the first register alone (keepLocals): every state
+// with a match recorded has a register, in both modes.
+func TestStreamFindMatchedStatesHaveRegisters(t *testing.T) {
+	for _, u := range []bool{false, true} {
+		for _, p := range []string{`a+`, `ab|abcd`, `abcd|ab`, `a*`, `a\b`, `(?m)a$`, `a+?`, `ab??`, `x|xa+b`, `é*`, `\pL+\b`, `(?:ab)*c|a`} {
+			opts := CompileOptions{ForceByteMode: !u, Unicode: u}
+			rp, err := resolvePattern(p, nil, &opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr, err := rp.parse()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pg, _ := compileProg(tr)
+			d, err := buildStreamFind(pg, 4096, false)
+			if err != nil {
+				t.Fatalf("%s: %v", p, err)
+			}
+			for i, s := range d.states {
+				if s.matched && s.nregs == 0 {
+					t.Errorf("%s (unicode %v): state %d matched with no register", p, u, i)
+				}
+			}
+		}
+	}
+}
+
+// A streaming set compiles to the stream exports of each capability and no
+// whole-input set export, beside non-streaming sets and patterns, standalone
+// and embedded; every module validates, and SearchSizes gives each stream's
+// size under its export name.
+func TestStreamSetModule(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	unb := config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "4096").MaxInputBuffer, ResultsPerCall: 3}
+	pats := []config.PatternEntry{
+		{Regexp: `foo[0-9]+`, Name: "a"},
+		{Regexp: `bar`, Name: "b"},
+		{Regexp: `a\w*z|a`, Name: "c"}, // unbounded read-past: side by side, notes
+		{Regexp: `x+y`, Name: "d", FindFunc: "dfind"},
+	}
+	sets := []config.SetConfig{
+		{Name: "s1", Find: "s1f", ScanAny: "s1sa", ScanAll: "s1sl", MatchAny: "s1ma", MatchAll: "s1ml",
+			Patterns: config.PatternSelector{Names: []string{"a", "b"}}, Regexps: []string{`[0-9]{3}-[0-9]{4}`}, Streaming: on},
+		{Name: "s2", Find: "s2f", Patterns: config.PatternSelector{All: true}, Streaming: unb},
+		{Name: "s3", ScanAll: "s3sl", Patterns: config.PatternSelector{All: true}},
+	}
+	for _, out := range []string{"", "merged.wasm"} {
+		cfg := config.BuildConfig{Output: out, Patterns: pats, Sets: sets}
+		w, _, err := CompileFile(cfg, "")
+		if err != nil {
+			t.Fatalf("output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+		want := []string{"dfind", "s3sl"}
+		for _, n := range []string{"s1f", "s2f"} {
+			want = append(want, config.StreamExportNames("find", n)...)
+		}
+		for _, x := range [][2]string{{"scan_any", "s1sa"}, {"scan_all", "s1sl"}, {"match_any", "s1ma"}, {"match_all", "s1ml"}} {
+			want = append(want, config.StreamExportNames(x[0], x[1])...)
+		}
+		for _, n := range want {
+			if !moduleExports(w, n) {
+				t.Errorf("output %q: no export %q", out, n)
+			}
+		}
+		for _, n := range []string{"s1f", "s1sa", "s1sl", "s1ma", "s1ml", "s2f"} {
+			if moduleExports(w, n) {
+				t.Errorf("output %q: whole-input export %q", out, n)
+			}
+		}
+	}
+	m, err := SearchSizes(config.BuildConfig{Patterns: pats, Sets: sets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name    string
+		answer  StreamAnswer
+		oneShot bool
+		out     int
+	}{
+		{"s1sa", StreamAnswerID, true, abi.StreamOutMinBytes},
+		{"s1sl", StreamAnswerIDs, true, abi.StreamOutMinBytes},
+		{"s1ma", StreamAnswerID, true, abi.StreamOutMinBytes},
+		{"s1ml", StreamAnswerIDs, true, abi.StreamOutMinBytes},
+		{"s1f", StreamAnswerSetFind, false, abi.StreamSetFindEntryBytes},
+		{"s2f", StreamAnswerSetFind, false, 3 * abi.StreamSetFindEntryBytes},
+	} {
+		s := m[c.name].Stream
+		if s == nil || s.Answer != c.answer || s.OneShot != c.oneShot || s.OutBytes != c.out {
+			t.Errorf("%s: %+v", c.name, s)
+		}
+	}
+	if s := m["s2f"].Stream; s.NotesMax == 0 || len(s.ArmFlags) != 1 || s.IDSpace != 4 {
+		t.Errorf("s2f: notes %d, arm %v, id space %d", s.NotesMax, s.ArmFlags, s.IDSpace)
+	}
+}
+
+// Streaming sets of every shape the emitters branch on compile to modules
+// that validate, and the full report lists their streams: two members with
+// notes (a column past the first, one with a prefix literal), lockstep
+// products with a member that dies, one that matches empty, a dense exit set
+// (no idle skip), a set of 70 members (the `_all` bitmap), a set whose
+// members all die at once, a set find of one automaton.
+func TestStreamSetShapes(t *testing.T) {
+	unb := streamMIB(t, "1")
+	u, err := config.ParseMemorySize("64KiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unb.UnboundedBuffer, unb.MaxInputBuffer = u, config.MemorySize{}
+	on := config.StreamingConfig{On: true}
+	var wide []string
+	for i := range 70 {
+		wide = append(wide, fmt.Sprintf("w%02d[0-9]+", i))
+	}
+	sets := []config.SetConfig{
+		{Name: "notes", Find: "nf", Regexps: []string{`a\w*z|a`, `ab\w*q|ab`, `\Aab`, `x*`, `foo`}, Streaming: unb},
+		{Name: "dense", Find: "df", ScanAll: "dsl", Regexps: []string{`[a-z]+[0-9]`, `[a-z]+!`}, Streaming: on},
+		{Name: "wide", ScanAll: "wsl", MatchAll: "wml", Regexps: wide, Streaming: on},
+		{Name: "dead", Find: "xf", MatchAny: "xma", ScanAny: "xsa", Regexps: []string{`[^\x00-\x{10FFFF}]`, `\z\A[^\x00-\x{10FFFF}]`}, Streaming: on},
+		{Name: "one", Find: "of", Regexps: []string{`abc`}, Streaming: on},
+	}
+	cfg := config.BuildConfig{Sets: sets}
+	rep := &Reporter{}
+	w, err := CompileModule(cfg, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validateWASM(t, w)
+	m, err := SearchSizes(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := m["wsl"].Stream; s.OutBytes != 16 || s.IDSpace != 70 {
+		t.Errorf("wsl: %+v", s)
+	}
+	if s := m["nf"].Stream; len(s.ArmFlags) != 2 {
+		t.Errorf("nf: arm flags %v", s.ArmFlags)
+	}
+	var out strings.Builder
+	if err := rep.Write(&out, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`Set "notes"`, "capabilities: find (streams)", "members side by side", "notes:", "set_switch_window: no effect (one automaton)",
+		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
+// The compile errors of a streaming set: a member that reads past a match
+// without bound and no unbounded_buffer; a max_input_buffer below what the
+// set's find needs.
+func TestStreamSetEmitErrors(t *testing.T) {
+	for _, c := range []struct {
+		st   config.StreamingConfig
+		want string
+	}{
+		{config.StreamingConfig{On: true}, "unbounded_buffer"},
+		{streamMIB(t, "4"), "is below the"},
+	} {
+		st := c.st
+		if c.want == "is below the" {
+			st.UnboundedBuffer = streamMIB(t, "64KiB").MaxInputBuffer
+		}
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Regexps: []string{`a\w*z|a`, `b+`}, Streaming: st}}}
+		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", c.want, err)
+		}
+	}
+}
+
+// A stream-only entry's regexp is parsed by the stream builder itself, so a
+// syntax error is its error (a config built in code; LoadConfig refuses it
+// first).
+func TestStreamOnlyEntrySyntaxError(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	for _, re := range []config.PatternEntry{{Regexp: `(`, FindFunc: "f", Streaming: on}, {Regexp: `(`, MatchFunc: "m", Streaming: on}} {
+		if _, _, err := Compile([]config.PatternEntry{re}, 0, true); err == nil || !strings.Contains(err.Error(), "missing closing )") {
+			t.Errorf("%+v: %v", re, err)
+		}
+	}
+}

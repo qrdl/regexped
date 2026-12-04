@@ -20,6 +20,7 @@ import (
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/searchblock"
+	"github.com/qrdl/regexped/internal/streamstub"
 )
 
 // Single-pattern ITERATION coverage.
@@ -4518,6 +4519,142 @@ func TestUnicodeModeSelectedGroupsMatchGo(t *testing.T) {
 			}
 			if msg := compareSlots(want, got, ok); msg != "" {
 				t.Errorf("%s (%v) over %q (%s): got %v, want %v", c.pat, eng, in, msg, got, want)
+			}
+		}
+	}
+}
+
+// streamFuelModule is a standalone module in a fuel-counting store, as
+// internal/streamstub drives one: memory 0 and the exports by name.
+type streamFuelModule struct {
+	st   *wasmtime.Store
+	inst *wasmtime.Instance
+	mem  *wasmtime.Memory
+	cur  int32
+}
+
+func (m *streamFuelModule) Mem() []byte { return m.mem.UnsafeData(m.st) }
+
+func (m *streamFuelModule) Call(fn string, args ...int32) (int64, error) {
+	in := make([]interface{}, len(args))
+	for i, a := range args {
+		in[i] = a
+	}
+	r, err := m.inst.GetFunc(m.st, fn).Call(m.st, in...)
+	if err != nil {
+		return 0, err
+	}
+	if v, ok := r.(int32); ok {
+		return int64(v), nil
+	}
+	return r.(int64), nil
+}
+
+func (m *streamFuelModule) alloc(n int) (int32, error) {
+	at := (m.cur + 7) &^ 7
+	end := int64(at) + int64(n)
+	if have := int64(m.mem.DataSize(m.st)); end > have {
+		if _, err := m.mem.Grow(m.st, uint64((end-have+65535)/65536)); err != nil {
+			return 0, err
+		}
+	}
+	m.cur = int32(end) //nolint:gosec // a test region
+	return at, nil
+}
+
+// A streaming find's notes grow to what a re-read needs in ONE request: they
+// grew ×2 per request, each request re-walking the whole stretch, so a drive
+// whose stretch grows with the input was n·log n — `a\w*z|a` over a×n armed
+// from the first byte, 1,324 fuel/byte at 4 KB and 2,045 at 1 MiB. The fuel
+// of the whole drive (4 KB chunks, every match drained) at n and 16n must be
+// 16× within 2%, armed from the first byte and armed by the module's judge.
+func TestStreamFindNotesGrowthLinear(t *testing.T) {
+	cfg := wasmtime.NewConfig()
+	cfg.SetConsumeFuel(true)
+	cfg.SetWasmSIMD(true)
+	engine := wasmtime.NewEngineWithConfig(cfg)
+	unb, err := config.ParseMemorySize("1GiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive := func(t *testing.T, w []byte, top int64, size compile.StreamSize, in []byte, armed bool) (uint64, int) {
+		t.Helper()
+		mod, err := wasmtime.NewModule(engine, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := wasmtime.NewStore(engine)
+		defer st.Close()
+		if err := st.SetFuel(1 << 62); err != nil {
+			t.Fatal(err)
+		}
+		inst, err := wasmtime.NewInstance(st, mod, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &streamFuelModule{st: st, inst: inst, mem: inst.GetExport(st, "memory").Memory(), cur: int32((top + 65535) &^ 65535)} //nolint:gosec // a table top
+		s, err := streamstub.OpenFind(m, "sfind", size, m.alloc, streamstub.FindOptions{Armed: armed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches := 0
+		drain := func() {
+			for {
+				o, _, err := s.Step()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if o.Kind != streamstub.Match {
+					return
+				}
+				matches++
+			}
+		}
+		for off := 0; off < len(in); off += 4096 {
+			rest := in[off:min(off+4096, len(in))]
+			for len(rest) > 0 {
+				n, complete, err := s.Push(rest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if complete {
+					break
+				}
+				rest = rest[n:]
+				drain()
+			}
+		}
+		if err := s.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		drain()
+		left, _ := st.GetFuel()
+		return uint64(1<<62) - left, matches
+	}
+	// The match counts are known: Go's regexp is itself quadratic on a×n here
+	// (every match's NFA runs to the end), so it is no oracle at 256 KB.
+	for _, c := range []struct {
+		pat, rep string
+		matches  func(n int) int
+	}{
+		{`a\w*z|a`, "a", func(n int) int { return n }},
+		{`//[^\n]+|/\*(?s:.*?)\*/`, "/", func(int) int { return 1 }},
+	} {
+		re := config.PatternEntry{Regexp: c.pat, FindFunc: "sfind", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: unb}}
+		w, top, sizes, err := compile.CompileWithSearchSizes([]config.PatternEntry{re}, pathsTableBase, true, 0, compile.CompileOptions{ForceByteMode: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := *sizes["sfind"].Stream
+		for _, armed := range []bool{true, false} {
+			small, big := 16384, 16*16384
+			fs, ms := drive(t, w, top, size, []byte(strings.Repeat(c.rep, small)), armed)
+			fb, mb := drive(t, w, top, size, []byte(strings.Repeat(c.rep, big)), armed)
+			if ms != c.matches(small) || mb != c.matches(big) {
+				t.Errorf("%s armed=%v: %d and %d matches, want %d and %d", c.pat, armed, ms, mb, c.matches(small), c.matches(big))
+			}
+			if r := float64(fb) / float64(fs); r > 16*1.02 {
+				t.Errorf("%s armed=%v: fuel %d at %d bytes, %d at %d: ×%.2f, want ×16 (linear)", c.pat, armed, fs, small, fb, big, r)
 			}
 		}
 	}

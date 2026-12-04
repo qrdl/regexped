@@ -70,6 +70,9 @@ examples/wasmtime/c/url-parts/component/
 examples/wasmtime/c/url-parts/wasip2/
 examples/**/stub*.*
 examples/**/regexp.*s
+examples/node/log-accounts/accounts.js
+examples/node/log-accounts/app.log
+examples/node/secrets-stream/secrets.wit
 Cargo.lock
 wasm-merge
 /wasm-tools

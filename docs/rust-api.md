@@ -99,7 +99,7 @@ the generated `.wit` with `wasmtime::component::bindgen!`. See
 pub fn <match_func>(input: &[u8]) -> Result<Option<usize>>
 ```
 
-Tries to match the pattern at position 0 of `input`. Returns the **end position** (exclusive) of the match, `Ok(None)` if the input does not match, or `Err` if the engine could not answer — see [Backtracking stack overflow](#backtracking-stack-overflow).
+Tries to match the pattern at position 0 of `input`. Returns the **end position** (exclusive) of the match, `Ok(None)` if the input does not match, or `Err` if the engine could not answer — see [Out of memory](#out-of-memory).
 
 ```rust
 match url_match(input)? {
@@ -303,6 +303,42 @@ It returns the member's `name:`, or `""` for an unnamed pattern, one of the set'
 `regexps:`, or an id the set does not hold. It is per set because a set's own
 regexps are numbered per set ([sets.md](sets.md#pattern-ids-and-the-two-emitted-constants)).
 
+## Streams
+
+An entry with [`streaming:`](streaming.md) gets a STREAM type per streamable
+export instead of the whole-input function — the same API in a module build and
+a component build:
+
+```rust
+pub fn error_lines() -> Result<ErrorLinesStream>   // find_func; also a set's find
+pub fn word() -> Result<WordStream>                // match_func; also scan_*/match_*
+
+impl ErrorLinesStream {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Pushed>;  // Taken(n) | Complete
+    pub fn step(&mut self) -> Result<Step<(usize, usize)>>;  // Match | NeedInput(keep) | Done
+    pub fn finish(&mut self) -> Result<()>;
+    pub fn rebase(&mut self, y: usize) -> Result<()>;
+}
+```
+
+| Export | Type | `step` yields |
+|---|---|---|
+| `find_func` | `<Func>Stream` | `Step<(usize, usize)>`: a match's (start, end) |
+| set `find` | `<Find>Stream` | `Step<SetMatch>` |
+| `match_func` | `<Func>Stream` | `Step<usize>`: the input's end, after `finish` |
+| set `scan_any` / `scan_all` / `match_any` / `match_all` | `<Name>Stream` | `Step<usize>`: a member's id |
+
+`Pushed::Taken(n)` with `n` below the chunk's length means the input buffer is
+at `max_input_buffer`: step, then push the rest. `Step::NeedInput(keep)` on a
+find stream carries the keep count. `push` copies the chunk, so the slice is
+free when it returns. The stream's memory is a field of the value (a module
+build) or inside the component, and `Drop` gives it back — moving the value is
+fine. The stream errors are variants of `Error`: `OutOfMemory`,
+`StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
+`RebaseNotNow`, `AttemptTooOld`. A synchronous loop is
+[stream-errors](../examples/wasmtime/rust/stream-errors); an async one, with
+`futures`, [secrets-stream](../examples/node/secrets-stream).
+
 ## Notes
 
 - Stub functions are safe Rust wrappers; the `unsafe` FFI call is hidden inside the stub.
@@ -323,7 +359,7 @@ the iterator allocates its notes — `(len + 1) × ⌈R / 8⌉` bytes, one bit p
 module uses them to stop at ground it has already covered (see
 [wasm.md](wasm.md), "The search block"). A scan that never re-reads never
 allocates. The notes are freed with the iterator. If they cannot be allocated
-(`try_reserve`), the item is `Err(Error::BacktrackOverflow)`: the rest of the
+(`try_reserve`), the item is `Err(Error::OutOfMemory)`: the rest of the
 scan is unknown.
 A Backtracking pattern's iterator uses the same block for its work budget,
 which then lasts the whole scan rather than one call; once it runs out, every
@@ -335,16 +371,16 @@ from this merged build's own memory, which is what lets it keep one; it is
 allocated and fails like the notes. A `wasm_format: component` build keeps the
 memo inside the component.
 
-## Backtracking stack overflow
+## Out of memory
 
-A pattern compiled to the Backtracking engine hands any call its ordinary body cannot finish — too much backtracking, or an input past its compile-time frame stack or memo — to a fallback body that sizes that memory from the input. Only when the memory cannot be had (linear memory cannot grow any further: WASM32's 4 GiB, or a lower limit the host set) does the engine give up. It then cannot say whether the input matches, so the WASM returns a distinct `-2` sentinel rather than "no match".
+A search sometimes needs memory that grows with the input: a Backtracking pattern's frame stack and memo, a search's notes, a set's answer cache. When that memory cannot be had — the allocator fails, or linear memory cannot grow any further (WASM32's 4 GiB, the config's `max_memory`, or a lower limit the host set) — the search stops unfinished. It then cannot say whether the input matches, so it answers a distinct `-2` sentinel rather than "no match". The error is named after what happened, out of memory, and not after the engine that was running. In a merged build the stub answers it too when a buffer it would allocate for a search — notes, a memo, a search block — would pass `max_memory`: it counts what its iterators hold (see [cli.md](cli.md#max_memory--a-cap-on-the-modules-memory), "What it counts"); an iterator whose own buffers do not fit answers it at its first step. A Rust iterator gives its bytes back when it is dropped; there is no call to make.
 
-The generated wrapper returns **`Err(Error::BacktrackOverflow)`**. It used to panic; a panic unwinding out of an FFI wrapper is a poor fit for the contexts this library targets — under `panic = "abort"` it is a hard process abort, and a server taking user input cannot have a data-dependent abort in its matcher.
+The generated wrapper returns **`Err(Error::OutOfMemory)`**. It used to panic; a panic unwinding out of an FFI wrapper is a poor fit for the contexts this library targets — under `panic = "abort"` it is a hard process abort, and a server taking user input cannot have a data-dependent abort in its matcher.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Error { BacktrackOverflow, MalformedCache, OutOfOrder }
+pub enum Error { OutOfMemory, MalformedCache, OutOfOrder }
 
 pub type Result<T> = std::result::Result<T, Error>;
 ```
@@ -353,11 +389,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 Match it with a `_` arm. The stub is generated into your own crate, where `#[non_exhaustive]` does not force one, and a regenerated stub can gain variants.
 
-**The lazy iterators put the error on the item and are fused.** After yielding an `Err` they yield nothing further — which is required, not decorative: the overflow is deterministic and the failing call does not advance the offset, so an un-fused iterator would re-run the identical call forever. Collect with `.collect::<Result<Vec<_>>>()` and `?`, which cannot be skipped by accident.
+**The lazy iterators put the error on the item and are fused.** After yielding an `Err` they yield nothing further — which is required, not decorative: the error is deterministic and the failing call does not advance the offset, so an un-fused iterator would re-run the identical call forever. Collect with `.collect::<Result<Vec<_>>>()` and `?`, which cannot be skipped by accident.
 
 **`match_all` and `scan_all` differ deliberately**: their FFI call happens once at function entry, so the `Result` sits on the call — `Result<impl Iterator<Item = i32>>` — and the iterator itself cannot fail. `std::fs::read_dir` carries both levels in one API for the same reason.
 
-This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough to pass the budget. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
+This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough that the memory it needs cannot be had. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
 
 ### When the answer cache is allocated
 
@@ -374,7 +410,7 @@ slower, instead of aborting the program.
 An `overlapping: true` set's `find` reads a caller-owned region — the answer
 cache — and returns a distinct **`-4`** when its header contradicts itself: a
 stride below 1, or a layout that is not one a sweep would have written. Like the
-backtracking sentinel it means UNKNOWN, not finished: the drive stopped without
+out-of-memory sentinel it means UNKNOWN, not finished: the drive stopped without
 knowing what remained.
 
 The generated iterator cannot produce it: it sizes the region and writes the stride

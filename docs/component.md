@@ -25,6 +25,49 @@ secrets.wasm   secrets.wit
 The `.wit` is written beside the binary because every consumer toolchain needs
 the interface text, and a component does not hand it over in a form they take.
 
+## Module or component: the input copy
+
+[memory.md](memory.md) compares where the memory lives and what is copied in
+all three output kinds.
+
+A component shares nothing with its caller: it has its own memory, and every
+call that passes input — `match`, constructing a `find` or `groups` scanner, a
+set capability — copies that input from the caller's memory into the regexped
+component's, where it stays until the scan ends. The copy happens between the two
+COMPONENTS, not between a host and WASM, so an app pays it too: a FastEdge
+`wasi:http` app that reads a request body and scans it holds the body twice and
+copies it once more than the module build would.
+
+| Who calls regexped | `wasm_format: module` | `wasm_format: component` |
+|---|---|---|
+| A WASM app (C, Rust, a FastEdge HTTP app), merged or composed with `regexped merge` | **No copy.** `wasm-merge` makes one module; the regexp code reads the app's buffer in place | **One copy per call** into the regexped component's memory, held for the scan |
+| A native host (a wasmtime embedding, a JS runtime) | The host writes the input into WASM memory | The same write, through the canonical ABI — no extra copy |
+
+For small inputs this is noise. For large ones it is a real cost, and it scales
+with the input: the time to copy it, a second copy alive for the whole scan, and
+the regexped component's memory growing to fit the largest input it has seen and
+never shrinking (`memory.grow` is one-way). Under `max_memory` the copy counts
+against the component's cap, and an input that does not fit traps the
+allocator.
+
+**Avoiding the copy** takes a module merged into the app's CORE module before
+the app becomes a component, which needs a toolchain that emits a core module
+first (C `--target=wasm32-wasip1`, Rust `wasm32-wasip1`):
+
+```sh
+regexped merge --config=regexped.yaml --main=app-core.wasm regexps.wasm   # wasm_format: module, `output:` set
+wasm-tools component new merged.wasm --adapt wasi_snapshot_preview1=<adapter>.wasm -o app.wasm
+```
+
+The result is one component with two memories, and the regexp code reads the
+app's memory directly; `examples/wasmtime/c/url-parts` gives the same output
+built this way as its core module does. A toolchain that produces the component
+in one step — Rust `wasm32-wasip2`, C `--target=wasm32-wasip2`, componentize-go,
+the FastEdge JS SDK — has no core module to merge into, so with it the copy is
+the price of using regexped at all. See
+[Why the wasip1 target needs two extra commands](#why-the-wasip1-target-needs-two-extra-commands)
+for the adapter.
+
 ## What you get
 
 ```wit
@@ -32,7 +75,7 @@ package regexped:secrets;
 
 interface matcher {
     /// Why a matcher could not answer. No member means "no match".
-    enum error-code { backtrack-overflow, malformed-cache, out-of-order }
+    enum error-code { out-of-memory, malformed-cache, out-of-order }
 
     /// A scan in progress: the input crosses once, `next` steps it.
     resource find-github-token {
@@ -99,7 +142,7 @@ way once the budget runs out.
 
 ```
 ok(none)                  — there is definitely no match at or after `start`
-err(backtrack-overflow)   — the Backtracking engine ran out of memory and
+err(out-of-memory)   — the Backtracking engine ran out of memory and
                             ABANDONED part of the search space
 err(malformed-cache)      — an overlapping set's answer cache had a header the
                             engine could not parse, so the scan is UNFINISHED
@@ -111,7 +154,7 @@ err(out-of-order)         — an overlapping set's scan was asked for a position
 The last two are reachable only through a set's `find` resource, and a consumer
 cannot provoke either: the constructor builds that header itself, and the
 resource only ever moves forward. They are in the enum because the engine can
-still report them, and reporting either AS a backtracking overflow would point at
+still report them, and reporting either AS out of memory would point at
 the wrong thing entirely. The rule behind `out-of-order` — within one scan the
 position must never go backwards — is a limitation of the module ABI, and its
 detection there is best effort with no guarantee; see
@@ -203,7 +246,7 @@ module-format one, so calling code does not change:
 include!("stubs.rs");
 
 for m in secrets::find_github_token(input, 0) {
-    let (start, end) = m?;          // Err is BacktrackOverflow, not "no match"
+    let (start, end) = m?;          // Err is OutOfMemory, not "no match"
     println!("{start}..{end}");
 }
 ```
@@ -400,7 +443,7 @@ exports only the interfaces that exist, so a config of only sets gets no empty
 
 ```wit
 interface sets {
-    enum error-code { backtrack-overflow, malformed-cache, out-of-order }
+    enum error-code { out-of-memory, malformed-cache, out-of-order }
     record set-match { id: u32, start: u32, end: u32 }
 
     which-matches: func(input: list<u8>) -> result<option<u32>, error-code>;
@@ -505,6 +548,54 @@ abandoned scanner's input stays held until the request ends.
 - The `_all` pair allocates a list of ids per call, bounded by the number of
   matching patterns rather than by the input.
 
+## Streams
+
+A [streaming](streaming.md) export is a RESOURCE with a constructor and no
+input: the input comes through `push`, a chunk at a time. Its WIT, for a
+pattern's `find_func` (a set's `find` is the same with `set-step` and
+`set-match` records):
+
+```wit
+variant push-result { taken(u32), complete }
+variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }
+
+resource error-lines {
+    constructor();
+    push: func(chunk: list<u8>) -> result<push-result, error-code>;
+    next: func() -> result<find-step, error-code>;
+    finish: func() -> result<_, error-code>;
+    rebase: func(origin: u32) -> result<_, error-code>;
+}
+```
+
+| Config | `push` returns | `finish` returns | `next` | `rebase` |
+|---|---|---|---|---|
+| `find_func`, a set's `find` | `push-result` | `result<_>` | `find-step` / `set-step` | yes |
+| `match_func` | `bool` (complete) | `option<u32>` — the input's end | — | yes |
+| `match_any` | `bool` (complete) | `option<u32>` — an id | — | — |
+| `scan_any` | `record scan-push { found: option<u32>, complete: bool }` | `option<u32>` | — | — |
+| `scan_all`, `match_all` | `record ids-push { found: list<u32>, complete: bool }` | `list<u32>` | — | — |
+
+`error-code` gains the stream cases — `stream-finished`, `below-floor`,
+`position-overflow`, `unbounded-buffer-cap`, `rebase-not-now`,
+`attempt-too-old` — ONLY in a config that streams: a non-streaming config's WIT
+and component are unchanged. The component holds every stream's memory itself,
+on its own heap, and frees it when the resource is dropped (a find stream's
+input and notes as soon as `next` answers `done` or an error).
+
+**For a WIT consumer with no regexped stub: push pieces no larger than
+`max_input_buffer`.** The canonical ABI copies the WHOLE chunk into the
+component before `push` runs, and `push` then takes only what fits under
+`max_input_buffer` — so a larger chunk is copied in full, taken in part, and
+its rest copied again at the next push. The Rust and C stubs cut the chunk
+themselves. `push` then copies what it takes once more, into the stream's own
+buffer: the canonical ABI tells the allocator only a size, not which stream
+the bytes are for, so the lowered block cannot be the buffer.
+
+A find stream's `next` returns a LIST of results, one crossing and one list
+allocation per call: at the default `results_per_call: 1`, one per match.
+Raise `results_per_call` for match-dense input.
+
 ## Costs
 
 - **Every call copies the input** into guest memory, as the canonical ABI
@@ -513,7 +604,7 @@ abandoned scanner's input stays held until the request ends.
   `find` and `groups` alike. `match` and the set's stateless capabilities are one
   call and so one copy. The same per-call copy is true of the JS/TS module stubs
   today; it is not true of the Rust/Go/C embedded path, which shares the host's
-  memory.
+  memory — see [Module or component: the input copy](#module-or-component-the-input-copy).
 - A few allocations per call, each freed by the post-return or the destructor:
   the result area alone for `match` and the `any` pair; two for a narrow `_all`
   and three for a wide one, whose bitmap is allocated too. A single pattern's

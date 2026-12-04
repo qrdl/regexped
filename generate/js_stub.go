@@ -84,6 +84,10 @@ func genJSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
 
 		fmt.Fprintf(&out, "// Number of patterns in set %q. Sizes the match buffer: the find generator\n// can receive at most this many matches at one position.\nexport const %s = %d;\n\n", s.Name, konst, n)
 		fmt.Fprintf(&out, "// One past the largest pattern id set %q can report. Pattern ids index\n// patterns: (then the set's own regexps:), so a set holding a few late-declared patterns has a\n// small count and a large id space. Everything indexed BY an id \u2014 the gate\n// array, the _all bitmask \u2014 is sized from this.\nexport const %s = %d;\n\n", s.Name, idKonst, idN)
+		if s.Streaming.On {
+			// Its capabilities are streams (js_stream.go).
+			continue
+		}
 
 		if s.BatchFind() {
 			fmt.Fprintf(&out, "// Largest batchSize %s accepts for set %q. It is the cursor layout's\n// limit, not a policy: one i64 carries the resume position in its top 32\n// bits and splits the low 32 between the intra-position index and the count.\n// It never binds in practice — this many tuples is a multi-megabyte buffer.\nexport const %s = %d;\n\n",
@@ -101,7 +105,7 @@ export function %s(input) {
     if (id === %d) throw new Error("%s");
     return id < 0 ? null : id;
 }
-`, s.MatchAny, s.MatchAny, args("match_any"), btOverflow, btOverflowMsg(s.MatchAny))
+`, s.MatchAny, s.MatchAny, args("match_any"), outOfMemory, outOfMemoryMsg(s.MatchAny))
 		}
 		if s.MatchAll != "" {
 			if wide {
@@ -126,7 +130,7 @@ export function %s(input) {
     }
     return out;
 }
-`, s.MatchAll, reserve, bitmapBase, idKonst, s.MatchAll, args("match_all"), btOverflow, btOverflowMsg(s.MatchAll), idKonst, idKonst)
+`, s.MatchAll, reserve, bitmapBase, idKonst, s.MatchAll, args("match_all"), outOfMemory, outOfMemoryMsg(s.MatchAll), idKonst, idKonst)
 			} else {
 				fmt.Fprintf(&out, `// -> number[]   (pattern ids, NOT a boolean)
 export function %s(input) {
@@ -164,7 +168,7 @@ export function %s(input, from = 0) {
     if (id === %d) throw new Error("%s");
     return id < 0 ? null : id;
 }
-`, s.ScanAny, s.ScanAny, args("scan_any"), btOverflow, btOverflowMsg(s.ScanAny))
+`, s.ScanAny, s.ScanAny, args("scan_any"), outOfMemory, outOfMemoryMsg(s.ScanAny))
 		}
 		if s.ScanAll != "" {
 			if wide {
@@ -190,7 +194,7 @@ export function %s(input, from = 0) {
     }
     return out;
 }
-`, s.ScanAll, reserve, bitmapBase, idKonst, s.ScanAll, args("scan_all"), btOverflow, btOverflowMsg(s.ScanAll), idKonst, idKonst)
+`, s.ScanAll, reserve, bitmapBase, idKonst, s.ScanAll, args("scan_all"), outOfMemory, outOfMemoryMsg(s.ScanAll), idKonst, idKonst)
 			} else {
 				fmt.Fprintf(&out, `// -> number[]   (pattern ids, NOT a boolean)
 export function %s(input, from = 0) {
@@ -295,7 +299,7 @@ export function %s(input, from = 0) {
 						gate: "scratchBase", tuple: "_outBase", outCap: konst,
 					}),
 					jsLazyWanted(plainCacheArgs, "n === "+strconv.Itoa(abi.OverlapCacheWanted)),
-					btOverflow, btOverflowMsg(s.Find),
+					outOfMemory, outOfMemoryMsg(s.Find),
 					malformedCache, malformedCacheMsg(s.Find),
 					outOfOrder, outOfOrderMsg(s.Find), konst, konst, jsLazyFinally(plainCacheArgs))
 			} else {
@@ -390,7 +394,7 @@ export function %s(input, from = 0) {
 					camelSet(s.Name)+"BatchMaxSize", cachePre, cacheDest, batchGateRegion, cacheReserve,
 					batchGateSetup, cachePost,
 					config.SetBatchExportName(s.Find), gateArg, cacheArgs, cursorCountMask(s, cfg),
-					config.SetCursorOverflowPos, config.SetCursorOverflowPos, btOverflowMsg(s.Find),
+					config.SetCursorOverflowPos, config.SetCursorOverflowPos, outOfMemoryMsg(s.Find),
 					config.SetCursorMalformedPos, config.SetCursorMalformedPos, malformedCacheMsg(s.Find),
 					config.SetCursorOutOfOrderPos, config.SetCursorOutOfOrderPos, outOfOrderMsg(s.Find), batchFinally)
 			}
@@ -448,7 +452,7 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 	sb.WriteString("let _staticTop = 0; // first byte after the module's own table pages\n")
 	sb.WriteString("let _bump = 0;      // next free byte; regions are carved from here up\n")
 	// Only generators keep regions; a stub with none would declare it unused.
-	if hasSuspendableExports(cfg) {
+	if needsRegions(cfg) {
 		sb.WriteString("const _regs = [];   // live iterator regions, in allocation order\n")
 	}
 	sb.WriteString("const _enc = new TextEncoder();\n")
@@ -499,35 +503,10 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 	// iterator's region leaked too and, under max_memory, the instance died.
 	sb.WriteString("function _align(x) { return (x + 7) & ~7; }\n\n")
 	sb.WriteString(jsGrowFunc(false))
-	// lib.dom.d.ts declares TextEncoderEncodeIntoResult.read/written as
-	// optional, so strict TypeScript needs the non-null assertions; both are
-	// always present at runtime per the Encoding spec.
-	sb.WriteString(`function _write(input, at) {
-    // Writes the input at ` + "`at`" + `, growing memory for it as it goes, and
-    // returns the bytes it took. encodeInto writes straight into WASM memory,
-    // avoiding both the array TextEncoder.encode allocates and the copy
-    // _mem.set would then make. A string reserves its length in UTF-16 units —
-    // every ASCII string's exact size — and grows by the worst case of what is
-    // left (3 bytes a unit) only when that did not fit: reserving 3 per unit
-    // up front refused, under max_memory, a 1.5 MB ASCII string whose bytes fit.
-    if (typeof input !== 'string') {
-        _grow(at + input.length);
-        _mem.set(input, at);
-        return input.length;
-    }
-    _grow(at + input.length);
-    const r = _enc.encodeInto(input, _mem.subarray(at));
-    let written = r.written;
-    if (r.read < input.length) {
-        // encodeInto never splits a surrogate pair, so the rest starts on one.
-        const rest = input.slice(r.read);
-        _grow(at + written + rest.length * 3);
-        written += _enc.encodeInto(rest, _mem.subarray(at + written)).written;
-    }
-    return written;
-}
-
-`)
+	// _write serves _stage, _open and a one-shot stream's push.
+	if usesJSWrite(cfg) {
+		sb.WriteString(jsWriteFunc)
+	}
 	// Emitted only when something uses them: a stub is a file the caller
 	// compiles, and TypeScript under --noUnusedLocals rejects a declared
 	// helper nothing calls. A match-only config has no generator, and a
@@ -607,6 +586,10 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 		sb.WriteString(jsSearchHelpers(false, sizes))
 	}
 	for _, re := range cfg.Patterns {
+		if re.Streaming.On {
+			// Its match_func and find_func are streams (js_stream.go).
+			re.MatchFunc, re.FindFunc = "", ""
+		}
 		if re.MatchFunc != "" {
 			sb.WriteString(genJSMatchFunc(re.MatchFunc))
 		}
@@ -625,6 +608,11 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 	}
 
 	sb.WriteString(genJSSetSection(cfg, sizes))
+	streams, err := jsStreams(cfg, sizes, false)
+	if err != nil {
+		return "", err
+	}
+	sb.WriteString(streams)
 	return addOffsetChecks(sb.String(), false), nil
 }
 
@@ -672,7 +660,7 @@ export function %s(input) {
     return r < 0 ? null : r;
 }
 
-`, funcName, funcName, funcName, btOverflow, btOverflowMsg(funcName))
+`, funcName, funcName, funcName, outOfMemory, outOfMemoryMsg(funcName))
 }
 
 // lm2BatchCap is the per-refill match capacity used by the JS/TS find/groups
@@ -748,7 +736,7 @@ export function* %[1]s(input, offset = 0) {
     } finally { _close(_inBase); }
 }
 
-`, funcName, lm2BatchCap, btOverflow, btOverflowMsg(funcName))
+`, funcName, lm2BatchCap, outOfMemory, outOfMemoryMsg(funcName))
 }
 
 // genJSGroupsFunc generates a JS generator for indexed capture groups.
@@ -847,7 +835,7 @@ export function* %[1]s(input, offset = 0) {
     } finally { _close(_inBase); }
 }
 
-`, funcName, lm2BatchCap, recSize, recBytes, numGroups, slotCount, btOverflow, btOverflowMsg(funcName), (slotCount*4+7)&^7)
+`, funcName, lm2BatchCap, recSize, recBytes, numGroups, slotCount, outOfMemory, outOfMemoryMsg(funcName), (slotCount*4+7)&^7)
 }
 
 // genJSGroupIndices emits the name→index object for a groups function.
@@ -1113,3 +1101,34 @@ func addOffsetChecks(src string, ts bool) string {
 	}
 	return src[:at+1] + helper + src[at+1:]
 }
+
+// jsWriteFunc writes an input into the module's memory. lib.dom.d.ts
+// declares TextEncoderEncodeIntoResult.read/written as optional, so strict
+// TypeScript needs the non-null assertions; both are always present at
+// runtime per the Encoding spec.
+const jsWriteFunc = `function _write(input, at) {
+    // Writes the input at ` + "`at`" + `, growing memory for it as it goes, and
+    // returns the bytes it took. encodeInto writes straight into WASM memory,
+    // avoiding both the array TextEncoder.encode allocates and the copy
+    // _mem.set would then make. A string reserves its length in UTF-16 units —
+    // every ASCII string's exact size — and grows by the worst case of what is
+    // left (3 bytes a unit) only when that did not fit: reserving 3 per unit
+    // up front refused, under max_memory, a 1.5 MB ASCII string whose bytes fit.
+    if (typeof input !== 'string') {
+        _grow(at + input.length);
+        _mem.set(input, at);
+        return input.length;
+    }
+    _grow(at + input.length);
+    const r = _enc.encodeInto(input, _mem.subarray(at));
+    let written = r.written;
+    if (r.read < input.length) {
+        // encodeInto never splits a surrogate pair, so the rest starts on one.
+        const rest = input.slice(r.read);
+        _grow(at + written + rest.length * 3);
+        written += _enc.encodeInto(rest, _mem.subarray(at + written)).written;
+    }
+    return written;
+}
+
+`

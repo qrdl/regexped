@@ -16,6 +16,8 @@ YAML Config → Parse Patterns → Select Engine → Compile → Generate WASM �
   config/      compile/        compile/       compile/    compile/       generate/       merge/
 ```
 
+**Streams.** `streaming:` on a `patterns:` or `sets:` entry turns its streamable exports — a pattern's `match_func` and `find_func`, every set capability — into STREAMS (`docs/streaming.md`): the input pushed in chunks, each match reported as soon as it is decided. Two ABI shapes: ONE-SHOT (`match_func`, `scan_*`, `match_*`: push scans the chunk in place, answers kept by the stub until step) and FIND (`find_func`, a set's `find`: push copies into an input buffer the CALLER owns, next reads it). Automata in `compile/stream_auto.go` (a determinized Pike VM with start registers), emitters in `compile/stream_*emit*.go` and `stream_set_*.go`, component resources in `compile/component_stream.go`, stubs in `generate/*_stream.go`. In a module build the STUB holds a stream's memory and the module allocates nothing; a component holds its own. An unbounded read-past needs `unbounded_buffer:` (the per-stream cap) and keeps NOTES that keep it linear.
+
 When `cfg.Sets` is non-empty, `CompileFile` (in `compile/set_emit.go`) replaces the bare `Compile` path: per-pattern bodies are emitted as before, then one function per declared set capability is appended (bucket dispatch built from `compile/set.go`, `compile/set_emit.go`, `compile/aho_corasick.go`). A set declares any of five capabilities — `match_any`/`match_all` (anchored, whole input), `scan_any`/`scan_all` (non-anchored, take an `offset`), and `find` (the only one reporting positions and extents) — and the compiler emits only the machinery those need. A set's MEMBERS are the top-level `patterns:` it selects (`all`, or a list of names) plus bare `regexps:` of its own, private to it; `config.SetConfig.Members` is the ONE member list (compiler, stub generators and harnesses all read it), and a top-level member's id is its index in `patterns:` while a set's own regexps take ids after every top-level pattern, numbered PER SET. Two members of one set that compile to the same Go program (captures stripped, simplified) are a load error (`config.EquivalentMembers`) — at config LOAD only, like the identifier rules, so a config built in code (re2test's corpus chunks hold equivalent patterns side by side) still compiles them. `find`'s default body is per-pattern non-overlapping, matching Go `FindAllIndex`'s rule via a caller-owned gate array; `overlapping: true` selects the every-start-position enumeration instead. BOTH take a scratch descriptor — a magic word, the gate array's address, and the answer cache (`internal/abi`) — and have the SAME signature: the overlapping body records no gates and uses the array as the per-drive home of a "matches nowhere" preflight verdict, which is what retires a never-dying pattern from `validMask` and stops one overlapping call being quadratic. Batching (`compile/set_batch.go`) is requested with `hints: [batch-find]` on the set rather than declared: it adds a second entry point beside `find` that fills the caller's buffer with several consecutive positions per call, resumed through an opaque i64 cursor. BOTH entries are driven by ONE shared per-position worker, so a batching set carries one set of bucket code rather than two, and `find` forwards into it with the batch-only argument zeroed. The OVERLAPPING answer cache (`compile/set_overlap_ckpt.go`, shared half in `set_overlap_dp.go`) is read by both entries and needs no hint: an overlapping set whose shape qualifies emits the sweep whether or not it batches, and `find` becomes a wrapper so the cache can be read before the walk and the drive's work counter charged after it. It is CHECKPOINTED — linear in the input up to a 64 MiB budget and the square root of it above, where storing every answer would grow too large — and EVERY generated stub hands one over, sizing it from a sweep-column width `generate` learns by recompiling the set — LAZILY: the 48-byte header alone, its lazy word set, and the region allocated (fallibly where the language allows) only when the module asks for it with `-7` / the batch entry's reserved cursor `0xFFFFFFFB`, at the call where the drive would sweep; the component's `next` does the same. C is the one exception: its header needs no libc, so the cache is enabled only where `<stdlib.h>` can be included; a `-nostdlib` build with a sysroot on its include path passes `-DRX_SET_CACHE=0`, and a build without the cache walks unless the caller hands over a buffer of `<find>_cache_bytes(len)` bytes with `<find>_set_cache` — and likewise per-search notes and Backtracking memos, through `<func>_notes_bytes` / `<func>_set_notes` on every find, groups and set iterator. `match:`, `scan:` and `find_batch:` are RETIRED config keys and are load errors. A member that is not PROVABLY LINEAR in the set's bodies (`compile/set_split.go`) is split out to its own linear search — its start-anywhere find, or the Backtracking find where that cannot be built — behind merge wrappers, or covered by a work counter where the answer cache or a union automaton makes one enough (an overlapping set the cache serves also carries a no-cache companion, split, for drives with no usable cache; an overlapping set that splits keeps the cache for its KEPT members through an internal set, and gives each split member a PROGRAM SWEEP, `compile/program_sweep.go`); a set whose members are all provably linear compiles exactly as before. A standalone module keeps a DEFAULT search state of its own for callers that hand none over (`compile/default_search.go`). An overlapping set whose buckets the sweep cannot run over directly (literal or several buckets) is swept over a WHOLE-SET automaton of its own, when its walks can nest (arbitrarily many alive at once). See `docs/sets.md` for the user-facing contract. Set stubs are generated by `generate/set_stub.go`.
 
 ### Directory Structure
@@ -39,6 +41,13 @@ regexped/
 │   ├── format.go              # wasm_format rules: what a component config may declare
 │   ├── identifier.go          # Export-name shape and per-language reserved-word validation
 │   ├── references.go          # Pattern references, (?&name) / (?<&name>): expanded at LOAD
+│   ├── streaming.go           # The `streaming:` key on a pattern or set entry (true / false / a map
+│   │                          #   of settings) and its load errors: a setting that cannot act where it
+│   │                          #   is written is refused, line-numbered. The derived stream export names
+│   │                          #   (<f>_open/_discardable/_push/_next/_finish/_rebase) are in names.go
+│   │                          #   and reserved by identifier.go for every export that CAN stream.
+│   │                          #   Every stream is built: patterns and sets, every stub language,
+│   │                          #   module and component (docs/streaming.md is the user contract)
 │   └── names.go               # Derived names: kebab-casing, WIT package and world, module names
 ├── compile/
 │   ├── compile.go             # Public API: Compile, CompileForced, SelectEngine, assembleModule, CmdCompile, CmdWriteDiagJSON
@@ -232,6 +241,78 @@ regexped/
 │   │                          #   charges the bytes its walk read PAST the match end, not failed
 │   │                          #   walks (emitFarCharge): charging failed walks there measured a
 │   │                          #   regression on ordinary finds, and only re-read bytes are waste
+│   ├── stream_emit.go         # STREAMING in WASM: a streaming match_func's ONE-SHOT exports
+│   │                          #   <f>_open/_push/_finish/_rebase (whole-input match, as the plain export:
+│   │                          #   the anchored automaton of stream_anchored.go, 4-byte table entries; push
+│   │                          #   scans the chunk in place, COMPLETE once dead, the end from finish). Every
+│   │                          #   call takes the caller's STATE BLOCK in memory 0; the module stores no
+│   │                          #   address and allocates nothing. StreamSize (SearchSize.Stream) tells a
+│   │                          #   stub the block's and answer area's sizes. internal/streamstub is the
+│   │                          #   harnesses' copy of what a stub does; re2test -stream drives it.
+│   │                          #   stream_find_emit.go: a streaming find_func's exports <f>_open/
+│   │                          #   _discardable/_push/_next/_finish/_rebase over the find automaton
+│   │                          #   (8-byte entries: next state, action index; actions by br_table), the
+│   │                          #   input buffer the STUB owns and hands to next, which answers results,
+│   │                          #   NEED INPUT with the keep count, DONE, or WANT NOTES. An UNBOUNDED
+│   │                          #   read-past (unbounded_buffer: the cap on kept bytes, −15 past it, checked
+│   │                          #   at NEED INPUT) keeps NOTES in a ring N the stub allocates when next
+│   │                          #   asks (record number = the stream's own byte count, so neither a move of
+│   │                          #   I nor rebase touches N; grown in ONE request to what the re-read
+│   │                          #   needs, a power of two — ×2 per request re-walked the stretch each
+│   │                          #   time, n·log n — the module moving the records). A
+│   │                          #   stream ARMS by the whole-input notes' judge (waste − 4 × progress > 64,
+│   │                          #   waste = bytes a restart re-reads) and then walks a SECOND copy of the
+│   │                          #   walk, with notes, so an unarmed one pays nothing per byte.
+│   │                          #   max_input_buffer under K + 4 is a compile error (K: the bound, or the
+│   │                          #   cap). `_discardable` keeps from the recorded end, a PENDING start
+│   │                          #   (Unicode mode: an empty match decided up to 3 bytes later), else the
+│   │                          #   read position. stream_skip.go: the IDLE SKIP — the four start states
+│   │                          #   numbered first (`state < nIdle`), a SIMD probe for the EXIT set (bytes
+│   │                          #   that leave idleness, ≤ 128) and the PAIR set beside it, a masked last
+│   │                          #   probe; the walk without notes only; only where a set is sparse in text
+│   │                          #   (shuftiBeatsScalar: over letters it cost url-find +2,369% → +3,525%).
+│   │                          #   A prefix literal (2+ bytes): emitPrefixScan over I from 256 bytes pushed,
+│   │                          #   stopping len − 1 before the end, the exit-set probe below 256 B (they
+│   │                          #   cross there). stream_oracle.go is the automaton's
+│   │                          #   interpreter (StreamFindOracle), re2test's oracle
+│   ├── stream_auto.go         # STREAMING automata: the find automaton — a determinized Pike VM,
+│   │                          #   ordered threads, start registers, Go's FindAll restart built in, the
+│   │                          #   previous byte's kind in the state; match_func is the same with one
+│   │                          #   attempt (anchored). Unicode mode: a UTF-8 decoder and a PENDING start
+│   │                          #   where the program's empty match could sit inside a character (uE).
+│   │                          #   stream_prune.go: dominance pruning (AKIA[0-9A-Z]{16} 2,475 → 28 states);
+│   │                          #   stream_readpast.go: bytes read past a match end, bounded or unbounded;
+│   │                          #   stream_notes.go: the notes rows that keep an unbounded one linear;
+│   │                          #   stream_product.go: a set find's read-past ≤ 1 members in lockstep;
+│   │                          #   stream_exist.go: the scan pair's existence automata; stream_anchored.go:
+│   │                          #   match_any/match_all; stream_entry.go: an entry's automata and the
+│   │                          #   streaming compile errors. stream_oracle.go is the interpreter,
+│   │                          #   the oracle; REGEXPED_STREAM_CORPUS=all runs every re2test corpus
+│   ├── stream_set_emit.go     # A SET's one-shot streams (scan_any/scan_all over the existence
+│   │                          #   products, match_any/match_all over the anchored ones), riding a
+│   │                          #   stream-only compiledPattern (patternStream.set): a 4-byte entry —
+│   │                          #   next(16) | found-list index(15) << 16 | done bit 31; `_all`'s answer
+│   │                          #   area cleared per call and filled bit by bit; tables SHARED between
+│   │                          #   the scan pair and the anchored pair (module size was 42× without).
+│   │                          #   Existence products skip idle GROUPS of states by sink mask
+│   │                          #   (idleNextOff per idle state, kindOff byte → kind)
+│   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (members read-past ≤ 1) and
+│   │                          #   SIDE-BY-SIDE members (the pattern find emitter in set mode,
+│   │                          #   sfSetMode: 12-byte {id, start, end} results, its walk stopped at a
+│   │                          #   window limit stored after its block, its notes one COLUMN of the
+│   │                          #   set's one ring). Each automaton is six internal functions over its
+│   │                          #   part of the state block; the set's next runs the one furthest behind
+│   │                          #   up to the second-furthest + set_switch_window, then asks each in turn
+│   │                          #   (results first; NEED INPUT with the LARGEST keep count). A product's
+│   │                          #   emits resume by index when the results buffer fills mid-byte; its keep
+│   │                          #   counts only LIVE members; idle tuples skip first. Order between members
+│   │                          #   is unspecified (per member, FindAll order)
+│   ├── component_stream.go    # Streams under wasm_format: component: a resource per streaming export
+│   │                          #   (constructor, push, next for find, finish, rebase for find and
+│   │                          #   match_func, dtor) over the SAME core exports; the component holds A, B,
+│   │                          #   I and N (rep: @0 I, @4 I cap, @8 ilen, @12 N, @16 N cap, @20 dead,
+│   │                          #   @24 A then B), WANT NOTES answered inside, I and N freed at DONE or an
+│   │                          #   error. Every result area's ok discriminant is WRITTEN (areas are reused)
 │   ├── default_search.go      # The module's OWN search state, for a caller that hands none over:
 │   │                          #   a STANDALONE module (not embedded, not component) keeps, per export
 │   │                          #   that uses state, a default block, notes, memo and — for a set —
@@ -710,7 +791,35 @@ regexped/
 │   ├── ts_stub.go             # TypeScript ES module stub generator
 │   ├── as_stub.go             # AssemblyScript stub generator
 │   ├── c_stub.go              # C header stub generator (WASM imports, caller-owned scanners and arrays)
+│   ├── rust_stream.go         # STREAM stubs (Rust): a `streaming:` entry's type — push / finish /
+│   │                          #   step / rebase over the module's stream exports, the state block, I
+│   │                          #   and N in Vecs (try_reserve; WANT NOTES resizes N), the stream errors.
+│   │                          #   A field nothing reads is not emitted (held without max_memory, found /
+│   │                          #   any on an `_all` stream): the stub tests build with -D warnings
+│   ├── c_stream.go            # STREAM stubs (C): the same over a caller-owned struct; I and N from
+│   │                          #   malloc/realloc where libc is there (RX_STREAM_ALLOC, from
+│   │                          #   RX_SET_CACHE), else the caller's (<f>_set_input, <f>_set_notes —
+│   │                          #   any contents: the module clears the notes it uses), which never grow
+│   ├── go_stream.go           # STREAM stubs (Go), js_stream.go (JS and TS: regions on the stub's
+│   │                          #   stack, a string push takes UTF-16 units and never half a surrogate
+│   │                          #   pair, only the stream classes the config uses — tsc refuses an unused
+│   │                          #   one), as_stream.go (AssemblyScript, heap.alloc), and the COMPONENT
+│   │                          #   stubs rust_component_stream.go / c_component_stream.go: the module
+│   │                          #   stubs' API over the stream resources (the C header unchanged, the
+│   │                          #   handle in a[0]; a find push hands over at most max_input_buffer).
+│   │                          #   generate refuses a config whose compile gives no stream sizes
+│   │                          #   (streamSizesProblem). generate/stream_stub_test.go builds and runs
+│   │                          #   every language, both kinds, against Go, plus the memory cases
+│   │                          #   (TestStreamStubMemory) and the API parity of the two kinds
 │   ├── set_stub.go            # Shared set-stub helpers (patternsInSet, batchSize, hasSetExports)
+│   ├── memcount.go            # max_memory in a MERGED build: the Rust/Go/C/AS stubs COUNT what
+│   │                          #   their iterators hold (search block, gates, tuples, slots, a wide
+│   │                          #   `_all` bitmap, notes, memo, answer cache) against max_memory, with
+│   │                          #   the module's own memory at load as a constant; a take that does not
+│   │                          #   fit is OUT OF MEMORY (the cache: refused, the drive walks). Emitted
+│   │                          #   only when max_memory is set. Every iterator gives its bytes back
+│   │                          #   when it ends — Rust Drop, Go Close(), C _free, AS free(), all
+│   │                          #   mandatory — and every AS buffer is explicit (heap.alloc/heap.free)
 │   ├── overflow.go            # The error sentinels' names and messages, shared by every generator
 │   ├── wit.go                 # WIT generator (stub_type: wit). ALSO the single source of the
 │   │                          #   canonical export names compile/ stamps into its adapters, so
@@ -793,6 +902,12 @@ regexped/
 │   │                          #   macOS/Windows mounts synthesise ownership and refuse chown
 │   ├── searchblock/           # The harnesses' ONE copy of what a stub does with the per-search
 │   │                          #   block: layout, zero per drive, notes on arming, memo on a trip
+│   ├── streamstub/            # The harnesses' ONE copy of what a stub does with a STREAM: the
+│   │                          #   state block and answer area, open/push/finish/rebase, a find
+│   │                          #   stream's input buffer (discardable, move, grow to the limit), its
+│   │                          #   notes (WANT NOTES: a larger region, old records first) and next, what
+│   │                          #   step yields; switches for the memory drives (block, input or notes
+│   │                          #   moved, buffer overwritten between calls) and notes armed from the start
 │   ├── tools/                 # Resolves and runs wasm-merge, wasm-tools and wac from their config keys
 │   ├── wasmwatch/             # Bounds how long a single WASM call may run
 │   ├── utils/
@@ -812,7 +927,9 @@ regexped/
 ├── tools/
 │   ├── README.md              # What each tool checks or measures, and how to run it
 │   ├── advbench/              # Adversarial DRIVES: fuel per input doubling, ×2 linear / ×4
-│   │                          #   quadratic; `make adversary` runs rows.go's table (see Testing)
+│   │                          #   quadratic; `make adversary` runs rows.go's table (see Testing);
+│   │                          #   stream.go drives STREAMS (`-fn stream-<capability>`, -stream, -chunk,
+│   │                          #   -ahead) through internal/streamstub — the `stream/` rows
 │   ├── fuzz/                  # Correctness fuzzer and property tests: compiled WASM against Go regexp.
 │   │                          #   Two GENERATOR targets build their cases from a seed (the fuzz engine
 │   │                          #   supplies only the seed and the mode): FuzzLongInput — a pattern from a
@@ -827,17 +944,27 @@ regexped/
 │   │                          #   or 5 s per input: a goroutine given up on kept compiling, a 36 s set
 │   │                          #   compile costing 36 s of CPU. A job is the compile as data, run() the
 │   │                          #   one place each kind's call is written; JSON, since gob turns a set's
-│   │                          #   `Unicode: &false` into nil. A child that dies by itself is a failure
+│   │                          #   `Unicode: &false` into nil. A child that dies by itself is a failure.
+│   │                          #   stream_test.go: FuzzStreamCuts — FuzzLongInput's generator, a pattern
+│   │                          #   or a set of three with every stream, cut whole / 1-byte / at random,
+│   │                          #   rebased or not, under three settings, against Go (`make fuzz-stream`;
+│   │                          #   jobStream carries the config as YAML: a MemorySize cannot cross JSON)
 │   ├── setperf/
 │   │   ├── main.go            # Cross-engine set comparison vs regex-automata (see Testing);
 │   │   │                      #   drives find AND its batch entry, and cross-checks the two
 │   │   └── Makefile           # run / verify / baseline / check
 │   ├── re2test/
-│   │   ├── main.go            # RE2 exhaustive test runner (wasmtime-based)
+│   │   ├── main.go            # RE2 exhaustive test runner (wasmtime-based); stream.go /
+│   │   │                      #   stream_find.go / stream_set.go: the -stream legs (patterns, and sets
+│   │   │                      #   with --sets), every cut, 1-byte chunks, rebase, moved blocks, armed notes
 │   │   ├── make_sets/         # Regenerates custom-sets.txt expectations from Go
 │   │   └── Makefile           # Unpacks test data, runs tests
 │   ├── perftest/
-│   │   ├── main.go            # Performance benchmarks vs regex crate
+│   │   ├── main.go            # Performance benchmarks vs regex crate; stream.go: -stream-fuel (a find
+│   │   │                      #   stream's drive at 64 B … 64 KB against the whole-input drive) and the
+│   │   │                      #   STREAM COLUMN -stream / -compare-stream (4 KB, fuel; `make
+│   │   │                      #   stream-column / baseline-stream / stream-check`, baseline on request);
+│   │   │                      #   stream_sets.go: -stream-fuel-sets
 │   │   └── Makefile           # Builds harnesses, runs benchmarks
 │   ├── likelytest/
 │   │   ├── main.go            # LikelyMode 3-way benchmark matrix (see Testing below)
@@ -888,6 +1015,13 @@ regexped/
 │   ├── sets.md                # Set composition: five capabilities, YAML schema, gate array, output formats
 │   ├── references.md          # Pattern references: (?&name), (?<&name>), what a reference ignores
 │   ├── performance.md         # regexped vs the regex crate and regex-automata: averages + tables (README links)
+│   ├── streaming.md           # The STREAM contract: what streams, settings, the model, the two shapes,
+│   │                          #   flow control, order, positions / keep count / rebase (the caller's
+│   │                          #   memory WARNING), read-past and unbounded_buffer (64 KiB advice,
+│   │                          #   measured), errors per language, memory per output kind, costs
+│   ├── memory.md              # The MEMORY MODEL: merged module / standalone module / component side by
+│   │                          #   side — who holds the memory, what is copied (and why a standalone
+│   │                          #   module must copy: WASM cannot read a JS object), for streams too
 │   ├── complexity.md          # Every mechanism against quadratic time and unbounded memory — engines,
 │   │                          #   find switch, notes, Backtracking budget/memo, set split, sparse counter,
 │   │                          #   answer cache, program sweep, default state, memory sizes — and what
@@ -904,7 +1038,11 @@ regexped/
     │   └── homoglyph/         #   lookalike letters, invisible + bidi characters (Unicode set)
     ├── node/
     │   ├── domain-extract/    # Node.js: domain extraction via TS stub
-    │   └── sql-validator/     # Node.js: SQL validator via TS stub
+    │   ├── sql-validator/     # Node.js: SQL validator via TS stub
+    │   ├── log-accounts/      # Node.js STREAM: a log read with createReadStream, an async generator
+    │   │                      #   that keeps the keep-count bytes, rebases, limits them (JS stub)
+    │   └── secrets-stream/    # STREAM set find, async Rust (futures: writer and matcher tasks over a
+    │                          #   bounded channel) in a wasip2 component composed with wac, run by jco
     ├── workers/               # Cloudflare Worker: credential scanner edge API
     ├── fastedge/
     │   ├── validate/          # FastEdge CDN app: email, URL, XSS validation via regexped WASM stubs
@@ -920,9 +1058,13 @@ regexped/
         ├── rust/
         │   ├── url-validate/  # DFA anchored match: validate HTTP(S) URLs, regexp built from references (Rust)
         │   ├── secrets/       # DFA find: scan text for GitHub/JWT/AWS secrets (Rust)
-        │   └── secret-scanner/ # native Rust host embedding a set, as a module and as a component
+        │   ├── secret-scanner/ # native Rust host embedding a set, as a module and as a component;
+        │   │                  #   its raw-ABI route carries the STABILITY note (the raw ABI may change)
+        │   └── stream-errors/ # STREAM find_func, one synchronous loop over stdin (Rust, wasip1, merged)
         ├── go/
         │   ├── csv/           # TDFA named_groups: parse and validate CSV (Go)
+        │   ├── csv-stream/    # the same as a STREAM: a writer goroutine, an example-side channel
+        │   │                  #   helper owning the stream, rebase and a kept-bytes limit
         │   ├── sql-injection/ # Backtracking: SQL injection detection (Go)
         │   └── secret-scanner/ # a set: multi-pattern secret detection (Go)
         ├── c/
@@ -1198,7 +1340,7 @@ Generated as a single `#pragma once` header plus a `.c`. No libc or sysroot requ
 
 | Field | Generated API |
 |---|---|
-| `match_func` | `<func>(input, len)` → `ptrdiff_t` (end pos, `-1`, or `RX_ERR_BT_OVERFLOW`) |
+| `match_func` | `<func>(input, len)` → `ptrdiff_t` (end pos, `-1`, or `RX_ERR_OUT_OF_MEMORY`) |
 | `find_func` | `<func>_init(iter, …)` + `<func>_next(iter, &match)` — caller-owned iterator |
 | `groups_func` | `<func>_init(iter, …)` + `<func>_next(iter, groups)` — fills the caller's `rx_group_t[]` |
 
@@ -1444,6 +1586,23 @@ so a vacuous pass is an error. A `--likelymatch` leg covers the hinted bodies'
 notes. `--search-block=off` leaves the
 search global at 0 (no counter, no notes). `tools/fuzz`'s `TestFindFrom*` and
 `FuzzFindIteration` run all three modes.
+
+### Streams (`make -C tools/re2test stream …`, in `make test`)
+
+`-stream` compiles every corpus pattern's match_func and find_func again as
+STREAMING entries and drives them through `internal/streamstub` — the whole
+input, every cut into two chunks, 1-byte chunks, empty chunks, the state block
+moved and the caller's buffer overwritten between calls, rebase at every push
+and near the 4 GiB limit, notes ARMED from the first byte (the streaming
+notes-armed leg), the misuse answers — against the interpreter oracle and Go.
+`stream`: 5,205,664 rows per leg; `stream-unicode`: 5,205,327 rows and the
+Unicode variants' 5,636,520; `stream-custom`; `setcaps-stream` /
+`setcaps-unicode-stream` (`--sets -stream`, every set chunk as one streaming
+set with all five capabilities): 9,287 and 9,133 rows — 0 failures. CI runs
+each target as its own step. `tools/fuzz` `FuzzStreamCuts` (`make fuzz-stream`)
+fuzzes the same against Go; `generate/stream_stub_test.go` builds and runs
+every language's stub, both output kinds; `tools/advbench`'s `stream/` rows
+keep every drive linear.
 
 ### The find-from invariant (`tools/fuzz/single_pattern_test.go`)
 
@@ -1695,7 +1854,7 @@ drive: fuel at doubling input sizes, whose ratio is ×2 when the drive is linear
 when it is quadratic. Fuel is exact, so the verdict does not depend on machine load.
 
 `make adversary` runs the table twice, in byte mode and in Unicode mode
-(`adversary-unicode`, every compile `-unicode`: 83 rows, 0 failed).
+(`adversary-unicode`, every compile `-unicode`: 94 rows, 0 failed; the 11 `stream/` rows drive streams).
 `rows.go` is the table: rows expected LINEAR fail the run when the last ratio exceeds
 2.5, or when a ratio RISES past 2.1 (a quadratic share climbs; fixed costs only fade),
 and a row marked `Arms` fails when its drive never armed or tripped at the largest size;
@@ -1971,9 +2130,9 @@ compile — only to merge; a `component` build cannot finish without wasm-tools.
 
 ---
 
-**Last Updated:** 2026-10-19
+**Last Updated:** 2026-12-03
 **CLI commands:** `generate` (stubs, including `stub_type: wit`; the language is `stub_type`, else the extension of the path written — `-o`, else `stub_file`, generate.ForOutput), `compile` (a module, or a component + sibling `.wit` under `wasm_format: component`; makes the output directory), `merge` (`-o -` through a temp file), `check` (everything, nothing written, silent unless a report flag is given), `help [<command>]`, `--version` (debug.ReadBuildInfo). The config load also checks UTF-8 and every regexp's syntax at its line (config.checkUTF8 / checkRegexpSyntax). The report is `--verbose[=brief|full]` with `--verbose-format=plain|json` on `compile` and `check` (`compile/report.go`), to STDOUT — so `compile -o -` with either flag is a usage error. Set-composition diagnostics are its full level's set section. `--diag-json` was REMOVED (a usage error naming the replacement): its `CmdWriteDiagJSON` RE-RAN `CompileSet` rather than reading the real compile, and omitted the set's `LikelyMode` until 2026-09-02, reporting the NEUTRAL frontend whatever `hints:` said.
-**Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references)
+**Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/memory.md` (the memory model of the three output kinds)
 **Set capabilities:** `match_any` / `match_all` (anchored, whole input, over dedicated non-leftmost-first automata), `scan_any` / `scan_all` (non-anchored; `scan_any` returns a bare pattern id and NO position, which is what lets it compile to a single union-automaton pass — 27 fuel/byte against 78; that pass serves any literal-less set up to 256 ids, in a narrow i64-accumulator form to 64 and a wide per-state-row form above it), `find` (positions and extents; gated per-pattern non-overlapping by default, `overlapping: true` for every-start enumeration — one signature, both take the gate array). Batching is `hints: [batch-find]` on the set, not a capability.
 
 **Set literal frontends:** packed-pair (<=16 literals with a narrow two-column probe window; two v128 loads + i8x16.eq per 32-byte block), Teddy (<=64 literals, nibble tables), Aho-Corasick (>16 literals, low first-byte diversity — in Unicode mode, first CHARACTERS; when every literal begins with a non-ASCII character — or, in byte mode, a `byte_mode` byte 0xC2-0xF4 — its root prefilter probes two byte columns, not the lead byte, and verifies a hit against the literals sharing its most varied byte before the trie walk, jumping straight to the literal's node), Shufti (SIMD first-byte prefilter over the scalar body; reachable ONLY from the scalar branch, i.e. after AC declines over its 512 KB budget — first-byte union 17..64, or up to 128 under set-level `prefer-no-match`), scalar. The crossovers between them were re-measured on a match-dense corpus in 2026-08-31 and did NOT move: the chooser picks the winning frontend in all 20 rows of both corpora, so none of them is hint-conditional. `CompileSetOptions.WithForcedFrontend` + `setperf -force-frontend` are the test-only knobs that ask the question again.

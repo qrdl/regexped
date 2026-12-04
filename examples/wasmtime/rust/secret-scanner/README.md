@@ -102,6 +102,14 @@ Expected output (abbreviated, identical either way):
 
 ## How the module route works
 
+> **The raw ABI may change without notice.** The module route calls the
+> module's exports directly — their signatures, the scratch descriptor, the
+> gate array, the result tuples. That is regexped's internal ABI
+> ([docs/wasm.md](../../../../docs/wasm.md)): a caller may use it, but
+> nothing guarantees it will not break in a following version. The generated
+> stubs and the component route's WIT interface are the stable APIs.
+
+
 `regexped compile` produces `secrets.wasm` — a standalone WASM module that
 exports its own memory and
 

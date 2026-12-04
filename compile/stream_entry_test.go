@@ -1,0 +1,275 @@
+package compile
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/qrdl/regexped/config"
+)
+
+func streamOn(settings ...string) config.StreamingConfig {
+	st := config.StreamingConfig{On: true}
+	for i := 0; i+1 < len(settings); i += 2 {
+		switch settings[i] {
+		case "unbounded_buffer":
+			st.UnboundedBuffer, _ = config.ParseMemorySize(settings[i+1])
+		case "max_states":
+			n := 0
+			for _, c := range settings[i+1] {
+				n = n*10 + int(c-'0')
+			}
+			st.MaxStates = config.Count(n)
+		}
+	}
+	return st
+}
+
+// TestStreamCompileErrors: the compile errors streaming adds, each naming
+// streaming and both remedies.
+func TestStreamCompileErrors(t *testing.T) {
+	tru := true
+	cases := []struct {
+		name string
+		re   config.PatternEntry
+		want []string
+	}{
+		{"find over max_states", config.PatternEntry{Regexp: `AKIA[0-9A-Z]{16}`, FindFunc: "f", Streaming: streamOn("max_states", "10")},
+			[]string{"its streaming find automaton is over max_states (10 states)", "STREAMING", "streaming: {max_states: N}", "turn streaming off"}},
+		{"match_func over max_states", config.PatternEntry{Regexp: `AKIA[0-9A-Z]{16}`, MatchFunc: "m", Streaming: streamOn("max_states", "3")},
+			[]string{"its streaming match_func automaton is over max_states (3 states)"}},
+		{"unbounded read-past", config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", Streaming: streamOn()},
+			[]string{"unbounded number of bytes past a match's end", "streaming: {unbounded_buffer: 64KB}", "this entry", "turn streaming off"}},
+		{"mode contradiction", config.PatternEntry{Regexp: `a`, FindFunc: "f", ByteMode: true, Unicode: &tru, Streaming: streamOn()},
+			[]string{"contradict"}},
+		{"syntax", config.PatternEntry{Regexp: `a(`, FindFunc: "f", Streaming: streamOn()}, []string{"missing closing )"}},
+	}
+	for _, c := range cases {
+		_, err := buildStreamPattern(c.re)
+		if err == nil {
+			t.Errorf("%s: built", c.name)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: %q lacks %q", c.name, err, w)
+			}
+		}
+	}
+	// The opt-in builds it, notes and all; match_func alongside.
+	sp, err := buildStreamPattern(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", MatchFunc: "m", Streaming: streamOn("unbounded_buffer", "64KB")})
+	if err != nil || sp.readPast != streamReadPastUnbounded || sp.match == nil || len(sp.find.rows) == 0 {
+		t.Fatalf("opted in: %+v %v", sp, err)
+	}
+	// A notes record over 255 bytes.
+	d := sp.find
+	d.rows = make([]int32, 8*maxNotesRecordBytes+1)
+	if _, err := checkReadPast(d, `pattern "p"`, "", streamOn("unbounded_buffer", "64KB")); err == nil ||
+		!strings.Contains(err.Error(), "256 bytes of notes per kept byte") || !strings.Contains(err.Error(), "simplify the pattern") {
+		t.Errorf("notes record: %v", err)
+	}
+	if _, err := checkReadPast(d, `set "s"`, `"m"`, streamOn()); err == nil || !strings.Contains(err.Error(), `set "s": member "m"`) ||
+		!strings.Contains(err.Error(), "to this set") {
+		t.Errorf("set member read-past: %v", err)
+	}
+}
+
+// TestStreamSetErrors: a set's members over max_states, per capability, and
+// an unbounded member, each naming the set and the member.
+func TestStreamSetErrors(t *testing.T) {
+	pats := []config.PatternEntry{{Regexp: `AKIA[0-9A-Z]{16}`, Name: "aws"}, {Regexp: `a\w*z|a`}}
+	mk := func(sc config.SetConfig) (config.BuildConfig, config.SetConfig) {
+		sc.Name, sc.Patterns = "s", config.PatternSelector{All: true}
+		sc.Regexps = []string{`x+`}
+		return config.BuildConfig{Patterns: pats, Sets: []config.SetConfig{sc}}, sc
+	}
+	for _, c := range []struct {
+		name string
+		sc   config.SetConfig
+		want string
+	}{
+		{"find", config.SetConfig{Find: "f", Streaming: streamOn("max_states", "10")}, `set "s": member "aws": its streaming find automaton is over max_states (10 states)`},
+		{"scan", config.SetConfig{ScanAll: "f", Streaming: streamOn("max_states", "5")}, `member "aws": its streaming scan automaton`},
+		{"anchored", config.SetConfig{MatchAny: "f", Streaming: streamOn("max_states", "5")}, `member "aws": its streaming match_any / match_all automaton`},
+		{"unbounded", config.SetConfig{Find: "f", Streaming: streamOn()}, `set "s": member "a\\w*z|a": a STREAMING find`},
+	} {
+		cfg, sc := mk(c.sc)
+		if _, err := buildStreamSet(cfg, sc); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+	// Every capability, every member, under a limit that splits the products.
+	cfg, sc := mk(config.SetConfig{Find: "f", ScanAny: "a", MatchAll: "m", Streaming: streamOn("unbounded_buffer", "1KB", "max_states", "40")})
+	ss, err := buildStreamSet(cfg, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss.findSide) != 1 || ss.sideIdx[0] != 1 || len(ss.findProducts) != 1 || len(ss.scan) < 2 || len(ss.anchored) < 1 {
+		t.Errorf("partition: side %v products %d scan %d anchored %d", ss.sideIdx, len(ss.findProducts), len(ss.scan), len(ss.anchored))
+	}
+	// A member that does not parse, and a set whose members disagree on the mode.
+	bad := config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: `a(`}}}
+	bsc := config.SetConfig{Name: "b", Find: "f", Patterns: config.PatternSelector{All: true}, Streaming: streamOn()}
+	if _, err := buildStreamSet(bad, bsc); err == nil || !strings.Contains(err.Error(), `set "b": member "a("`) {
+		t.Errorf("syntax: %v", err)
+	}
+	mixed := config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: `é`}, {Regexp: `a`, ByteMode: true}}}
+	if _, err := buildStreamSet(mixed, bsc); err == nil || !strings.Contains(err.Error(), "one mode") {
+		t.Errorf("mixed modes: %v", err)
+	}
+}
+
+// TestStreamProductLimits: products refuse past their limit, and the greedy
+// partition starts a new group when one does not fit.
+func TestStreamProductLimits(t *testing.T) {
+	a := sfBuildTest(t, `foo`, false, 4096, false)
+	b := sfBuildTest(t, `bar\b`, false, 4096, false)
+	if buildStreamProduct([]*streamAuto{a, b}, []int{0, 1}, 0) != nil || buildStreamProduct([]*streamAuto{a, b}, []int{0, 1}, 3) != nil {
+		t.Error("product built past its limit")
+	}
+	ea, _ := buildExistAutoTest(t, `foo`)
+	if buildExistProduct([]*existAuto{ea}, []int{0}, 0) != nil || buildExistProduct([]*existAuto{ea, ea}, []int{0, 1}, 2) != nil {
+		t.Error("existence product built past its limit")
+	}
+	aa := buildAnchoredAutoTest(t, `foo`)
+	if buildAnchoredProduct([]*anchoredAuto{aa}, []int{0}, 0) != nil || buildAnchoredProduct([]*anchoredAuto{aa, aa}, []int{0, 1}, 2) != nil {
+		t.Error("anchored product built past its limit")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("partitionGreedy accepted an item that does not build alone")
+		}
+	}()
+	partitionGreedy([]int{0}, func([]int) (int, bool) { return 0, false })
+}
+
+func buildExistAutoTest(t *testing.T, p string) (*existAuto, resolvedProg) {
+	t.Helper()
+	pg, ok := streamProgFor(p, false)
+	if !ok {
+		t.Fatal(p)
+	}
+	e, err := buildExistAuto(pg, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, pg
+}
+
+func buildAnchoredAutoTest(t *testing.T, p string) *anchoredAuto {
+	t.Helper()
+	pg, ok := streamProgFor(p, false)
+	if !ok {
+		t.Fatal(p)
+	}
+	a, err := buildAnchoredAuto(pg, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// TestStreamLockstep: which find automata a product can step.
+func TestStreamLockstep(t *testing.T) {
+	for _, c := range []struct {
+		p       string
+		uni, an bool
+		want    bool
+	}{
+		{`foo`, false, false, true},
+		{`abcd|ab`, false, false, false}, // read-past 2
+		{`a\w*z|a`, false, false, false}, // unbounded
+		{`foo`, false, true, false},      // anchored
+		{`x*`, true, false, false},       // pending starts
+	} {
+		d := sfBuildTest(t, c.p, c.uni, 16384, c.an)
+		if got := d.lockstepOK(); got != c.want {
+			t.Errorf("%q (unicode %v, anchored %v): lockstep %v, want %v", c.p, c.uni, c.an, got, c.want)
+		}
+	}
+}
+
+// TestStreamDecoder: the UTF-8 decoder's every state and byte category.
+func TestStreamDecoder(t *testing.T) {
+	type tc struct {
+		u         u8State
+		c         int
+		next      u8State
+		brk, done bool
+	}
+	for _, x := range []tc{
+		{u8None, 'a', u8None, false, false}, {u8None, 0xC3, u8Need1, false, false}, {u8None, 0xE0, u8Need2E0, false, false},
+		{u8None, 0xED, u8Need2ED, false, false}, {u8None, 0xE1, u8Need2, false, false}, {u8None, 0xF0, u8Need3F0, false, false},
+		{u8None, 0xF4, u8Need3F4, false, false}, {u8None, 0xF2, u8Need3, false, false}, {u8None, 0xF5, u8None, false, false},
+		{u8Need1, 0x80, u8None, false, true}, {u8Need1, 'a', u8None, true, false}, {u8Need1, -1, u8None, true, false},
+		{u8Need2, 0xBF, u8Need1, false, false}, {u8Need2E0, 0x9F, u8None, true, false}, {u8Need2E0, 0xA0, u8Need1, false, false},
+		{u8Need2ED, 0xA0, u8None, true, false}, {u8Need2ED, 0x9F, u8Need1, false, false},
+		{u8Need3, 0x80, u8Need2, false, false}, {u8Need3F0, 0x8F, u8None, true, false}, {u8Need3F0, 0x90, u8Need2, false, false},
+		{u8Need3F4, 0x90, u8None, true, false}, {u8Need3F4, 0x8F, u8Need2, false, false}, {u8Need1, 0xC3, u8Need1, true, false},
+	} {
+		n, b, d := u8Step(x.u, x.c)
+		if n != x.next || b != x.brk || d != x.done {
+			t.Errorf("u8Step(%d, %#x) = %d %v %v, want %d %v %v", x.u, x.c, n, b, d, x.next, x.brk, x.done)
+		}
+	}
+	cats := map[byte]bool{}
+	for c := 0; c < 256; c++ {
+		cats[u8Category(c)] = true
+	}
+	if len(cats) != 13 {
+		t.Errorf("%d byte categories, want 13", len(cats))
+	}
+	for k, want := range map[int8]rune{skBound: -1, skWord: 'a', skNL: '\n', skOther: ' '} {
+		if streamKindRune(k) != want || k != skBound && streamKind(int(want)) != k {
+			t.Errorf("kind %d", k)
+		}
+	}
+	if (&errStreamStates{limit: 7}).Error() != "its streaming automaton has more than 7 states" {
+		t.Error("errStreamStates")
+	}
+}
+
+// TestStreamDeadAndComplete: a find that can only match at 0 goes dead, the
+// anchored pair completes once every member has died, and scan_all once every
+// member is found.
+func TestStreamDeadAndComplete(t *testing.T) {
+	d := sfBuildTest(t, `\Aab`, false, 4096, false)
+	r := newSFRun(d, false)
+	r.push([]byte("abxxxx"))
+	if !r.done || len(r.out) != 1 {
+		t.Errorf(`\Aab: done %v out %v`, r.done, r.out)
+	}
+	m := sfBuildTest(t, `ab`, false, 4096, true)
+	r = newSFRun(m, false)
+	r.push([]byte("x"))
+	if !r.done || len(r.out) != 0 {
+		t.Errorf("match_func dead: done %v out %v", r.done, r.out)
+	}
+	r = newSFRun(m, false)
+	r.push([]byte("abc"))
+	if !r.done || len(r.out) != 1 || r.out[0] != [2]int{0, 2} {
+		t.Errorf("match_func decided early: done %v out %v", r.done, r.out)
+	}
+	cfg := config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: `ab`}, {Regexp: `cd`}}}
+	sc := config.SetConfig{Name: "s", ScanAll: "s", MatchAny: "m", Patterns: config.PatternSelector{All: true}, Streaming: streamOn()}
+	cfg.Sets = []config.SetConfig{sc}
+	ss, err := buildStreamSet(cfg, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := ss.scan[0]
+	st := int(p.start)
+	for _, c := range []byte("abcd.") {
+		st = int(p.trans[p.at(st, int(c))])
+	}
+	if !p.done[st] {
+		t.Error("scan_all: every member found, not done")
+	}
+	a := ss.anchored[0]
+	st = int(a.start)
+	for _, c := range []byte("x") {
+		st = int(a.trans[a.at(st, int(c))])
+	}
+	if !a.done[st] {
+		t.Error("match_any: every member dead, not done")
+	}
+}

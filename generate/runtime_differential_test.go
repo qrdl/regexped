@@ -10,6 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
+	"github.com/qrdl/regexped/internal/utils"
 )
 
 // The runtime differential: ONE config, driven through every stub language's
@@ -619,7 +624,7 @@ static unsigned list(int c, const int *ids) {
 }
 
 static unsigned one(int id, int c, const int *ids) {
-    if (id == RX_ERR_BT_OVERFLOW) return mix(BASIS, ERRV);
+    if (id == RX_ERR_OUT_OF_MEMORY) return mix(BASIS, ERRV);
     if (id < 0) return mix(BASIS, 0);
     for (int i = 0; i < c; i++) if (ids[i] == id) return mix(BASIS, 1);
     return mix(BASIS, 2);
@@ -627,7 +632,7 @@ static unsigned one(int id, int c, const int *ids) {
 
 static unsigned M_url_match(const char *x, size_t len) {
     ptrdiff_t r = url_match(x, len);
-    if (r == RX_ERR_BT_OVERFLOW) return mix(BASIS, ERRV);
+    if (r == RX_ERR_OUT_OF_MEMORY) return mix(BASIS, ERRV);
     return mix(BASIS, r < 0 ? NONE : (unsigned)r);
 }
 
@@ -770,7 +775,7 @@ function list(ids: Array<i32> | null): u32 {
 }
 
 function one(id: i32, ids: Array<i32> | null): u32 {
-  if (id == rx.RX_ERR_BT_OVERFLOW) return mix(BASIS, ERRV);
+  if (id == rx.RX_ERR_OUT_OF_MEMORY) return mix(BASIS, ERRV);
   if (id < 0) return mix(BASIS, 0);
   if (ids != null && ids.includes(id)) return mix(BASIS, 1);
   return mix(BASIS, 2);
@@ -778,7 +783,7 @@ function one(id: i32, ids: Array<i32> | null): u32 {
 
 function M_url_match(x: ArrayBuffer): u32 {
   const r = rx.url_match(x);
-  if (r == rx.RX_ERR_BT_OVERFLOW) return mix(BASIS, ERRV);
+  if (r == rx.RX_ERR_OUT_OF_MEMORY) return mix(BASIS, ERRV);
   return mix(BASIS, r < 0 ? NONE : u32(r));
 }
 
@@ -1222,5 +1227,547 @@ func TestStubRuntimeDifferential(t *testing.T) {
 			}
 			compare(t, parse(t, out))
 		})
+	}
+}
+
+// ── the max_memory count of a merged module's stubs ─────────────────────────
+
+// memCountYAML is TestStubMemoryCount's config: a find that keeps notes, a
+// Backtracking find that keeps a memo, and an overlapping set that keeps an
+// answer cache — the three buffers a stub allocates for a search.
+const memCountYAML = `import_module: rx
+wasm_file: rx.wasm
+output: merged.wasm
+patterns:
+  - name: rep
+    regexp: 'a*b|a'
+    find_func: rep_find
+  - name: bt
+    regexp: '(?:a|b)*a(?:a|b){12}c|a'
+    find_func: bt_find
+  - name: lower
+    regexp: '[a-z]+'
+  - name: alnum
+    regexp: '[a-z0-9]+x?'
+  - name: word
+    regexp: '\w+'
+sets:
+  - name: ov
+    patterns: [lower, alnum, word]
+    find: scan_ov
+    overlapping: true
+`
+
+// memCountPlan is what every language's driver runs, in ONE instance, and the
+// ten results it reports:
+//
+//	r0  20 drives of rep over a×Small, each to the end: how many found every match
+//	r1  rep over a×Big: notes past max_memory, out of memory (-2)
+//	r2  ov over KSmall runs: every overlapping match, the cache used
+//	r3  ov over KHuge runs: a region past max_memory refused, the drive walks — every match still
+//	r4  ov over KHold runs, its scanner KEPT with its region:
+//	r5    rep over a×Victim meanwhile: notes refused (-2)
+//	r6    bt over a×BTVictim meanwhile: the memo refused (-2)
+//	    then the ov scanner freed / closed / dropped:
+//	r7    rep over a×Victim: every match
+//	r8    bt over a×BTVictim: every match
+//	r9  rep over a×Final, whose notes fit only when the count is back at 0
+type memCountPlan struct {
+	Small, Big, KSmall, KHuge, KHold, Victim, BTVictim, Final int
+}
+
+// memCountSetup compiles the config under a max_memory 1 MiB above the
+// module's own memory and derives the plan's sizes from the same formulas the
+// stubs size their buffers with, so each step lands on the side of the limit
+// it names.
+func memCountSetup(t *testing.T) (yaml string, p memCountPlan, want []int) {
+	t.Helper()
+	cfg := memCountConfig(t)
+	wasm, err := compile.CompileModule(cfg, &compile.Reporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := moduleMemoryBytes(wasm)
+	limit := (module + 3*utils.WasmPageSize + (1 << 20) + utils.WasmPageSize - 1) &^ (utils.WasmPageSize - 1)
+	yaml = memCountYAML + fmt.Sprintf("max_memory: %d\n", limit)
+	budget := int(limit - module)
+	region := func(k int) int {
+		b, _, err := compile.SetOverlapCacheSizing(cfg.Sets[0], cfg, 51*k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	p = memCountPlan{Small: 20000, Big: budget/2 + 1000, KSmall: 100, KHuge: 2000, Victim: 60000, BTVictim: 100000}
+	// KHold: the region fits beside the ov scanner's own buffers, and the
+	// memo of a×BTVictim (1 byte per position) — and so the notes of a×Victim
+	// (2 bytes per position) — does not fit beside them. Both by a margin of
+	// 4 KiB, which the scanner's fixed buffers (a few hundred bytes, counted a
+	// little differently per language) stay well inside.
+	const margin = 4096
+	for k := 1; ; k++ {
+		r := region(k)
+		if r+abi.SearchBlockBytes+p.BTVictim+1 > budget+margin && r+margin < budget {
+			p.KHold = k
+			break
+		}
+		if r > budget {
+			t.Fatalf("no ov size leaves room for the scanner and not for the memo (budget %d)", budget)
+		}
+	}
+	if region(p.KHuge) <= budget || 2*(p.Big+1) <= budget {
+		t.Fatalf("the plan's big sizes fit the budget %d", budget)
+	}
+	p.Final = (budget-abi.SearchBlockBytes-256)/2 - 1
+	ovIn := func(k int) string { return strings.Repeat(strings.Repeat("a", 50)+" ", k) }
+	ovCfg := config.BuildConfig{Patterns: cfg.Patterns[2:]}
+	want = []int{20, -2, overlapOracle(t, ovCfg, ovIn(p.KSmall)), overlapOracle(t, ovCfg, ovIn(p.KHuge)),
+		overlapOracle(t, ovCfg, ovIn(p.KHold)), -2, -2, p.Victim, p.BTVictim, p.Final}
+	return yaml, p, want
+}
+
+// memCountConfig loads memCountYAML as `regexped` does.
+func memCountConfig(t *testing.T) config.BuildConfig {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "regexped.yaml")
+	if err := os.WriteFile(path, []byte(memCountYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// memCountSubst writes the plan's sizes into a driver's source.
+func memCountSubst(src string, p memCountPlan) string {
+	return strings.NewReplacer("SMALL", strconv.Itoa(p.Small), "BIG", strconv.Itoa(p.Big),
+		"KSMALL", strconv.Itoa(p.KSmall), "KHUGE", strconv.Itoa(p.KHuge), "KHOLD", strconv.Itoa(p.KHold),
+		"BTVICTIM", strconv.Itoa(p.BTVictim), "VICTIM", strconv.Itoa(p.Victim), "FINAL", strconv.Itoa(p.Final)).Replace(src)
+}
+
+const memCountRustDriver = `include!("stubs.rs");
+use rx::*;
+
+fn a(n: usize) -> Vec<u8> { vec![b'a'; n] }
+fn runs(k: usize) -> Vec<u8> { let mut v = Vec::new(); for _ in 0..k { v.extend_from_slice(&[b'a'; 50]); v.push(b' '); } v }
+fn count<I: Iterator<Item = Result<T>>, T>(it: I) -> i64 {
+    let mut c = 0;
+    for m in it { match m { Ok(_) => c += 1, Err(Error::OutOfMemory) => return -2, Err(_) => return -3 } }
+    c
+}
+
+fn main() {
+    let mut r = Vec::new();
+    r.push((0..20).filter(|_| count(rep_find(&a(SMALL), 0)) == SMALL as i64).count() as i64);
+    r.push(count(rep_find(&a(BIG), 0)));
+    r.push(count(scan_ov(&runs(KSMALL), 0)));
+    r.push(count(scan_ov(&runs(KHUGE), 0)));
+    let hold_in = runs(KHOLD);
+    let mut hold = scan_ov(&hold_in, 0);
+    let mut c = 0;
+    while let Some(m) = hold.next() { if m.is_ok() { c += 1 } else { c = -3; break } }
+    r.push(c);
+    r.push(count(rep_find(&a(VICTIM), 0)));
+    r.push(count(bt_find(&a(BTVICTIM), 0)));
+    drop(hold);
+    r.push(count(rep_find(&a(VICTIM), 0)));
+    r.push(count(bt_find(&a(BTVICTIM), 0)));
+    r.push(count(rep_find(&a(FINAL), 0)));
+    for v in r { println!("{v}"); }
+}
+`
+
+const memCountGoDriver = `//go:build wasip1
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"iter"
+)
+
+func a(n int) []byte { return bytes.Repeat([]byte("a"), n) }
+func runs(k int) []byte { return bytes.Repeat([]byte(string(bytes.Repeat([]byte("a"), 50))+" "), k) }
+
+type closer interface {
+	Err() error
+	Close()
+}
+
+func count[T any](it closer, seq iter.Seq[T]) int {
+	c := 0
+	for range seq {
+		c++
+	}
+	return result(it, c)
+}
+
+func count2(it closer, seq iter.Seq2[uint, uint]) int {
+	c := 0
+	for range seq {
+		c++
+	}
+	return result(it, c)
+}
+
+func result(it closer, c int) int {
+	if it.Err() == ErrOutOfMemory {
+		return -2
+	}
+	if it.Err() != nil {
+		return -3
+	}
+	return c
+}
+
+func rep(n int) int { it := rep_find(a(n), 0); defer it.Close(); return count2(it, it.Matches()) }
+func bt(n int) int  { it := bt_find(a(n), 0); defer it.Close(); return count2(it, it.Matches()) }
+func ov(k int) int  { it := scan_ov(runs(k), 0); defer it.Close(); return count(it, it.Matches()) }
+
+func main() {
+	var r []int
+	ok := 0
+	for i := 0; i < 20; i++ {
+		if rep(SMALL) == SMALL {
+			ok++
+		}
+	}
+	r = append(r, ok, rep(BIG), ov(KSMALL), ov(KHUGE))
+	hold := scan_ov(runs(KHOLD), 0)
+	r = append(r, count(hold, hold.Matches()), rep(VICTIM), bt(BTVICTIM))
+	hold.Close()
+	r = append(r, rep(VICTIM), bt(BTVICTIM), rep(FINAL))
+	for _, v := range r {
+		fmt.Println(v)
+	}
+}
+`
+
+// memCountCDriver brings its own allocator: no wasi sysroot is needed, and
+// every allocation in it is freed in the reverse order it was made.
+const memCountCDriver = `#include "stubs.h"
+void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
+static unsigned char arena[8 << 20];
+static size_t top;
+void *malloc(size_t n) { n = (n + 15) & ~(size_t)15; if (top + n + 16 > sizeof arena) return 0; size_t *h = (size_t *)(arena + top); *h = n; top += 16 + n; return arena + top - n; }
+void *calloc(size_t n, size_t m) { unsigned char *p = malloc(n * m); if (p) memset(p, 0, n * m); return p; }
+void free(void *p) { if (!p) return; size_t n = *(size_t *)((unsigned char *)p - 16); if ((unsigned char *)p + n == arena + top) top -= 16 + n; }
+
+static char in[2000000];
+static char hold_in[51 * KHOLD];
+static size_t fill_a(size_t n) { for (size_t i = 0; i < n; i++) in[i] = 'a'; return n; }
+static size_t fill_runs(char *dst, int k) { size_t n = 0; for (int r = 0; r < k; r++) { for (int i = 0; i < 50; i++) dst[n++] = 'a'; dst[n++] = ' '; } return n; }
+
+static int rep(size_t n) {
+    rx_rep_find_iter_t it;
+    rx_match_t m;
+    int c = 0, r = rep_find_init(&it, in, fill_a(n), 0);
+    while (r >= 0 && (r = rep_find_next(&it, &m)) == 1) c++;
+    rep_find_free(&it);
+    return r < 0 ? r : c;
+}
+static int bt(size_t n) {
+    rx_bt_find_iter_t it;
+    rx_match_t m;
+    int c = 0, r = bt_find_init(&it, in, fill_a(n), 0);
+    while (r >= 0 && (r = bt_find_next(&it, &m)) == 1) c++;
+    bt_find_free(&it);
+    return r < 0 ? r : c;
+}
+static rx_set_match_t buf[OV_PATTERN_COUNT];
+static int drain(rx_ov_scanner_t *s) { int c = 0, n; while ((n = scan_ov(s, buf, OV_PATTERN_COUNT)) > 0) c += n; return n < 0 ? n : c; }
+static int ov(int k) {
+    rx_ov_scanner_t s;
+    int c = scan_ov_init(&s, in, fill_runs(in, k), 0);
+    if (c >= 0) c = drain(&s);
+    scan_ov_free(&s);
+    return c;
+}
+
+static int r[10];
+static void all(void) {
+    for (int i = 0; i < 20; i++) r[0] += rep(SMALL) == SMALL;
+    r[1] = rep(BIG);
+    r[2] = ov(KSMALL);
+    r[3] = ov(KHUGE);
+    rx_ov_scanner_t hold;
+    r[4] = scan_ov_init(&hold, hold_in, fill_runs(hold_in, KHOLD), 0);
+    if (r[4] >= 0) r[4] = drain(&hold);
+    r[5] = rep(VICTIM);
+    r[6] = bt(BTVICTIM);
+    scan_ov_free(&hold);
+    r[7] = rep(VICTIM);
+    r[8] = bt(BTVICTIM);
+    r[9] = rep(FINAL);
+}
+
+__attribute__((export_name("res"))) int res(int k) {
+    all();
+    return r[k];
+}
+`
+
+const memCountASDriver = `import { rep_find, bt_find, scan_ov, RX_ERR_OUT_OF_MEMORY } from "./stubs";
+
+function a(n: i32): ArrayBuffer {
+  const b = new ArrayBuffer(n);
+  memory.fill(changetype<usize>(b), 0x61, n);
+  return b;
+}
+function runs(k: i32): ArrayBuffer {
+  const b = new ArrayBuffer(51 * k);
+  for (let r = 0; r < k; r++) {
+    memory.fill(changetype<usize>(b) + <usize>r * 51, 0x61, 50);
+    store<u8>(changetype<usize>(b) + <usize>r * 51 + 50, 0x20);
+  }
+  return b;
+}
+function rep(n: i32): i32 {
+  const it = rep_find(a(n), 0);
+  let c = 0;
+  let p: i64;
+  while ((p = it.next()) >= 0) c++;
+  it.free();
+  return p == RX_ERR_OUT_OF_MEMORY ? -2 : p == -1 ? c : -3;
+}
+function bt(n: i32): i32 {
+  const it = bt_find(a(n), 0);
+  let c = 0;
+  let p: i64;
+  while ((p = it.next()) >= 0) c++;
+  it.free();
+  return p == RX_ERR_OUT_OF_MEMORY ? -2 : p == -1 ? c : -3;
+}
+function ov(k: i32): i32 {
+  const it = scan_ov(runs(k), 0);
+  let c = 0;
+  while (it.next() != null) c++;
+  const e = it.err();
+  it.free();
+  return e == RX_ERR_OUT_OF_MEMORY ? -2 : e != 0 ? -3 : c;
+}
+
+export function res(k: i32): i32 {
+  const r = new StaticArray<i32>(10);
+  for (let i = 0; i < 20; i++) if (rep(SMALL) == SMALL) r[0]++;
+  r[1] = rep(BIG);
+  r[2] = ov(KSMALL);
+  r[3] = ov(KHUGE);
+  const hold = scan_ov(runs(KHOLD), 0);
+  let c = 0;
+  while (hold.next() != null) c++;
+  r[4] = hold.err() != 0 ? -3 : c;
+  r[5] = rep(VICTIM);
+  r[6] = bt(BTVICTIM);
+  hold.free();
+  r[7] = rep(VICTIM);
+  r[8] = bt(BTVICTIM);
+  r[9] = rep(FINAL);
+  return r[k];
+}
+`
+
+// TestStubMemoryCount RUNS the max_memory count of every merged stub language
+// (Rust, Go, C, AssemblyScript): notes, a Backtracking memo and an answer
+// cache refused by the stub's count where the memory would pass max_memory,
+// given back when their iterator ends, and the count back at its start when
+// every iterator has ended (r9 needs all but 384 bytes of the budget).
+func TestStubMemoryCount(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a program per stub language; skipped in -short")
+	}
+	if _, err := exec.LookPath("wasmtime"); err != nil {
+		t.Skip("wasmtime not on PATH")
+	}
+	merge := wasmMergeForTest(t)
+	if merge == "" {
+		t.Skip("wasm-merge not found")
+	}
+	yaml, plan, want := memCountSetup(t)
+	bin := filepath.Join(t.TempDir(), "regexped")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/qrdl/regexped").CombinedOutput(); err != nil {
+		t.Fatalf("build regexped: %v\n%s", err, out)
+	}
+	setup := func(t *testing.T, stub string, files map[string]string) string {
+		t.Helper()
+		dir := t.TempDir()
+		files["regexped.yaml"] = yaml + "stub_file: " + stub + "\nwasm_merge_path: '" + merge + "'\n"
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	check := func(t *testing.T, got []int) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("results %v, want %v (plan %+v)", got, want, plan)
+		}
+	}
+	printed := func(t *testing.T, dir, wasm string) {
+		t.Helper()
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, wasm)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		var got []int
+		for _, f := range strings.Fields(string(out)) {
+			v, err := strconv.Atoi(f)
+			if err != nil {
+				t.Fatalf("driver printed %q:\n%s", f, out)
+			}
+			got = append(got, v)
+		}
+		check(t, got)
+	}
+	invoked := func(t *testing.T, dir string) {
+		t.Helper()
+		var got []int
+		for k := range want {
+			cmd := exec.Command("wasmtime", "run", "--invoke", "res", "merged.wasm", strconv.Itoa(k))
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wasmtime --invoke res %d: %v\n%s", k, err, out)
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(string(out)))
+			if err != nil {
+				t.Fatalf("res(%d) printed %q", k, out)
+			}
+			got = append(got, v)
+		}
+		check(t, got)
+	}
+
+	t.Run("rust", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := setup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n",
+			"main.rs":    memCountSubst(memCountRustDriver, plan)})
+		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip1")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "target may not be installed") {
+				t.Skipf("cannot build for wasm32-wasip1:\n%s", out)
+			}
+			t.Fatalf("cargo build: %v\n%s", err, out)
+		}
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip1/release/drive.wasm", "rx.wasm")
+		printed(t, dir, "merged.wasm")
+	})
+	t.Run("go", func(t *testing.T) {
+		dir := setup(t, "stubs.go", map[string]string{
+			"go.mod": "module drive\n\ngo 1.23\n", "main.go": memCountSubst(memCountGoDriver, plan)})
+		if err := os.WriteFile(filepath.Join(dir, "regexped.yaml"), []byte(yaml+"stub_file: stubs.go\ngo_package: main\nwasm_merge_path: '"+merge+"'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		run(t, dir, []string{"GOOS=wasip1", "GOARCH=wasm"}, "go", "build", "-o", "main.wasm", ".")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+		printed(t, dir, "merged.wasm")
+	})
+	t.Run("c", func(t *testing.T) {
+		clang := wasiClang(t)
+		if clang == "" {
+			t.Skip("no clang that targets wasm32-wasi")
+		}
+		dir := setup(t, "stubs.h", map[string]string{"guest.c": memCountSubst(memCountCDriver, plan)})
+		if err := os.MkdirAll(filepath.Join(dir, "inc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// The stub's allocator switch finds <stdlib.h>; the driver defines what it declares.
+		if err := os.WriteFile(filepath.Join(dir, "inc", "stdlib.h"), []byte("#pragma once\n#include <stddef.h>\nvoid *malloc(size_t);\nvoid *calloc(size_t, size_t);\nvoid free(void *);\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-Iinc", "-O1", "-fno-builtin",
+			"-o", "guest.wasm", "guest.c", "stubs.c")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		invoked(t, dir)
+	})
+	t.Run("as", func(t *testing.T) {
+		asc, err := exec.LookPath("asc")
+		if err != nil {
+			t.Skip("asc not on PATH")
+		}
+		dir := setup(t, "stubs.ts", map[string]string{"main.ts": memCountSubst(memCountASDriver, plan)})
+		if err := os.WriteFile(filepath.Join(dir, "regexped.yaml"), []byte(yaml+"stub_file: stubs.ts\nstub_type: as\nwasm_merge_path: '"+merge+"'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		for _, rt := range []string{"incremental", "stub"} {
+			run(t, dir, nil, asc, "main.ts", "--runtime", rt, "--use", "abort=", "-O2", "-o", "main.wasm")
+			run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+			invoked(t, dir)
+		}
+	})
+}
+
+// TestMemCountSizes: the count's two inputs, and no count where the config
+// does not compile — `compile` reports that, not the stub.
+func TestMemCountSizes(t *testing.T) {
+	cfg := memCountConfig(t)
+	tiny, err := config.ParseMemorySize("64KiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxMemory = tiny // below the module's own memory: the compile fails
+	if mc := memCountFor(cfg); mc != nil {
+		t.Errorf("a count for a config that does not compile: %+v", mc)
+	}
+	head := []byte("\x00asm\x01\x00\x00\x00")
+	for _, c := range []struct {
+		name string
+		wasm []byte
+		want uint64
+	}{
+		{"no memory section", head, 0},
+		{"a malformed memory section", append(append([]byte{}, head...), 5, 2, 1, 0), 0},
+		{"two pages", append(append([]byte{}, head...), 5, 3, 1, 0, 2), 2 * utils.WasmPageSize},
+	} {
+		if got := moduleMemoryBytes(c.wasm); got != c.want {
+			t.Errorf("%s: moduleMemoryBytes = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestStubsWithoutMaxMemoryCountNothing: with max_memory unset, no merged
+// stub carries a count — the Rust and C stubs are what they were, and the Go
+// and AssemblyScript ones differ only by their free()/Close() (F25, F26).
+func TestStubsWithoutMaxMemoryCountNothing(t *testing.T) {
+	cfg := memCountConfig(t)
+	if memCountFor(cfg) != nil {
+		t.Fatal("a count without max_memory")
+	}
+	cfg.MaxMemory = config.MemorySize{}
+	for _, c := range []struct {
+		name string
+		gen  func() (string, error)
+		syms []string
+	}{
+		{"rust", func() (string, error) {
+			s, err := genRustStubsInnerCounted(cfg.Patterns, cfg.ImportModule, searchSizesFor(cfg), memCountFor(cfg))
+			return s + genRustSetInnerCounted(cfg, searchSizesFor(cfg), memCountFor(cfg)), err
+		}, []string{"rx_take", "rx_give", "held: u64"}},
+		{"c", func() (string, error) { h, c, err := genCStubFilesWithSets(cfg, "stubs.h"); return h + c, err },
+			[]string{"rx_mem_take_", "rx_mem_give_", "->held"}},
+		{"as", func() (string, error) { return genASStubFile(cfg) }, []string{"_rxMemTake", "_rxMemGive", "held: u64"}},
+	} {
+		src, err := c.gen()
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		for _, s := range c.syms {
+			if strings.Contains(src, s) {
+				t.Errorf("%s: %q in a stub with no max_memory", c.name, s)
+			}
+		}
 	}
 }

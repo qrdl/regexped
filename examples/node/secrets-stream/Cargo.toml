@@ -1,0 +1,12 @@
+[package]
+name = "secrets-stream"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "secrets_stream"
+path = "main.rs"
+
+[dependencies]
+wit-bindgen = "0.61"
+futures = "0.3"

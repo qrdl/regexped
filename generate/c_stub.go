@@ -78,16 +78,16 @@ func cTypesPreambleCache(wantCache bool) string {
 	hb.WriteString("typedef struct { ptrdiff_t start, end; } rx_group_t;\n")
 	hb.WriteString("typedef struct { int pattern_id; ptrdiff_t start, end; } rx_set_match_t;\n")
 	hb.WriteString("\n")
-	hb.WriteString("/* Returned when the Backtracking engine exhausted its backtrack-frame\n")
-	hb.WriteString("   budget on this input. The engine abandoned part of the search space, so\n")
-	hb.WriteString("   whether the input matches is UNKNOWN -- this is NOT \"no match\". Treat it\n")
-	hb.WriteString("   as an error: shorten the input, or raise the pattern's frame budget.\n")
+	hb.WriteString("/* Out of memory: the search could not get the memory it needed (the\n")
+	hb.WriteString("   allocator failed, or max_memory would be passed). The search was not\n")
+	hb.WriteString("   finished, so whether the input matches is UNKNOWN -- this is NOT\n")
+	hb.WriteString("   \"no match\". Treat it as an error: shorten the input, or allow more memory.\n")
 	hb.WriteString("   C has no unwinding, so the sentinel is RETURNED: a match function\n")
 	hb.WriteString("   returns it directly, and an iterator's _next returns it as its status\n")
 	hb.WriteString("   instead of 1 (wrote a match) or 0 (finished). Test it EXACTLY -- a\n")
 	hb.WriteString("   plain < 0 check reports \"unknown\" as a confident \"no\".\n")
 	hb.WriteString("   See docs/engines.md. */\n")
-	fmt.Fprintf(&hb, "#define RX_ERR_BT_OVERFLOW (%d)\n", btOverflow)
+	fmt.Fprintf(&hb, "#define RX_ERR_OUT_OF_MEMORY (%d)\n", outOfMemory)
 	hb.WriteString("/* The overlapping answer cache's header is malformed -- a stride below 1,\n")
 	hb.WriteString("   or a layout that does not describe what the sweep would have written.\n")
 	hb.WriteString("   The scan is UNKNOWN, not finished. A scanner initialised by this\n")
@@ -177,10 +177,16 @@ func genCStubFiles(entries []config.PatternEntry, importModule, hBasename string
 // genCStubFilesSized is genCStubFiles with each export's search block
 // (search_stub.go); nil sizes means none.
 func genCStubFilesSized(entries []config.PatternEntry, importModule, hBasename string, wantCache bool, sizes map[string]compile.SearchSize) (hContent, cContent string, err error) {
+	return genCStubFilesCounted(entries, importModule, hBasename, wantCache, sizes, nil)
+}
+
+// genCStubFilesCounted is genCStubFilesSized with the max_memory count
+// (memcount.go); nil mc means none.
+func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename string, wantCache bool, sizes map[string]compile.SearchSize, mc *memCount) (hContent, cContent string, err error) {
 	type entryParts struct{ h, c string }
 	var parts []entryParts
 	for _, re := range entries {
-		h, c, _, e := genCPartsForEntrySized(re, importModule, sizes)
+		h, c, _, e := genCPartsForEntryCounted(re, importModule, sizes, mc)
 		if e != nil {
 			return "", "", e
 		}
@@ -192,12 +198,19 @@ func genCStubFilesSized(entries []config.PatternEntry, importModule, hBasename s
 	var hb, cb strings.Builder
 
 	hb.WriteString(cTypesPreambleNotes(wantCache, anySearchBlock(sizes)))
+	for _, re := range entries {
+		if re.Streaming.On {
+			hb.WriteString(cStreamPreamble())
+			break
+		}
+	}
 
 	// .c file
 	cb.WriteString(blockCommentHeader)
 	fmt.Fprintf(&cb, "#include \"%s\"\n\n", hBasename)
+	cb.WriteString(cCountPreamble(mc))
 	if anySearchBlock(sizes) {
-		cb.WriteString(cSearchCPreamble(importModule))
+		cb.WriteString(cCountHelpers(cSearchCPreamble(importModule), mc))
 	}
 
 	for _, p := range parts {
@@ -222,7 +235,8 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 	}
 	shapes := newSetShapes(cfg)
 	sizes := searchSizesFor(cfg)
-	hContent, cContent, err = genCStubFilesSized(cfg.Patterns, cfg.ImportModule, hBasename, shapes.anyWantsCache(), sizes)
+	mc := memCountFor(cfg)
+	hContent, cContent, err = genCStubFilesCounted(cfg.Patterns, cfg.ImportModule, hBasename, shapes.anyWantsCache(), sizes, mc)
 	if err != nil {
 		return
 	}
@@ -238,8 +252,23 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 		idN := idSpaceSize(s, cfg)
 		idKonst := screamingCase(s.Name) + "_ID_SPACE"
 		wide := shapes.wideAll(setIdx)
+		takeBits, giveBits := cCallCount(mc, (idN+7)/8)
 
 		hb.WriteString(cSetConstDecls(s.Name, konst, idKonst, n, idN))
+		if s.Streaming.On {
+			// A streaming set's capabilities are all streams (c_stream.go);
+			// the preamble is guarded, so a second copy is harmless.
+			hb.WriteString(cStreamPreamble())
+			for _, c := range s.Capabilities() {
+				h, cc, e := genCSetStream(cfg.ImportModule, c.Field, c.Name, sizes[c.Name].Stream, mc)
+				if e != nil {
+					return "", "", e
+				}
+				hb.WriteString(h)
+				cb.WriteString(cc)
+			}
+			continue
+		}
 
 		imp := func(name, sig string) {
 			fmt.Fprintf(&hb, "__attribute__((import_module(%q), import_name(%q)))\n%s\n", cfg.ImportModule, name, sig)
@@ -282,13 +311,13 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 			if wide {
 				fmt.Fprintf(&cb, `int %[1]s(const char *input, size_t len, int patterns[static %[3]s]) {
     unsigned char bits[(%[2]s + 7) / 8] = {0};
-    int n = ffi_%[1]s(input, (int)len, bits);
-    if (n < 0) return n; /* RX_ERR_BT_OVERFLOW: result unknown, not empty */
+%[4]s    int n = ffi_%[1]s(input, (int)len, bits);
+%[5]s    if (n < 0) return n; /* RX_ERR_OUT_OF_MEMORY: result unknown, not empty */
     int c = 0;
     for (int k = 0; k < %[2]s; k++) if (bits[k / 8] & (1u << (k %% 8))) patterns[c++] = k;
     return c;
 }
-`, s.MatchAll, idKonst, konst)
+`, s.MatchAll, idKonst, konst, takeBits, giveBits)
 			} else {
 				fmt.Fprintf(&cb, `int %[1]s(const char *input, size_t len, int patterns[static %[3]s]) {
     long long raw = ffi_%[1]s(input, (int)len);
@@ -323,13 +352,13 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 			if wide {
 				fmt.Fprintf(&cb, `int %[1]s(const char *input, size_t len, size_t offset, int patterns[static %[3]s]) {
     unsigned char bits[(%[2]s + 7) / 8] = {0};
-    int n = ffi_%[1]s(input, (int)len, (int)offset, bits);
-    if (n < 0) return n; /* RX_ERR_BT_OVERFLOW: result unknown, not empty */
+%[4]s    int n = ffi_%[1]s(input, (int)len, (int)offset, bits);
+%[5]s    if (n < 0) return n; /* RX_ERR_OUT_OF_MEMORY: result unknown, not empty */
     int c = 0;
     for (int k = 0; k < %[2]s; k++) if (bits[k / 8] & (1u << (k %% 8))) patterns[c++] = k;
     return c;
 }
-`, s.ScanAll, idKonst, konst)
+`, s.ScanAll, idKonst, konst, takeBits, giveBits)
 			} else {
 				fmt.Fprintf(&cb, `int %[1]s(const char *input, size_t len, size_t offset, int patterns[static %[3]s]) {
     long long raw = ffi_%[1]s(input, (int)len, (int)offset);
@@ -509,6 +538,9 @@ static size_t rx_%[1]s_cache_only_(size_t len) {
 				cacheSet = "s->scratch[2] = (unsigned)(size_t)(s->cache ? s->cache : s->cache_words ? s->cache_hdr : 0), " +
 					"s->scratch[3] = (unsigned)(s->cache_words * 4)"
 			}
+			if mc != nil && cacheField != "" {
+				cacheAPI, cacheWanted = cCountSetCache(cacheAPI, cacheWanted)
+			}
 			cb.WriteString(cacheAPI)
 			cb.WriteString(cSetNotesPairDefs(s.Find, scannerType, blocks))
 			gateField += cacheField + cSetBlockFields(blocks)
@@ -544,13 +576,17 @@ static size_t rx_%[1]s_cache_only_(size_t len) {
 					"u, s->scratch[1] = (unsigned)(size_t)s->gates, " + cacheSet +
 					fmt.Sprintf(", s->scratch[4] = (unsigned)(size_t)s->blocks, s->scratch[5] = %du, s->scratch), ", len(blocks))
 				for k, sz := range blocks {
+					heldArg := ""
+					if mc != nil {
+						heldArg = ", &s->held"
+					}
 					if sz.NotesBytes > 0 {
-						blockNotes += fmt.Sprintf("    { int nerr = rx_search_notes_(s->blocks[%d], &s->notes[%d], s->len, %d, %s);\n"+
-							"      if (nerr && !s->pending) s->pending = nerr; }\n", k, k, sz.NotesBytes, cSetNotesAt(s.Find, blocks, k, false))
+						blockNotes += fmt.Sprintf("    { int nerr = rx_search_notes_(s->blocks[%d], &s->notes[%d], s->len, %d, %s%s);\n"+
+							"      if (nerr && !s->pending) s->pending = nerr; }\n", k, k, sz.NotesBytes, cSetNotesAt(s.Find, blocks, k, false), heldArg)
 					}
 					if sz.BTMemoBytes > 0 {
-						blockNotes += fmt.Sprintf("    { int nerr = rx_search_btmemo_(s->blocks[%d], &s->btmemos[%d], s->len, %d, %s);\n"+
-							"      if (nerr && !s->pending) s->pending = nerr; }\n", k, k, sz.BTMemoBytes, cSetNotesAt(s.Find, blocks, k, true))
+						blockNotes += fmt.Sprintf("    { int nerr = rx_search_btmemo_(s->blocks[%d], &s->btmemos[%d], s->len, %d, %s%s);\n"+
+							"      if (nerr && !s->pending) s->pending = nerr; }\n", k, k, sz.BTMemoBytes, cSetNotesAt(s.Find, blocks, k, true), heldArg)
 					}
 				}
 				cacheFree += fmt.Sprintf("#if RX_SEARCH_NOTES\n    for (size_t k = 0; k < %d; k++) {\n        if (s->notes[k]) { free(s->notes[k]); s->notes[k] = 0; }%s\n    }\n#endif\n", len(blocks), btmemoFree)
@@ -572,6 +608,13 @@ static size_t rx_%[1]s_cache_only_(size_t len) {
 			// than fit records no gate and writes no complete answer, and the
 			// scan cannot step past it. PATTERN_COUNT is that worst case
 			// exactly — one match per pattern at one start.
+			if mc != nil {
+				gateField += "    /* Opaque: the bytes this scanner holds on the max_memory count. */\n    unsigned long long held;\n"
+				ownZero += "    s->held = 0;\n"
+				fixed := cSetFixedBytes(idN, len(blocks), cacheField != "")
+				gateInit += fmt.Sprintf("    if (!rx_mem_take_(%[1]d)) { s->done = 1; return RX_ERR_OUT_OF_MEMORY; }\n    s->held = %[1]d;\n", fixed)
+				cacheFree += "    rx_mem_give_(s->held);\n    s->held = 0;\n"
+			}
 			call := fmt.Sprintf("    int got = ffi_%s(s->input, (int)s->len, (int)s->offset, %s(int *)buf, (int)cap);\n", s.Find, gateArg)
 			if cacheWanted != "" {
 				// A loop, because the descriptor is built in the call's own
@@ -597,9 +640,9 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
        format, whose scan cannot re-ask a position. One rule for both. */
     if (cap < (size_t)%[6]s) return RX_ERR_RANGE;
 %[9]s    if (s->done) return 0;
-%[10]s    /* Negative is RX_ERR_BT_OVERFLOW, RX_ERR_MALFORMED_CACHE or
-       RX_ERR_OUT_OF_ORDER, not a count: a Backtracking member exhausted its
-       frame budget, the answer cache's header contradicts itself, or the
+%[10]s    /* Negative is RX_ERR_OUT_OF_MEMORY, RX_ERR_MALFORMED_CACHE or
+       RX_ERR_OUT_OF_ORDER, not a count: the search could not get the memory
+       it needed, the answer cache's header contradicts itself, or the
        offset went below where that cache was built. Either way what remains is
        UNKNOWN rather
        than nothing, and the code is passed through to the caller. Folding
@@ -658,8 +701,28 @@ type entryGroups struct {
 // gave that call an error branch no config could reach — this function has
 // already failed on exactly the same pattern by then.
 func genCPartsForEntrySized(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize) (hPart, cPart string, groups entryGroups, err error) {
+	return genCPartsForEntryCounted(re, importModule, sizes, nil)
+}
+
+// genCPartsForEntryCounted is genCPartsForEntrySized with the max_memory count
+// (memcount.go); nil mc means none.
+func genCPartsForEntryCounted(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize, mc *memCount) (hPart, cPart string, groups entryGroups, err error) {
 	var hb, cb strings.Builder
 
+	if re.Streaming.On {
+		for _, f := range []string{re.MatchFunc, re.FindFunc} {
+			if f == "" {
+				continue
+			}
+			h, c, e := genCStream(re, importModule, f, sizes[f].Stream, mc)
+			if e != nil {
+				return "", "", entryGroups{}, e
+			}
+			hb.WriteString(h)
+			cb.WriteString(c)
+		}
+		re.MatchFunc, re.FindFunc = "", ""
+	}
 	if re.MatchFunc != "" {
 		hb.WriteString(genCMatchHPart(re.MatchFunc))
 		cb.WriteString(genCMatchCPart(importModule, re.MatchFunc))
@@ -668,6 +731,7 @@ func genCPartsForEntrySized(re config.PatternEntry, importModule string, sizes m
 		it := cIterTypeName(re.FindFunc)
 		h, c := cWithSearch(genCFindHPart(re.FindFunc), genCFindCPart(importModule, re.FindFunc),
 			re.FindFunc, it, "_ffi_"+re.FindFunc, sizes[re.FindFunc], false)
+		h, c = cWithCount(h, c, re.FindFunc, it, searchFixedBytes(sizes[re.FindFunc]), sizes[re.FindFunc], mc)
 		hb.WriteString(h)
 		hb.WriteString(cNotesPairDecl(re.FindFunc, it, "iterator", re.FindFunc+"_next"))
 		cb.WriteString(c)
@@ -684,6 +748,7 @@ func genCPartsForEntrySized(re config.PatternEntry, importModule string, sizes m
 		it := cIterTypeName(re.GroupsFunc)
 		h, c = cWithSearch(h, c, re.GroupsFunc, it, "_ffi_"+exportName,
 			sizes[re.GroupsFunc], true)
+		h, c = cWithCount(h, c, re.GroupsFunc, it, searchFixedBytes(sizes[re.GroupsFunc])+numGroups*2*4, sizes[re.GroupsFunc], mc)
 		hb.WriteString(h)
 		hb.WriteString(cNotesPairDecl(re.GroupsFunc, it, "iterator", re.GroupsFunc+"_next"))
 		cb.WriteString(c)
@@ -696,7 +761,7 @@ func genCPartsForEntrySized(re config.PatternEntry, importModule string, sizes m
 func genCMatchHPart(funcName string) string {
 	return fmt.Sprintf(
 		"/* %s: anchored match. Returns end position (>=0), -1 if no match, or\n"+
-			"   RX_ERR_BT_OVERFLOW (see above) if the match result is unknown. */\n"+
+			"   RX_ERR_OUT_OF_MEMORY (see above) if the match result is unknown. */\n"+
 			"ptrdiff_t %s(const char *input, size_t len);\n\n",
 		funcName, funcName)
 }
@@ -738,7 +803,7 @@ func genCFindHPart(funcName string) string {
 			"/* Writes the next match to *out_match.\n"+
 			"     1  a match was written\n"+
 			"     0  the scan is finished\n"+
-			"     RX_ERR_BT_OVERFLOW  the engine gave up; what remains is UNKNOWN\n"+
+			"     RX_ERR_OUT_OF_MEMORY  the engine gave up; what remains is UNKNOWN\n"+
 			"   The status is the RETURN value, not something written into out_match,\n"+
 			"   so 0 stays unambiguously \"finished\". */\n"+
 			"int %[1]s_next(%[2]s *iter, rx_match_t *out_match);\n\n"+
@@ -804,7 +869,7 @@ int %[1]s_next(%[2]s *iter, rx_match_t *out_match) {
            begins, it does not truncate what the engine can see behind it. */
         long long packed = %[3]s((const unsigned char *)iter->input,
                                  (unsigned int)iter->len, (unsigned int)iter->offset);
-        if (packed == RX_ERR_BT_OVERFLOW) { iter->done = 1; return RX_ERR_BT_OVERFLOW; }
+        if (packed == RX_ERR_OUT_OF_MEMORY) { iter->done = 1; return RX_ERR_OUT_OF_MEMORY; }
         if (packed < 0) { iter->done = 1; return 0; }
         size_t start = (size_t)((unsigned long long)packed >> 32);
         size_t end   = (size_t)(packed & 0xFFFFFFFFU);
@@ -967,7 +1032,7 @@ func genCGroupsStubParts(importModule, funcName, exportName string, numGroups in
 			"   which groups matched. Address a named group with its index constant.\n"+
 			"     1  a match was written\n"+
 			"     0  the scan is finished\n"+
-			"     RX_ERR_BT_OVERFLOW  the engine gave up; what remains is UNKNOWN */\n"+
+			"     RX_ERR_OUT_OF_MEMORY  the engine gave up; what remains is UNKNOWN */\n"+
 			"int %[1]s_next(%[2]s *iter, rx_group_t out_groups[static %[3]s_GROUPS]);\n\n"+
 			"/* Releases whatever the iterator holds — see the find iterator; under\n"+
 			"   wasm_format: component it drops the resource handle and is REQUIRED,\n"+
@@ -1016,7 +1081,7 @@ int %[1]s_next(%[2]s *iter, rx_group_t out_groups[static %[5]d]) {
         for (int slot_num = 0; slot_num < %[4]d; slot_num++) slots[slot_num] = -1;
         int status = %[3]s((const unsigned char *)iter->input,
                            (unsigned int)iter->len, slots, (unsigned int)iter->offset);
-        if (status == RX_ERR_BT_OVERFLOW) { iter->done = 1; return RX_ERR_BT_OVERFLOW; }
+        if (status == RX_ERR_OUT_OF_MEMORY) { iter->done = 1; return RX_ERR_OUT_OF_MEMORY; }
         if (status < 0) {
             /* Terminal, not "try the next position": the groups
                export has SCAN-FROM semantics in both wrapper arms, so a
@@ -1105,7 +1170,7 @@ func cSetConstDecls(setName, konst, idKonst string, n, idN int) string {
 // cSetMatchAnyDecl declares the anchored single-id capability.
 func cSetMatchAnyDecl(name string) string {
 	return fmt.Sprintf("/* Id of SOME pattern matching the whole input, -1 if none, or\n"+
-		"   RX_ERR_BT_OVERFLOW if a Backtracking member exhausted its frame budget\n"+
+		"   RX_ERR_OUT_OF_MEMORY if the search could not get the memory it needed\n"+
 		"   and the answer is UNKNOWN. Test the sentinel EXACTLY: -1 is a real\n"+
 		"   answer and folding the two reports \"unknown\" as a confident \"no\". */\n"+
 		"int %s(const char *input, size_t len);\n\n", name)
@@ -1122,7 +1187,7 @@ func cSetMatchAllDecl(name, konst string) string {
 
 // cSetScanAnyDecl declares the non-anchored single-id capability.
 func cSetScanAnyDecl(name string) string {
-	return fmt.Sprintf("/* Returns one pattern id matching somewhere at or after offset, or -1.\n   Which id you get is unspecified when several patterns match, and no\n   position is reported.\n\n   May also return RX_ERR_BT_OVERFLOW: a Backtracking member of this set\n   exhausted its frame budget, so the answer is UNKNOWN rather than -1.\n   Test for it before treating a negative result as \"no match\". */\nint %s(const char *input, size_t len, size_t offset);\n\n", name)
+	return fmt.Sprintf("/* Returns one pattern id matching somewhere at or after offset, or -1.\n   Which id you get is unspecified when several patterns match, and no\n   position is reported.\n\n   May also return RX_ERR_OUT_OF_MEMORY: the search could not get the\n   memory it needed, so the answer is UNKNOWN rather than -1.\n   Test for it before treating a negative result as \"no match\". */\nint %s(const char *input, size_t len, size_t offset);\n\n", name)
 }
 
 // cSetScanAllDecl declares the non-anchored id-list capability.

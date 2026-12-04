@@ -176,3 +176,44 @@ func validateWitIdent(s string) error {
 	}
 	return nil
 }
+
+// The module exports of a streaming export `<f>`: a FIND stream (a pattern's
+// find_func, a set's find) buffers its input and exports all six; a ONE-SHOT
+// stream (match_func and the other four set capabilities) reads each chunk
+// where it is and has no `discardable` and no `next`, and only match_func,
+// whose answer is a position, has `rebase`. The same names in every module
+// build. There is no `<f>_close`: the module holds no stream memory.
+const (
+	StreamOpenSuffix        = "_open"
+	StreamDiscardableSuffix = "_discardable"
+	StreamPushSuffix        = "_push"
+	StreamNextSuffix        = "_next"
+	StreamFinishSuffix      = "_finish"
+	StreamRebaseSuffix      = "_rebase"
+)
+
+// IsFindStreamField reports whether the export a config key names streams as
+// a find stream (find_func, a set's find) rather than a one-shot stream.
+func IsFindStreamField(field string) bool { return field == "find_func" || field == "find" }
+
+// StreamExportNames lists the module exports a streaming export gets, for the
+// config key field that names it (match_func, find_func, or a set capability)
+// and its name. Literal suffixes, whatever the name's style, as `_batch`.
+func StreamExportNames(field, name string) []string {
+	if IsFindStreamField(field) {
+		return []string{name + StreamOpenSuffix, name + StreamDiscardableSuffix, name + StreamPushSuffix,
+			name + StreamNextSuffix, name + StreamFinishSuffix, name + StreamRebaseSuffix}
+	}
+	out := []string{name + StreamOpenSuffix, name + StreamPushSuffix, name + StreamFinishSuffix}
+	if field == "match_func" {
+		out = append(out, name+StreamRebaseSuffix)
+	}
+	return out
+}
+
+// streamableFields are the config keys whose export can stream: every one but
+// groups_func.
+var streamableFields = map[string]bool{
+	"match_func": true, "find_func": true,
+	"match_any": true, "match_all": true, "scan_any": true, "scan_all": true, "find": true,
+}

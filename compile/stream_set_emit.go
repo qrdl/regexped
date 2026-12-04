@@ -1,0 +1,791 @@
+package compile
+
+import (
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
+)
+
+// A SET's ONE-SHOT streams, in WASM: `scan_any`, `scan_all` (existence
+// products, stream_exist.go) and `match_any`, `match_all` (anchored products,
+// stream_anchored.go). Each is three exports, the one-shot shape of a
+// pattern's match_func (stream_emit.go):
+//
+//	<f>_open(a, a_size) -> i32          0, or abi.StreamBlockTooSmall
+//	<f>_push(a, ptr, len, out) -> i64   scans the chunk in place
+//	<f>_finish(a, out) -> i64           the answers the end of the input decides
+//
+// push and finish return the status in the high 32 bits and the answers
+// written to out in the low 32. `scan_any` / `match_any` write ONE id to out;
+// `scan_all` / `match_all` write the ids found in the `_all` form — the bits
+// of an i64 mask up to 64 ids, else a bitmap of ID_SPACE bits — out cleared
+// first, so a push's out holds only what THAT push found. A set's products
+// run one after another, each over the whole chunk (D22 (4) (a)); a product
+// whose members are all found or dead is no longer stepped (D22 (1)); the
+// stream is COMPLETE once every product is, or — `scan_any` — once one member
+// is found. No positions: rebase does not exist here, and no push is refused
+// for its length.
+
+// ssKind is a one-shot set capability.
+type ssKind int
+
+const (
+	ssScanAny ssKind = iota
+	ssScanAll
+	ssMatchAny
+	ssMatchAll
+)
+
+func (k ssKind) all() bool  { return k == ssScanAll || k == ssMatchAll }
+func (k ssKind) scan() bool { return k == ssScanAny || k == ssScanAll }
+
+// The one-shot set state block: the flags, then each product's state.
+const (
+	ssFlags    = 0
+	ssStates   = 4
+	ssComplete = 1
+	ssFinished = 2
+)
+
+// A one-shot set table entry: the next state in the low 16 bits, the index of
+// the list of members found on the way in bits 16-30 (0: none), and bit 31
+// when the next state is DONE (every member found or dead).
+const (
+	ssNextMask = 0xFFFF
+	ssListMax  = 1<<15 - 1
+	ssDoneBit  = 1 << 31
+)
+
+// ssProduct is one product's tables, laid out.
+type ssProduct struct {
+	// skip: the idle skip (the states renumbered, its idle states first);
+	// idleOff the per-byte idle state (u16).
+	skip                 *productSkip
+	kindOff, idleNextOff int32
+	nc                   int32
+	start                int32
+	startDone            bool
+	cmapOff              int32 // byte → class, 256 bytes
+	doneOff              int32 // state → 1 when done, a byte each
+	endOff               int32 // state → the list found / accepted at the end of the input, a u32 each
+	transOff             int32 // state × class → entry, 4 bytes each
+	states               int
+}
+
+// setOneShotEmit is one streaming one-shot set capability.
+type setOneShotEmit struct {
+	field    string // the config key: scan_any, scan_all, match_any or match_all
+	export   string
+	kind     ssKind
+	idSpace  int
+	prods    []ssProduct
+	listsOff int32 // list → (first id's index, count), 8 bytes each; list 0 is empty
+	idsOff   int32 // the lists' ids, u32 each, every list ascending
+}
+
+// blockBytes is the state block's size.
+func (e *setOneShotEmit) blockBytes() int { return ssStates + 4*len(e.prods) }
+
+// outBytes is the answer area: an id, or the `_all` form.
+func (e *setOneShotEmit) outBytes() int {
+	if !e.kind.all() || e.idSpace <= 64 {
+		return abi.StreamOutMinBytes
+	}
+	return (e.idSpace + 63) / 64 * 8
+}
+
+func (e *setOneShotEmit) size() StreamSize {
+	sz := StreamSize{OneShot: true, StateBytes: e.blockBytes(), OutBytes: e.outBytes(), IDSpace: e.idSpace}
+	if e.kind.all() {
+		sz.Answer = StreamAnswerIDs
+	} else {
+		sz.Answer = StreamAnswerID
+	}
+	return sz
+}
+
+// ssTables collects a one-shot set's lists while its products are laid out.
+type ssTables struct {
+	idx  map[string]int
+	ids  []uint32
+	list [][2]uint32 // (first, count); list 0 the empty one
+}
+
+func newSSTables() *ssTables { return &ssTables{idx: map[string]int{}, list: [][2]uint32{{0, 0}}} }
+
+// add is the index of the list of global ids, sorted; 0 when empty.
+func (t *ssTables) add(ids []uint32) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	s := slices.Clone(ids)
+	slices.Sort(s)
+	k := fmt.Sprint(s)
+	if i, ok := t.idx[k]; ok {
+		return i, nil
+	}
+	if len(t.list) > ssListMax {
+		return 0, fmt.Errorf("its streaming automata report more than %d distinct lists of members", ssListMax)
+	}
+	i := len(t.list)
+	t.idx[k] = i
+	t.list = append(t.list, [2]uint32{uint32(len(t.ids)), uint32(len(s))}) //nolint:gosec // small counts
+	t.ids = append(t.ids, s...)
+	return i, nil
+}
+
+// ssProductSrc is what a one-shot product's tables are built from.
+type ssProductSrc struct {
+	// idle: the product's idle states (every member at its idle state of
+	// one kind of byte before), idleOfKind[k] the one of kind k (−1: not a
+	// state); nil: no skip.
+	idle       []int32
+	idleOfKind [4]int32
+	// Existence products: each idle state's group, and each group's idle
+	// state of each kind (−1: none).
+	idleGroup map[int32]string
+	groups    map[string]*[4]int32
+	members   []int
+	classOf   [256]uint8
+	nc        int
+	states    int
+	start     int32
+	next      func(state, class int) int32
+	found     func(state, class int) []int32 // product-local members; nil for anchored
+	end       func(state int) []int32
+	done      []bool
+}
+
+func existSrc(p *existProduct) ssProductSrc {
+	src := ssProductSrc{members: p.members, classOf: p.classOf, nc: len(p.reps), states: len(p.tuples), start: p.start,
+		next:  func(s, c int) int32 { return p.trans[s*len(p.reps)+c] },
+		found: func(s, c int) []int32 { return p.found[s*len(p.reps)+c] },
+		end:   func(s int) []int32 { return p.eof[s] }, done: p.done}
+	// The idle states: every member not found or dead at its state with no
+	// thread, all of one kind of byte before. Members found are sinks, so
+	// the idle states fall in GROUPS by which members are sinks; a group's
+	// state of each kind is its states' idle successor (idleNext).
+	memberKind := make([]map[int32]int8, len(p.autos))
+	for i, a := range p.autos {
+		memberKind[i] = map[int32]int8{}
+		for si, st := range a.states {
+			if len(st.pcs) == 0 && !st.pend && st.u8 == u8None && !a.dead[si] {
+				memberKind[i][int32(si)] = st.ctx //nolint:gosec // under 2^16
+			}
+		}
+	}
+	groups := map[string]*[4]int32{}
+	var order []string
+	src.idleGroup = map[int32]string{}
+	for si, v := range p.tuples {
+		if p.done[si] {
+			continue
+		}
+		k, idle := int8(-1), true
+		mask := make([]byte, len(v))
+		for i, x := range v {
+			if x == existSink {
+				mask[i] = 1
+				continue
+			}
+			mk, ok := memberKind[i][x]
+			if !ok || (k >= 0 && mk != k) {
+				idle = false
+				break
+			}
+			k = mk
+		}
+		if !idle || k < 0 {
+			continue
+		}
+		g := string(mask)
+		if groups[g] == nil {
+			groups[g] = &[4]int32{-1, -1, -1, -1}
+			order = append(order, g)
+		}
+		groups[g][k] = int32(si)               //nolint:gosec // under 2^16
+		src.idleGroup[int32(si)] = g           //nolint:gosec // under 2^16
+		src.idle = append(src.idle, int32(si)) //nolint:gosec // under 2^16
+	}
+	src.groups = groups
+	return src
+}
+
+func anchoredSrc(p *anchoredProduct) ssProductSrc {
+	return ssProductSrc{members: p.members, classOf: p.classOf, nc: len(p.reps), states: len(p.tuples), start: p.start,
+		next: func(s, c int) int32 { return p.trans[s*len(p.reps)+c] },
+		end:  func(s int) []int32 { return p.accept[s] }, done: p.done}
+}
+
+// ssPlanSkip renumbers src's states so its idle states come first (perm: old
+// → new) and plans the skip, nil where there is none: no idle states, or an
+// exit set not sparse in text.
+func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
+	perm := make([]int32, src.states)
+	for i := range perm {
+		perm[i] = int32(i) //nolint:gosec // under 2^16
+	}
+	if len(src.idle) == 0 || src.found == nil {
+		return perm, nil
+	}
+	// The exit set: the bytes on which an idle state does anything but move
+	// to its group's idle state of that byte's kind.
+	var exit [256]bool
+	nExit := 0
+	for c := 0; c < 256; c++ {
+		cl := int(src.classOf[c])
+		for _, s := range src.idle {
+			t := src.groups[src.idleGroup[s]][streamKind(c)]
+			if t < 0 || src.next(int(s), cl) != t || len(src.found(int(s), cl)) > 0 {
+				exit[c] = true
+				break
+			}
+		}
+		if exit[c] {
+			nExit++
+		}
+	}
+	ex := setBytes(&exit)
+	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) {
+		return perm, nil
+	}
+	for i := range perm {
+		perm[i] = -1
+	}
+	next := int32(0)
+	for _, s := range src.idle {
+		perm[s] = next
+		next++
+	}
+	for s := range perm {
+		if perm[s] < 0 {
+			perm[s] = next
+			next++
+		}
+	}
+	sk := &productSkip{nIdle: int32(len(src.idle)), exit: ex} //nolint:gosec // under 2^16
+	for _, s := range src.idle {
+		g := src.groups[src.idleGroup[s]]
+		var row [4]int32
+		for k := range row {
+			row[k] = perm[s]
+			if g[k] >= 0 {
+				row[k] = perm[g[k]]
+			}
+		}
+		sk.idleNext = append(sk.idleNext, row)
+	}
+	return perm, sk
+}
+
+// buildSetOneShot lays out a one-shot set capability's tables from tableBase:
+// the emit, its data segment, and one past the tables.
+func buildSetOneShot(field, export string, kind ssKind, srcs []ssProductSrc, ids []uint32, idSpace int, tableBase int64) (*setOneShotEmit, []byte, int64, error) {
+	e := &setOneShotEmit{field: field, export: export, kind: kind, idSpace: idSpace}
+	lt := newSSTables()
+	global := func(src ssProductSrc, local []int32) []uint32 {
+		g := make([]uint32, len(local))
+		for i, k := range local {
+			g[i] = ids[src.members[k]]
+		}
+		return g
+	}
+	var data []byte
+	at := int32(tableBase) //nolint:gosec // a table address
+	for _, src := range srcs {
+		perm, sk := ssPlanSkip(src)
+		if src.states > ssNextMask+1 {
+			return nil, nil, 0, fmt.Errorf("a streaming automaton of it has %d states, over the %d a one-shot table holds", src.states, ssNextMask+1)
+		}
+		p := ssProduct{nc: int32(src.nc), start: perm[src.start], startDone: src.done[src.start], states: src.states, skip: sk} //nolint:gosec // ≤ 256
+		p.cmapOff = at
+		p.doneOff = p.cmapOff + 256
+		p.endOff = (p.doneOff + int32(src.states) + 3) &^ 3 //nolint:gosec // ≤ 65,536
+		p.transOff = p.endOff + 4*int32(src.states)         //nolint:gosec // ≤ 65,536
+		end := p.transOff + 4*int32(src.states*src.nc)      //nolint:gosec // a table size
+		if sk != nil {
+			p.kindOff = end
+			p.idleNextOff = end + 256
+			end = p.idleNextOff + 8*int32(len(sk.idleNext)) //nolint:gosec // a table size
+		}
+		part := make([]byte, end-p.cmapOff)
+		copy(part, src.classOf[:])
+		if sk != nil {
+			for c := 0; c < 256; c++ {
+				part[p.kindOff-p.cmapOff+int32(c)] = byte(streamKind(c))
+			}
+			for i, row := range sk.idleNext {
+				for k, t := range row {
+					binary.LittleEndian.PutUint16(part[p.idleNextOff-p.cmapOff+int32(8*i+2*k):], uint16(t)) //nolint:gosec // under 2^16
+				}
+			}
+		}
+		for os := 0; os < src.states; os++ {
+			s := int(perm[os])
+			if src.done[os] {
+				part[256+s] = 1
+			}
+			l, err := lt.add(global(src, src.end(os)))
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			binary.LittleEndian.PutUint32(part[p.endOff-p.cmapOff+4*int32(s):], uint32(l)) //nolint:gosec // ≤ 32,767
+			for c := 0; c < src.nc; c++ {
+				to := src.next(os, c)
+				v := uint32(perm[to]) //nolint:gosec // under 2^16
+				if src.done[to] {
+					v |= ssDoneBit
+				}
+				if src.found != nil {
+					l, err := lt.add(global(src, src.found(os, c)))
+					if err != nil {
+						return nil, nil, 0, err
+					}
+					v |= uint32(l) << 16 //nolint:gosec // ≤ 32,767
+				}
+				binary.LittleEndian.PutUint32(part[p.transOff-p.cmapOff+4*int32(s*src.nc+c):], v) //nolint:gosec // a table index
+			}
+		}
+		data = append(data, part...)
+		at = end
+		e.prods = append(e.prods, p)
+	}
+	e.listsOff = at
+	e.idsOff = e.listsOff + 8*int32(len(lt.list)) //nolint:gosec // ≤ 32,768
+	for _, l := range lt.list {
+		data = binary.LittleEndian.AppendUint32(data, l[0])
+		data = binary.LittleEndian.AppendUint32(data, l[1])
+	}
+	for _, id := range lt.ids {
+		data = binary.LittleEndian.AppendUint32(data, id)
+	}
+	end := int64(e.idsOff) + 4*int64(len(lt.ids))
+	return e, appendDataSegment(nil, int32(tableBase), data), end, nil //nolint:gosec // a table address
+}
+
+// openBody: (a, a_size) → i32.
+func (e *setOneShotEmit) openBody() []byte {
+	w := &wbuf{b: []byte{0x00}}
+	w.get(1)
+	w.i32(int32(e.blockBytes())) //nolint:gosec // a small block
+	w.op(0x49)                   // lt_u
+	w.ifThen()
+	w.i32(abi.StreamBlockTooSmall)
+	w.op(0x0F)
+	w.end()
+	done := true
+	for k, p := range e.prods {
+		w.get(0)
+		w.i32(p.start)
+		w.b = smStore(w.b, ssStates+4*uint32(k)) //nolint:gosec // a small index
+		done = done && p.startDone
+	}
+	w.get(0)
+	if done {
+		w.i32(ssComplete)
+	} else {
+		w.i32(0)
+	}
+	w.b = smStore(w.b, ssFlags)
+	w.i32(0)
+	w.op(0x0B)
+	return w.b
+}
+
+// Locals of push (a, ptr, len, out) and finish (a, out).
+const (
+	ssA                                        = 0
+	ssPtr, ssLen, ssPOut                       = 1, 2, 3
+	ssSt, ssP, ssEnd, ssE, ssCnt, ssAlive, ssL = 4, 5, 6, 7, 8, 9, 10
+	ssI, ssN, ssID                             = 11, 12, 13
+)
+
+// listOf leaves the list in local l at (first, count) in locals i, n.
+func (e *setOneShotEmit) listOf(w *wbuf, memIdx int, l uint32) {
+	w.get(l)
+	w.i32(3)
+	w.op(0x74) // shl
+	w.tLoad32(memIdx, e.listsOff)
+	w.set(ssI)
+	w.get(l)
+	w.i32(3)
+	w.op(0x74)
+	w.tLoad32(memIdx, e.listsOff+4)
+	w.set(ssN)
+}
+
+// firstID pushes the list's first (lowest) id; listOf ran.
+func (e *setOneShotEmit) firstID(w *wbuf, memIdx int) {
+	w.get(ssI)
+	w.i32(2)
+	w.op(0x74)
+	w.tLoad32(memIdx, e.idsOff)
+}
+
+// record ORs every id of the list in local l into out (local o) and adds
+// their count to cnt.
+func (e *setOneShotEmit) record(w *wbuf, memIdx int, l, o uint32) {
+	e.listOf(w, memIdx, l)
+	w.get(ssCnt)
+	w.get(ssN)
+	w.op(0x6A)
+	w.set(ssCnt)
+	brk := w.block()
+	lp := w.loop()
+	w.get(ssN)
+	w.op(0x45)
+	w.brIf(brk)
+	w.get(ssI)
+	w.i32(2)
+	w.op(0x74)
+	w.tLoad32(memIdx, e.idsOff)
+	w.set(ssID)
+	// out[id >> 3] |= 1 << (id & 7)
+	w.get(o)
+	w.get(ssID)
+	w.i32(3)
+	w.op(0x76)
+	w.op(0x6A)
+	w.op(0x22, ssE) // tee e: the byte's address
+	w.get(ssE)
+	w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+	w.i32(1)
+	w.get(ssID)
+	w.i32(7)
+	w.op(0x71)
+	w.op(0x74)
+	w.op(0x72)
+	w.op(0x3A, 0x00, 0x00) // i32.store8 (memory 0)
+	w.get(ssI)
+	w.i32(1)
+	w.op(0x6A)
+	w.set(ssI)
+	w.get(ssN)
+	w.i32(1)
+	w.op(0x6B)
+	w.set(ssN)
+	w.br(lp)
+	w.end()
+	w.end()
+}
+
+// clearOut zeroes the `_all` answer area at local o.
+func (e *setOneShotEmit) clearOut(w *wbuf, o uint32) {
+	w.get(o)
+	w.i32(0)
+	w.i32(int32(e.outBytes())) //nolint:gosec // a small area
+	w.op(0xFC, 0x0B, 0x00)     // memory.fill (memory 0)
+}
+
+// ret returns the i64 (status << 32 | answers in local cnt).
+func ret(w *wbuf, status int32, cnt uint32) {
+	w.b = i64Const(w.b, int64(status)<<32)
+	w.get(cnt)
+	w.op(0xAD) // i64.extend_i32_u
+	w.op(0x84) // i64.or
+	w.op(0x0F)
+}
+
+// pushBody: (a, ptr, len, out) → i64.
+func (e *setOneShotEmit) pushBody(memIdx int) []byte {
+	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x01, 0x7B}} // i32 locals 4..15, a v128 16
+	w.aLoad(ssA, ssFlags)
+	w.ifThen()
+	{
+		w.aLoad(ssA, ssFlags)
+		w.i32(ssFinished)
+		w.op(0x71)
+		w.ifThen()
+		w.b = i64Const(w.b, streamStatus(abi.StreamFinished, 0))
+		w.op(0x0F)
+		w.end()
+		w.b = i64Const(w.b, streamStatus(abi.StreamComplete, 0))
+		w.op(0x0F)
+	}
+	w.end()
+	if e.kind.all() {
+		e.clearOut(w, ssPOut)
+	}
+	w.get(ssPtr)
+	w.get(ssLen)
+	w.op(0x6A)
+	w.set(ssEnd)
+	for k, p := range e.prods {
+		so := ssStates + 4*uint32(k) //nolint:gosec // a small index
+		prod := w.block()
+		w.aLoad(ssA, so)
+		w.tee(ssSt)
+		w.tLoad8(memIdx, p.doneOff)
+		w.brIf(prod)
+		w.get(ssPtr)
+		w.set(ssP)
+		stop := w.block()
+		lp := w.loop()
+		w.get(ssP)
+		w.get(ssEnd)
+		w.op(0x46)
+		w.brIf(stop)
+		if p.skip != nil {
+			x := newSFNext(&streamFindEmit{nIdle: p.skip.nIdle, exit: p.skip.exit, kindOff: p.kindOff, idleNextOff: p.idleNextOff, auto: &streamAuto{}}, memIdx)
+			x.w = w
+			x.kSt, x.kP, x.kPE, x.kI = ssSt, ssP, ssEnd, ssPtr
+			x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16})
+			w.get(ssP)
+			w.get(ssEnd)
+			w.op(0x46)
+			w.brIf(stop)
+		}
+		w.get(ssSt)
+		w.i32(p.nc)
+		w.op(0x6C)
+		w.get(ssP)
+		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+		w.tLoad8(memIdx, p.cmapOff)
+		w.op(0x6A)
+		w.i32(2)
+		w.op(0x74)
+		w.tLoad32(memIdx, p.transOff)
+		w.tee(ssE)
+		w.i32(ssNextMask)
+		w.op(0x71)
+		w.set(ssSt)
+		w.get(ssP)
+		w.i32(1)
+		w.op(0x6A)
+		w.set(ssP)
+		w.get(ssE)
+		w.i32(ssNextMask + 1)
+		w.op(0x4F) // ge_u: a list or done
+		w.ifThen()
+		{
+			if e.kind.scan() {
+				w.get(ssE)
+				w.i32(16)
+				w.op(0x76)
+				w.i32(ssListMax)
+				w.op(0x71)
+				w.tee(ssL)
+				w.ifThen()
+				if e.kind == ssScanAny {
+					e.listOf(w, memIdx, ssL)
+					w.get(ssPOut)
+					e.firstID(w, memIdx)
+					w.b = smStore(w.b, 0)
+					w.get(ssA)
+					w.get(ssSt)
+					w.b = smStore(w.b, so)
+					w.get(ssA)
+					w.i32(ssComplete)
+					w.b = smStore(w.b, ssFlags)
+					w.b = i64Const(w.b, streamStatus(abi.StreamComplete, 1))
+					w.op(0x0F)
+				} else {
+					e.record(w, memIdx, ssL, ssPOut)
+				}
+				w.end()
+			}
+			w.get(ssE)
+			w.i32(0)
+			w.op(0x48) // lt_s: bit 31, done
+			w.brIf(stop)
+		}
+		w.end()
+		w.br(lp)
+		w.end() // loop
+		w.end() // stop
+		w.get(ssA)
+		w.get(ssSt)
+		w.b = smStore(w.b, so)
+		w.get(ssSt)
+		w.tLoad8(memIdx, p.doneOff)
+		w.op(0x45)
+		w.get(ssAlive)
+		w.op(0x72)
+		w.set(ssAlive)
+		w.end() // prod
+	}
+	w.get(ssAlive)
+	w.op(0x45)
+	w.ifThen()
+	w.get(ssA)
+	w.i32(ssComplete)
+	w.b = smStore(w.b, ssFlags)
+	ret(w, abi.StreamComplete, ssCnt)
+	w.end()
+	ret(w, 0, ssCnt)
+	w.op(0x00) // unreachable: ret returned
+	w.op(0x0B)
+	return w.b
+}
+
+// Locals of finish (a, out): the push locals' numbering shifted by two
+// parameters fewer, so finish declares its own.
+const (
+	sfnFl, sfnSt, sfnBest = 2, 3, 4
+)
+
+// finishBody: (a, out) → i64.
+func (e *setOneShotEmit) finishBody(memIdx int) []byte {
+	// Locals 2..13: the push numbering's ssE … ssID reused (≥ 7), plus three
+	// of finish's own below 7.
+	w := &wbuf{b: []byte{0x01, 12, 0x7F}}
+	const out = 1
+	w.aLoad(ssA, ssFlags)
+	w.tee(sfnFl)
+	w.i32(ssFinished)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64Const(w.b, streamStatus(abi.StreamFinished, 0))
+	w.op(0x0F)
+	w.end()
+	w.get(ssA)
+	w.i32(ssFinished | ssComplete)
+	w.b = smStore(w.b, ssFlags)
+	w.get(sfnFl)
+	w.ifThen()
+	w.b = i64Const(w.b, 0)
+	w.op(0x0F)
+	w.end()
+	if e.kind.all() {
+		e.clearOut(w, out)
+	}
+	w.i32(-1)
+	w.set(sfnBest)
+	for k, p := range e.prods {
+		so := ssStates + 4*uint32(k) //nolint:gosec // a small index
+		w.aLoad(ssA, so)
+		w.tee(sfnSt)
+		w.i32(2)
+		w.op(0x74)
+		w.tLoad32(memIdx, p.endOff)
+		w.tee(ssL)
+		w.ifThen()
+		switch e.kind {
+		case ssScanAny:
+			e.listOf(w, memIdx, ssL)
+			w.get(out)
+			e.firstID(w, memIdx)
+			w.b = smStore(w.b, 0)
+			w.b = i64Const(w.b, streamStatus(0, 1))
+			w.op(0x0F)
+		case ssMatchAny:
+			e.listOf(w, memIdx, ssL)
+			e.firstID(w, memIdx)
+			w.tee(ssID)
+			w.get(sfnBest)
+			w.op(0x49) // lt_u
+			w.ifThen()
+			w.get(ssID)
+			w.set(sfnBest)
+			w.end()
+		default:
+			e.record(w, memIdx, ssL, out)
+		}
+		w.end()
+	}
+	if e.kind == ssMatchAny {
+		w.get(sfnBest)
+		w.i32(-1)
+		w.op(0x47)
+		w.ifThen()
+		w.get(out)
+		w.get(sfnBest)
+		w.b = smStore(w.b, 0)
+		w.b = i64Const(w.b, streamStatus(0, 1))
+		w.op(0x0F)
+		w.end()
+	}
+	ret(w, 0, ssCnt)
+	w.op(0x00)
+	w.op(0x0B)
+	return w.b
+}
+
+// ── A streaming set: its exports carried by a stream-only pattern ──────────
+
+// setStreams is a streaming set's exports.
+type setStreams struct {
+	name     string
+	oneShots []*setOneShotEmit
+	find     *setFindEmit
+}
+
+// setStreamPattern compiles sc's streams into a pattern that carries only
+// them, its tables from tableBase.
+func setStreamPattern(cfg config.BuildConfig, sc config.SetConfig, tableBase int64, rep *Reporter) (*compiledPattern, error) {
+	owner := "set " + strconv.Quote(sc.Name)
+	ss, err := buildStreamSet(cfg, sc)
+	if err != nil {
+		return nil, err
+	}
+	members := sc.Members(cfg)
+	ids := make([]uint32, len(members))
+	for i, m := range members {
+		ids[i] = uint32(m.ID) //nolint:gosec // a pattern id
+	}
+	idSpace := sc.IDSpaceSize(cfg)
+	p := &compiledPattern{tableEnd: tableBase}
+	st := &setStreams{name: sc.Name}
+	p.stream = &patternStream{set: st}
+	at := (tableBase + 3) &^ 3
+	// scan_any and scan_all walk the same products, and so do match_any and
+	// match_all: the second of a pair shares the first's tables.
+	shared := map[bool]*setOneShotEmit{}
+	add := func(field, export string, kind ssKind, srcs []ssProductSrc) error {
+		if export == "" {
+			return nil
+		}
+		if first := shared[kind.scan()]; first != nil {
+			e := *first
+			e.field, e.export, e.kind = field, export, kind
+			st.oneShots = append(st.oneShots, &e)
+			return nil
+		}
+		e, seg, end, err := buildSetOneShot(field, export, kind, srcs, ids, idSpace, at)
+		if err != nil {
+			return fmt.Errorf("%s: %s: %w", owner, field, err)
+		}
+		st.oneShots = append(st.oneShots, e)
+		shared[kind.scan()] = e
+		p.dataBytes = append(p.dataBytes, seg...)
+		p.dataSegCount++
+		at = (end + 3) &^ 3
+		return nil
+	}
+	var scan, anch []ssProductSrc
+	for _, x := range ss.scan {
+		scan = append(scan, existSrc(x))
+	}
+	for _, x := range ss.anchored {
+		anch = append(anch, anchoredSrc(x))
+	}
+	if err := add("scan_any", sc.ScanAny, ssScanAny, scan); err != nil {
+		return nil, err
+	}
+	if err := add("scan_all", sc.ScanAll, ssScanAll, scan); err != nil {
+		return nil, err
+	}
+	if err := add("match_any", sc.MatchAny, ssMatchAny, anch); err != nil {
+		return nil, err
+	}
+	if err := add("match_all", sc.MatchAll, ssMatchAll, anch); err != nil {
+		return nil, err
+	}
+	if sc.Find != "" {
+		f, seg, end, err := buildSetFindEmit(sc, ss, ids, idSpace, at)
+		if err != nil {
+			return nil, err
+		}
+		st.find = f
+		p.dataBytes = append(p.dataBytes, seg...)
+		p.dataSegCount++
+		at = end
+	}
+	p.tableEnd = at
+	rep.noteSetStreams(sc, st, len(members), idSpace)
+	return p, nil
+}

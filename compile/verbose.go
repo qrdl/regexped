@@ -77,6 +77,8 @@ type PatternReport struct {
 	TableBytes           int64
 	CodeBytes            int
 	tableStart, tableEnd int64
+	// Streams are the entry's streaming exports (stream_emit.go).
+	Streams []ReportStream
 }
 
 // Reporter accumulates per-pattern decisions and per-set diagnostics.
@@ -84,6 +86,8 @@ type Reporter struct {
 	cur      *PatternReport
 	Patterns []PatternReport
 	Sets     []SetDiag
+	// streamSets are the streaming sets' report entries (noteSetStreams).
+	streamSets []ReportSet
 	// Backtracking: the assembled module carries Backtracking code — a
 	// pattern on that engine, a find whose switch hands over to it, or a set
 	// member on it — whose memory grows with the input (WarnUnboundedMemory).

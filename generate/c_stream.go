@@ -1,0 +1,564 @@
+package generate
+
+// The C stub of a STREAMING pattern (A4; begun in Phase 3, extended in Phase
+// 6): a caller-owned `rx_<f>_stream_t` per streaming export with
+// `<f>_open` / `_push` / `_step` / `_finish` / `_rebase` / `_close`, over the
+// two module ABI shapes. The stub holds all of a stream's memory (Part F): A
+// and B are fields of the struct; a `find` stream's I and N come from malloc
+// and realloc where libc is there (RX_STREAM_ALLOC, detected like
+// RX_SET_CACHE and switched off with it), or from the caller's buffers —
+// `<f>_set_input` / `<f>_set_notes`, sized from `<f>_input_min()` /
+// `<f>_notes_max()` — which never grow (F21). `<f>_close` is mandatory.
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
+)
+
+// cStreamPreamble is the header part every stream shares: the step outcomes,
+// push's COMPLETE, the stream errors (derived names: the abi constants') and
+// the allocator switch.
+func cStreamPreamble() string {
+	return fmt.Sprintf(`#ifndef RX_STREAM_DEFINED
+#define RX_STREAM_DEFINED
+/* A stream's step: a match (in m); NEED INPUT -- every byte pushed has been
+   read, push more or finish; a find stream's keep count (the last bytes
+   pushed a match not reported yet can still start in) is in m->start;
+   DONE -- nothing more will come; < 0 an error. */
+#define RX_STEP_DONE       0
+#define RX_STEP_MATCH      1
+#define RX_STEP_NEED_INPUT 2
+/* push: >= 0 the bytes taken (fewer than asked when max_input_buffer is
+   full: step, then push the rest); RX_PUSH_COMPLETE -- NOT an error: the
+   stream is finished, nothing taken; any other negative an error. Test
+   RX_PUSH_COMPLETE BEFORE the error test. */
+#define RX_PUSH_COMPLETE   (%d)
+/* The stream errors. */
+#define RX_ERR_BLOCK_TOO_SMALL      (%d) /* the module and this header come from different configs */
+#define RX_ERR_STREAM_FINISHED      (%d) /* push or finish after finish */
+#define RX_ERR_BELOW_FLOOR          (%d) /* rebase below the keep count; nothing changed */
+#define RX_ERR_POSITION_OVERFLOW    (%d) /* a position would pass 2^32 - 1: rebase first */
+#define RX_ERR_UNBOUNDED_BUFFER_CAP (%d) /* more kept bytes than unbounded_buffer: the stream is dead */
+#define RX_ERR_REBASE_NOT_NOW       (%d) /* rebase only on a new stream or after NEED INPUT */
+#define RX_ERR_ATTEMPT_TOO_OLD      (%d) /* an attempt alive for more than 2 GiB: the stream is dead */
+/* A find stream's input and notes buffers: malloc / realloc / free where libc
+   is there, detected like RX_SET_CACHE and switched off with it -- or the
+   caller's own buffers (<f>_set_input, <f>_set_notes), which never grow. */
+#ifndef RX_STREAM_ALLOC
+#  if defined(RX_SET_CACHE)
+#    define RX_STREAM_ALLOC RX_SET_CACHE
+#  elif defined(__has_include)
+#    if __has_include(<stdlib.h>)
+#      define RX_STREAM_ALLOC 1
+#    else
+#      define RX_STREAM_ALLOC 0
+#    endif
+#  else
+#    define RX_STREAM_ALLOC 0
+#  endif
+#endif
+#if RX_STREAM_ALLOC
+#include <stdlib.h>
+#endif
+#endif
+
+`, abi.StreamComplete, abi.StreamBlockTooSmall, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow,
+		abi.StreamUnboundedBufferCap, abi.StreamRebaseNotNow, abi.StreamAttemptTooOld)
+}
+
+// cStreamType is a stream's C type: rx_<f>_stream_t.
+func cStreamType(f string) string { return "rx_" + f + "_stream_t" }
+
+// cStreamCount is the stream's count helpers' bodies.
+func cStreamCount(f string, mc *memCount) string {
+	t := cStreamType(f)
+	if mc == nil {
+		return fmt.Sprintf("static int %[1]s_take_(%[2]s *s, size_t n) { (void)s; (void)n; return 1; }\n"+
+			"static void %[1]s_give_(%[2]s *s) { (void)s; }\n\n", f, t)
+	}
+	return fmt.Sprintf(`static int %[1]s_take_(%[2]s *s, size_t n) {
+    if (!rx_mem_take_(n)) return 0;
+    s->held += n;
+    return 1;
+}
+static void %[1]s_give_(%[2]s *s) {
+    rx_mem_give_(s->held);
+    s->held = 0;
+}
+
+`, f, t)
+}
+
+// genCStream is a streaming export's header and .c parts.
+func genCStream(re config.PatternEntry, im, f string, sz *compile.StreamSize, mc *memCount) (h, c string, err error) {
+	if sz == nil {
+		return "", "", fmt.Errorf("pattern %q: no stream sizes", re.DisplayName())
+	}
+	if sz.OneShot {
+		h, c = genCMatchStream(im, f, sz, mc)
+	} else {
+		h, c = genCFindStream(im, f, sz, mc, false)
+	}
+	return h, c, nil
+}
+
+// genCSetStream is a streaming set capability's header and .c parts.
+func genCSetStream(im, field, f string, sz *compile.StreamSize, mc *memCount) (h, c string, err error) {
+	if sz == nil {
+		return "", "", fmt.Errorf("set capability %q: no stream sizes", f)
+	}
+	if field == "find" {
+		h, c = genCFindStream(im, f, sz, mc, true)
+	} else {
+		h, c = genCIDStream(im, field, f, sz, mc)
+	}
+	return h, c, nil
+}
+
+// genCIDStream is a set's one-shot stream: the ids its pushes and finish
+// answer, kept by the stream until step gives them (A4, 2026-12-02 (a)) — a
+// bitmap of the id space; scan_any keeps the first id.
+func genCIDStream(im, field, f string, sz *compile.StreamSize, mc *memCount) (string, string) {
+	outw := sz.OutBytes / 8
+	idw := max((sz.IDSpace+63)/64, 1)
+	keep := `    if ((unsigned int)r > 0) {
+        for (int w = 0; w < {OUTW}; w++) s->pending[w] |= s->out[w];
+    }`
+	step := `    for (int w = 0; w < {IDW}; w++) {
+        if (s->pending[w]) {
+            int b = __builtin_ctzll(s->pending[w]);
+            s->pending[w] &= ~(1ull << b);
+            *id = w * 64 + b;
+            return RX_STEP_MATCH;
+        }
+    }`
+	if sz.Answer == compile.StreamAnswerID {
+		keep = `    if ((unsigned int)r > 0 && !s->found) {
+        s->found = 1;
+        s->any = 1;
+        s->pending[0] = s->out[0] & 0xFFFFFFFFull;
+    }`
+		step = `    if (s->any) {
+        s->any = 0;
+        *id = (int)s->pending[0];
+        return RX_STEP_MATCH;
+    }`
+	}
+	what := map[string]string{"scan_any": "the id of a pattern that matches somewhere (the first found)",
+		"scan_all":  "the ids of every pattern that matches somewhere, each once, as found",
+		"match_any": "the id of a pattern that matches the WHOLE input, after finish",
+		"match_all": "the ids of every pattern that matches the whole input, after finish"}[field]
+	r := cStreamReplacer(im, f, sz, "{OUTW}", fmt.Sprint(outw), "{IDW}", fmt.Sprint(idw), "{WHAT}", what,
+		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.OutBytes+idw*8))
+	h := r.Replace(`/* {F}: a STREAM of the whole input, pushed in chunks; step gives {WHAT}
+   (in *id). Fields are private. {F}_close is mandatory. */
+typedef struct {
+    unsigned long long a[{W}];
+    unsigned long long out[{OUTW}];
+    unsigned long long pending[{IDW}];
+    int found, any, complete, finished;
+    unsigned long long held;
+} {T};
+int {F}_open({T} *s);
+int {F}_push({T} *s, const unsigned char *buf, size_t len);
+int {F}_step({T} *s, int *id);
+int {F}_finish({T} *s);
+void {F}_close({T} *s);
+
+`)
+	c := r.Replace(`__attribute__((import_module("{IM}"), import_name("{F}_open")))
+extern int _ffi_{F}_open(unsigned long long *a, int a_size);
+__attribute__((import_module("{IM}"), import_name("{F}_push")))
+extern long long _ffi_{F}_push(unsigned long long *a, const unsigned char *p, size_t len, unsigned long long *out);
+__attribute__((import_module("{IM}"), import_name("{F}_finish")))
+extern long long _ffi_{F}_finish(unsigned long long *a, unsigned long long *out);
+
+`) + cStreamCount(f, mc) + r.Replace(strings.NewReplacer("{KEEP}", keep, "{STEPIDS}", step).Replace(`int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    for (int w = 0; w < {IDW}; w++) s->pending[w] = 0;
+    s->found = 0;
+    s->any = 0;
+    s->complete = 0;
+    s->finished = 0;
+    s->held = 0;
+    if (!{F}_take_(s, {FIXED})) return RX_ERR_OUT_OF_MEMORY;
+    int r = _ffi_{F}_open(s->a, {ASIZE});
+    if (r != 0) {
+        {F}_give_(s);
+        return r;
+    }
+    return 0;
+}
+
+static int {F}_answers_({T} *s, long long r) {
+{KEEP}
+    return (int)(r >> 32);
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
+    int st = {F}_answers_(s, _ffi_{F}_push(s->a, buf, len, s->out));
+    if (st == {COMPLETE}) {
+        s->complete = 1;
+        return RX_PUSH_COMPLETE;
+    }
+    if (st < 0) return st;
+    return (int)len;
+}
+
+int {F}_finish({T} *s) {
+    int st = {F}_answers_(s, _ffi_{F}_finish(s->a, s->out));
+    if (st < 0) return st;
+    s->finished = 1;
+    return 0;
+}
+
+int {F}_step({T} *s, int *id) {
+{STEPIDS}
+    if (s->complete || s->finished) return RX_STEP_DONE;
+    return RX_STEP_NEED_INPUT;
+}
+
+void {F}_close({T} *s) {
+    {F}_give_(s);
+}
+
+`))
+	return h, c
+}
+
+func cStreamReplacer(im, f string, sz *compile.StreamSize, extra ...string) *strings.Replacer {
+	words := (sz.StateBytes + 7) / 8
+	args := []string{"{IM}", im, "{F}", f, "{T}", cStreamType(f), "{W}", fmt.Sprint(words), "{ASIZE}", fmt.Sprint(sz.StateBytes),
+		"{COMPLETE}", fmt.Sprint(abi.StreamComplete)}
+	return strings.NewReplacer(append(args, extra...)...)
+}
+
+func genCMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) (string, string) {
+	outw := (sz.OutBytes + 3) / 4
+	r := cStreamReplacer(im, f, sz, "{OUTW}", fmt.Sprint(outw), "{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.OutBytes))
+	h := r.Replace(`/* {F}: a STREAM of the whole input, pushed in chunks; its answer -- the end
+   of the input, in m->end, when the whole input matches -- from the step
+   after finish. Fields are private. {F}_close is mandatory. */
+typedef struct {
+    unsigned long long a[{W}];
+    unsigned int out[{OUTW}];
+    ptrdiff_t answer;
+    int complete, finished;
+    unsigned long long held;
+} {T};
+int {F}_open({T} *s);
+int {F}_push({T} *s, const unsigned char *buf, size_t len);
+int {F}_step({T} *s, rx_match_t *m);
+int {F}_finish({T} *s);
+int {F}_rebase({T} *s, size_t y);
+void {F}_close({T} *s);
+
+`)
+	c := r.Replace(`__attribute__((import_module("{IM}"), import_name("{F}_open")))
+extern int _ffi_{F}_open(unsigned long long *a, int a_size);
+__attribute__((import_module("{IM}"), import_name("{F}_push")))
+extern long long _ffi_{F}_push(unsigned long long *a, const unsigned char *p, size_t len, unsigned int *out);
+__attribute__((import_module("{IM}"), import_name("{F}_finish")))
+extern long long _ffi_{F}_finish(unsigned long long *a, unsigned int *out);
+__attribute__((import_module("{IM}"), import_name("{F}_rebase")))
+extern int _ffi_{F}_rebase(unsigned long long *a, int y);
+
+`) + cStreamCount(f, mc) + r.Replace(`int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    s->answer = -1;
+    s->complete = 0;
+    s->finished = 0;
+    s->held = 0;
+    if (!{F}_take_(s, {FIXED})) return RX_ERR_OUT_OF_MEMORY;
+    int r = _ffi_{F}_open(s->a, {ASIZE});
+    if (r != 0) {
+        {F}_give_(s);
+        return r;
+    }
+    return 0;
+}
+
+static int {F}_answers_({T} *s, long long r) {
+    if ((unsigned int)r > 0) s->answer = (ptrdiff_t)s->out[0];
+    return (int)(r >> 32);
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
+    int st = {F}_answers_(s, _ffi_{F}_push(s->a, buf, len, s->out));
+    if (st == {COMPLETE}) {
+        s->complete = 1;
+        return RX_PUSH_COMPLETE;
+    }
+    if (st < 0) return st;
+    return (int)len;
+}
+
+int {F}_finish({T} *s) {
+    int st = {F}_answers_(s, _ffi_{F}_finish(s->a, s->out));
+    if (st < 0) return st;
+    s->finished = 1;
+    return 0;
+}
+
+int {F}_rebase({T} *s, size_t y) {
+    if (y > 0xFFFFFFFFu) return RX_ERR_POSITION_OVERFLOW;
+    return _ffi_{F}_rebase(s->a, (int)(unsigned int)y);
+}
+
+int {F}_step({T} *s, rx_match_t *m) {
+    if (s->answer >= 0) {
+        m->start = 0;
+        m->end = s->answer;
+        s->answer = -1;
+        return RX_STEP_MATCH;
+    }
+    if (s->complete || s->finished) return RX_STEP_DONE;
+    m->start = 0;
+    return RX_STEP_NEED_INPUT;
+}
+
+void {F}_close({T} *s) {
+    {F}_give_(s);
+}
+
+`)
+	return h, c
+}
+
+func genCFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool) (string, string) {
+	entry, mtype, what := 2, "rx_match_t", "every match of the whole\n   input (Go's FindAll)"
+	first := "            m->start = (ptrdiff_t)s->b[0];\n            m->end = (ptrdiff_t)s->b[1];"
+	kth := "        m->start = (ptrdiff_t)s->b[2 * s->at];\n        m->end = (ptrdiff_t)s->b[2 * s->at + 1];"
+	if set {
+		entry, mtype, what = 3, "rx_set_match_t", "every member's matches of the\n   whole input (each member's in Go's FindAll order, the order between members\n   unspecified)"
+		first = "            m->pattern_id = (int)s->b[0];\n            m->start = (ptrdiff_t)s->b[1];\n            m->end = (ptrdiff_t)s->b[2];"
+		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (ptrdiff_t)s->b[3 * s->at + 1];\n        m->end = (ptrdiff_t)s->b[3 * s->at + 2];"
+	}
+	limit := "0xFFFFFFFFu"
+	if sz.MaxInputBuffer.IsSet() {
+		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0xFFFFFFFF))
+	}
+	r := cStreamReplacer(im, f, sz, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
+		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
+		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
+		"{ENTRY}", fmt.Sprint(entry), "{MT}", mtype, "{WHAT}", what, "{FIRSTM}", first, "{KTHM}", kth,
+		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
+	h := r.Replace(`/* {F}: a STREAM of the input, pushed in chunks: {WHAT}, one step at a time, as stream positions. Fields are
+   private. {F}_close is mandatory. Its input buffer (I) and notes buffer (N)
+   come from malloc where RX_STREAM_ALLOC is on, or from the caller: hand them
+   over before the first push with {F}_set_input (at least {F}_input_min()
+   bytes; it never grows, so it is also the stream's limit) and
+   {F}_set_notes ({F}_notes_max() bytes, any contents -- the module clears
+   what it uses; 0 for a pattern with no notes). */
+typedef struct {
+    unsigned long long a[{W}];
+    unsigned int b[{ENTRY} * {RES}];
+    unsigned char *i;
+    size_t i_len, i_cap;
+    unsigned char *n;
+    size_t n_cap;
+    int started, own_i, own_n, done, dead;
+    size_t batch, at;
+    unsigned long long held;
+} {T};
+int {F}_open({T} *s);
+size_t {F}_input_min(void);
+size_t {F}_notes_max(void);
+int {F}_set_input({T} *s, unsigned char *buf, size_t bytes);
+int {F}_set_notes({T} *s, unsigned char *buf, size_t bytes);
+int {F}_push({T} *s, const unsigned char *buf, size_t len);
+int {F}_step({T} *s, {MT} *m);
+int {F}_finish({T} *s);
+int {F}_rebase({T} *s, size_t y);
+void {F}_close({T} *s);
+
+`)
+	c := r.Replace(`__attribute__((import_module("{IM}"), import_name("{F}_open")))
+extern int _ffi_{F}_open(unsigned long long *a, int a_size);
+__attribute__((import_module("{IM}"), import_name("{F}_discardable")))
+extern int _ffi_{F}_discardable(unsigned long long *a);
+__attribute__((import_module("{IM}"), import_name("{F}_push")))
+extern int _ffi_{F}_push(unsigned long long *a, int dropped, int written);
+__attribute__((import_module("{IM}"), import_name("{F}_next")))
+extern int _ffi_{F}_next(unsigned long long *a, const unsigned char *i, unsigned char *n, int n_size, unsigned int *out, int cap);
+__attribute__((import_module("{IM}"), import_name("{F}_finish")))
+extern int _ffi_{F}_finish(unsigned long long *a);
+__attribute__((import_module("{IM}"), import_name("{F}_rebase")))
+extern int _ffi_{F}_rebase(unsigned long long *a, int y);
+
+`) + cStreamCount(f, mc) + r.Replace(`size_t {F}_input_min(void) { return {INMIN}; }
+size_t {F}_notes_max(void) { return {NOTESMAX}; }
+
+int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    s->i = 0;
+    s->i_len = 0;
+    s->i_cap = 0;
+    s->n = 0;
+    s->n_cap = 0;
+    s->started = 0;
+    s->own_i = 0;
+    s->own_n = 0;
+    s->done = 0;
+    s->dead = 0;
+    s->batch = 0;
+    s->at = 0;
+    s->held = 0;
+    if (!{F}_take_(s, {FIXED})) return RX_ERR_OUT_OF_MEMORY;
+    int r = _ffi_{F}_open(s->a, {ASIZE});
+    if (r != 0) {
+        {F}_give_(s);
+        return r;
+    }
+    return 0;
+}
+
+int {F}_set_input({T} *s, unsigned char *buf, size_t bytes) {
+    if (!s || !buf) return RX_ERR_NULL_ARG;
+    if (s->started || bytes < {INMIN}) return RX_ERR_RANGE;
+    s->i = buf;
+    s->i_cap = bytes;
+    s->own_i = 0;
+    return 0;
+}
+
+int {F}_set_notes({T} *s, unsigned char *buf, size_t bytes) {
+    if (!s || !buf) return RX_ERR_NULL_ARG;
+    if (s->n_cap) return RX_ERR_RANGE;
+    s->n = buf;
+    s->n_cap = bytes;
+    s->own_n = 0;
+    return 0;
+}
+
+/* I grown to want bytes: only a buffer this stub allocated grows. */
+static int {F}_grow_({T} *s, size_t want) {
+    if (want <= s->i_cap) return 1;
+#if RX_STREAM_ALLOC
+    if (s->i && !s->own_i) return 0;
+    if (!{F}_take_(s, want - s->i_cap)) return 0;
+    unsigned char *p = (unsigned char *)realloc(s->own_i ? s->i : 0, want);
+    if (!p) return 0;
+    s->i = p;
+    s->i_cap = want;
+    s->own_i = 1;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    size_t dropped = 0;
+    if (s->dead) return s->dead;
+    if (!s->started) {
+        s->started = 1;
+        size_t want = len < {LIMIT} ? len : {LIMIT};
+        if (!s->i && !{F}_grow_(s, want ? want : 1)) return RX_ERR_OUT_OF_MEMORY;
+    } else {
+        size_t d = (size_t)_ffi_{F}_discardable(s->a);
+        if (s->i_len + len > s->i_cap) {
+            /* Does not fit at the end: the bytes that stay move to the start. */
+            if (d > s->i_len) d = s->i_len;
+            for (size_t k = d; k < s->i_len; k++) s->i[k - d] = s->i[k];
+            s->i_len -= d;
+            dropped = d;
+            if (s->i_len + len > s->i_cap) {
+                size_t want = s->i_len + len;
+                if (want < 2 * s->i_cap) want = 2 * s->i_cap;
+                if (want > {LIMIT}) want = {LIMIT};
+                if (!{F}_grow_(s, want) && s->i_len == s->i_cap) {
+                    _ffi_{F}_push(s->a, (int)dropped, 0);
+                    return RX_ERR_OUT_OF_MEMORY;
+                }
+            }
+        }
+    }
+    size_t cap = s->i_cap < {LIMIT} ? s->i_cap : {LIMIT};
+    size_t n = cap > s->i_len ? cap - s->i_len : 0;
+    if (n > len) n = len;
+    if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
+    for (size_t k = 0; k < n; k++) s->i[s->i_len + k] = buf[k];
+    int r = _ffi_{F}_push(s->a, (int)dropped, (int)n);
+    if (r < 0) return r == {COMPLETE} ? RX_PUSH_COMPLETE : r;
+    s->i_len += n;
+    return (int)n;
+}
+
+int {F}_finish({T} *s) {
+    if (s->dead) return s->dead;
+    return _ffi_{F}_finish(s->a);
+}
+
+int {F}_rebase({T} *s, size_t y) {
+    if (y > 0xFFFFFFFFu) return RX_ERR_POSITION_OVERFLOW;
+    return _ffi_{F}_rebase(s->a, (int)(unsigned int)y);
+}
+
+int {F}_step({T} *s, {MT} *m) {
+    if (s->at < s->batch) {
+{KTHM}
+        s->at++;
+        return RX_STEP_MATCH;
+    }
+    if (s->dead) return s->dead;
+    if (s->done) return RX_STEP_DONE;
+    for (;;) {
+        int r = _ffi_{F}_next(s->a, s->i, s->n, (int)s->n_cap, s->b, {RES});
+        if (r == 0) {
+            m->start = (ptrdiff_t)s->b[0];
+            m->end = 0;
+            return RX_STEP_NEED_INPUT;
+        }
+        if (r == {DONE}) {
+            s->done = 1;
+            return RX_STEP_DONE;
+        }
+        if (r == {WANT}) {
+            /* N at the size asked, the old records first; the module clears the rest. */
+            size_t want = s->b[0];
+            unsigned char *p = 0;
+#if RX_STREAM_ALLOC
+            if (want > s->n_cap && want <= {NOTESMAX} && (s->own_n || !s->n) && {F}_take_(s, want - s->n_cap)) {
+                p = (unsigned char *)realloc(s->own_n ? s->n : 0, want);
+            }
+#endif
+            if (!p) {
+                s->dead = RX_ERR_OUT_OF_MEMORY;
+                return RX_ERR_OUT_OF_MEMORY;
+            }
+            s->n = p;
+            s->n_cap = want;
+            s->own_n = 1;
+            continue;
+        }
+        if (r > 0) {
+            s->batch = (size_t)r;
+            s->at = 1;
+{FIRSTM}
+            return RX_STEP_MATCH;
+        }
+        s->dead = r;
+        return r;
+    }
+}
+
+void {F}_close({T} *s) {
+#if RX_STREAM_ALLOC
+    if (s->own_i) free(s->i);
+    if (s->own_n) free(s->n);
+#endif
+    s->i = 0;
+    s->n = 0;
+    {F}_give_(s);
+}
+
+`)
+	return h, c
+}

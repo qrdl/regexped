@@ -458,7 +458,7 @@ func TestComponentSetWideAll(t *testing.T) {
 // the i64 is -2 — is a LEGAL answer. The narrow form is emitted only for a set
 // with no Backtracking member (one selects the wide form), so its export cannot
 // return the sentinel at all, and the adapter used to turn this mask into
-// err(backtrack-overflow).
+// err(out-of-memory).
 func TestComponentNarrowAllReportsBit63(t *testing.T) {
 	cfg := "\nwasm_format: component\nwit_package: t\nimport_module: t\npatterns:\n  - regexp: 'zzz'\n"
 	for i := 1; i < 64; i++ {
@@ -709,7 +709,7 @@ func TestComponentAllocSurvivesMixedSizes(t *testing.T) {
 // blocks only ever went onto their own class's list, so after a 40,000-byte
 // Backtracking drive the 64 KB-class blocks stayed below the heap top, and the
 // 80,000-byte drive — 128 KB-class blocks and the Backtracking scratch above
-// the top — ran out of room after 21 matches and answered backtrack-overflow.
+// the top — ran out of room after 21 matches and answered out-of-memory.
 // A block that ends at the heap top now goes back to the bump when freed.
 //
 // The cap is ONE PAGE above the least at which a fresh instance answers the
@@ -875,7 +875,7 @@ func componentWasm(t *testing.T, entries []config.PatternEntry, opts compile.Com
 
 // adapterResult is one decoded result area.
 type adapterResult struct {
-	err      bool // result discriminant: true = err(backtrack-overflow)
+	err      bool // result discriminant: true = err(out-of-memory)
 	some     bool // option discriminant
 	a, b     uint32
 	retptr   uint32
@@ -1377,12 +1377,12 @@ func TestComponentGroupsListsRemovedGroups(t *testing.T) {
 }
 
 // The -2 sentinel means the answer is UNKNOWN, and must lift to
-// err(backtrack-overflow) rather than to a definite ok(none). Reaching it needs
+// err(out-of-memory) rather than to a definite ok(none). Reaching it needs
 // the same squeeze tools/fuzz uses elsewhere: Backtracking forced by a tiny
 // MaxDFAStates, an input long enough to fill the frame stack, and memory that
 // cannot grow. The pattern must have no zero-width cycle — such a program has no
 // ordinary body in any build.
-func TestComponentAdapterLiftsBacktrackOverflow(t *testing.T) {
+func TestComponentAdapterLiftsOutOfMemory(t *testing.T) {
 	entries := []config.PatternEntry{{Regexp: btNoCapturePattern, FindFunc: "f"}}
 	// BTWorkBudgetOff keeps the call in the ordinary body, whose frame stack
 	// grows at call time; capping the memory at the least size the module
@@ -1446,7 +1446,7 @@ func TestComponentAdapterLiftsBacktrackOverflow(t *testing.T) {
 
 	// The resource's `next` has its OWN copy of the -2 arm — the function-shaped
 	// adapter it replaced is gone — so this is the only place that proves an
-	// unknown answer is lifted to err(backtrack-overflow) rather than to
+	// unknown answer is lifted to err(out-of-memory) rather than to
 	// ok(none), a definite "no more matches" the engine never established.
 	// Called twice: a scanner that reported an error must KEEP reporting it,
 	// not settle into "finished" on the next pull.
@@ -1464,7 +1464,7 @@ func TestComponentAdapterLiftsBacktrackOverflow(t *testing.T) {
 				call, buf[ret])
 		}
 		if buf[ret+4] != 0 {
-			t.Errorf("next %d: error enum index = %d, want 0 (backtrack-overflow)", call, buf[ret+4])
+			t.Errorf("next %d: error enum index = %d, want 0 (out-of-memory)", call, buf[ret+4])
 		}
 	}
 
@@ -1792,7 +1792,7 @@ func TestComponentOverlapCacheCrossesTheGate(t *testing.T) {
 // it: the handle is the representation here, so zeroing the stride between two
 // calls is exactly the "one region, two scanners" mistake the -4 sentinel
 // exists for. It also checks the other half — that the component adapter maps
-// -4 to `malformed-cache` and not to `backtrack-overflow`, which the C
+// -4 to `malformed-cache` and not to `out-of-memory`, which the C
 // consumer got wrong by reading only the result discriminant.
 func TestComponentScannerRepeatsItsError(t *testing.T) {
 	h := newSetHarness(t, overlapSetCfg)
@@ -1826,7 +1826,7 @@ func TestComponentScannerRepeatsItsError(t *testing.T) {
 	if !errored {
 		t.Fatal("a malformed header was accepted: the call answered normally")
 	}
-	// error-code { backtrack-overflow = 0, malformed-cache = 1 }
+	// error-code { out-of-memory = 0, malformed-cache = 1 }
 	if code != 1 {
 		t.Fatalf("error-code %d, want 1 (malformed-cache); 0 would be reporting a "+
 			"cache mistake as a backtracking overflow", code)
@@ -1889,7 +1889,7 @@ func overlapSetCfgSet(t *testing.T) config.SetConfig {
 // forward. The harness rewinds the representation's position field directly,
 // which is what a corrupted or shared scanner amounts to, and which checks the
 // half that matters here: the adapter lifts -6 into its own case, not into
-// malformed-cache or backtrack-overflow.
+// malformed-cache or out-of-memory.
 func TestComponentScannerReportsOutOfOrder(t *testing.T) {
 	h := newSetHarness(t, overlapSetCfg)
 	text := strings.Repeat("a", 200000)
@@ -1922,7 +1922,7 @@ func TestComponentScannerReportsOutOfOrder(t *testing.T) {
 	if !errored {
 		t.Fatal("a position below the floor was served: the call answered normally")
 	}
-	// error-code { backtrack-overflow = 0, malformed-cache = 1, out-of-order = 2 }
+	// error-code { out-of-memory = 0, malformed-cache = 1, out-of-order = 2 }
 	if code != 2 {
 		t.Fatalf("error-code %d, want 2 (out-of-order)", code)
 	}

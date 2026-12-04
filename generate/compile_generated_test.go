@@ -94,6 +94,9 @@ func TestGeneratedStubsCompile(t *testing.T) {
 			// hands over to the Backtracking find): the C iterator slices one
 			// caller buffer into the two.
 			{Name: "notes_memo", Regexp: `(?:\ba|b\B)*c|a`, FindFunc: "notes_memo_find"},
+			// A groups iterator with no search block: under max_memory it
+			// still counts its slots.
+			{Name: "plain_groups", Regexp: `(x)y`, GroupsFunc: "plain_groups"},
 		},
 		Sets: []config.SetConfig{{
 			Name:     "split",
@@ -232,10 +235,22 @@ func TestGeneratedStubsCompile(t *testing.T) {
 		}
 	}
 
+	// Each again under max_memory: the merged stubs then COUNT every buffer
+	// (memcount.go), which is code no other variant generates.
+	capped := func(c config.BuildConfig) config.BuildConfig {
+		mm, err := config.ParseMemorySize("512MiB")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.MaxMemory = mm
+		return c
+	}
 	for _, variant := range []struct {
 		suffix string
 		cfg    config.BuildConfig
-	}{{"", cfg}, {"-sets-only", setsOnly}, {"-sets-only-bt", setsOnlyBT}, {"-sweep-only", sweepOnly}} {
+	}{{"", cfg}, {"-sets-only", setsOnly}, {"-sets-only-bt", setsOnlyBT}, {"-sweep-only", sweepOnly},
+		{"-max-memory", capped(cfg)}, {"-sets-only-max-memory", capped(setsOnly)},
+		{"-sets-only-bt-max-memory", capped(setsOnlyBT)}, {"-sweep-only-max-memory", capped(sweepOnly)}} {
 		for _, lang := range []struct {
 			name     string
 			file     string

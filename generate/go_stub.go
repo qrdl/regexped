@@ -33,17 +33,39 @@ func goStub(cfg config.BuildConfig, out string) error {
 		}
 	}
 	sizes := searchSizesFor(cfg)
-	singleBody, needsIter, err := genGoStubsBodySized(cfg.Patterns, cfg.ImportModule, sizes)
+	mc := memCountFor(cfg)
+	singleBody, needsIter, err := genGoStubsBodyCounted(cfg.Patterns, cfg.ImportModule, sizes, mc)
 	if err != nil {
 		return fmt.Errorf("generate Go stub: %w", err)
 	}
 	shapes := newSetShapes(cfg)
-	setBody, setNeedsIter := genGoSetBody(cfg, shapes)
+	setBody, setNeedsIter := genGoSetBodyCounted(cfg, shapes, mc)
 	for _, s := range cfg.Sets {
-		if s.Find != "" {
-			setBody = goSetWithBlocks(setBody, s.Find, sizes[s.Find].Blocks)
+		if s.Find != "" && !s.Streaming.On {
+			blocks := sizes[s.Find].Blocks
+			setBody = goSetWithBlocksCounted(setBody, s.Find, blocks, mc)
+			setBody = goSetClose(setBody, s.Find, goSetFixedBytes(s, cfg, len(blocks)), len(blocks) > 0, mc)
 		}
 	}
+	// A streaming pattern's streams (go_stream.go); a streaming set's are in
+	// setBody.
+	var streamBody strings.Builder
+	for _, re := range cfg.Patterns {
+		if !re.Streaming.On {
+			continue
+		}
+		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+			if x[1] == "" {
+				continue
+			}
+			src, err := genGoStream(cfg, x[0], x[1], sizes[x[1]].Stream, mc)
+			if err != nil {
+				return fmt.Errorf("generate Go stub: %w", err)
+			}
+			streamBody.WriteString(src)
+		}
+	}
+	singleBody += streamBody.String()
 	if singleBody == "" && setBody == "" {
 		return nil
 	}
@@ -64,6 +86,9 @@ func goStub(cfg config.BuildConfig, out string) error {
 	if needsMath {
 		imports = append(imports, "math")
 	}
+	if goNeedsBits(cfg) {
+		imports = append(imports, "math/bits")
+	}
 	imports = append(imports, "unsafe")
 	sb.WriteString("import (\n")
 	for _, im := range imports {
@@ -71,6 +96,10 @@ func goStub(cfg config.BuildConfig, out string) error {
 	}
 	sb.WriteString(")\n\n")
 	sb.WriteString(goErrorPreamble(cfg, needsSpan))
+	if cfg.AnyStreaming() {
+		sb.WriteString(goStreamShared(cfg))
+	}
+	sb.WriteString(goCountPreamble(mc))
 	sb.WriteString(singleBody)
 	sb.WriteString(setBody)
 	warnUnexportedGoNames(cfg, pkgName)
@@ -89,6 +118,12 @@ func goStub(cfg config.BuildConfig, out string) error {
 // Returns (body string, needsIter bool).
 // Uses unified SetMatch for all match ops; SetAnchorMatch is removed.
 func genGoSetBody(cfg config.BuildConfig, shapes *setShapes) (string, bool) {
+	return genGoSetBodyCounted(cfg, shapes, nil)
+}
+
+// genGoSetBodyCounted is genGoSetBody with the max_memory count; nil mc means
+// none.
+func genGoSetBodyCounted(cfg config.BuildConfig, shapes *setShapes, mc *memCount) (string, bool) {
 	if !hasSetExports(cfg) {
 		return "", false
 	}
@@ -106,11 +141,24 @@ func genGoSetBody(cfg config.BuildConfig, shapes *setShapes) (string, bool) {
 		konst := pascalSet(s.Name) + "PatternCount"
 		idN := idSpaceSize(s, cfg)
 		idKonst := pascalSet(s.Name) + "IDSpace"
+		takeBits, giveBits := goCallCount(mc, (idSpaceSize(s, cfg)+7)/8)
 		wide := shapes.wideAll(setIdx)
 
 		fmt.Fprintf(&out, "// %s is the number of patterns in set %q. It sizes the match buffer:\n// Find can report at most this many matches at one position.\nconst %s = %d\n\n", konst, s.Name, konst, n)
 		fmt.Fprintf(&out, "// %s is one past the largest pattern id set %q can report. Pattern ids\n// index patterns: (then the set's own regexps:), so a set holding a few late-declared\n// patterns has a small count and a large id space. Everything indexed BY an\n// id \u2014 the gate array, the _all bitmask \u2014 is sized from this.\nconst %s = %d\n\n", idKonst, s.Name, idKonst, idN)
 
+		if s.Streaming.On {
+			// A streaming set's capabilities are all streams (go_stream.go).
+			sizes := searchSizesFor(cfg)
+			for _, c := range s.Capabilities() {
+				src, err := genGoStream(cfg, c.Field, c.Name, sizes[c.Name].Stream, mc)
+				if err != nil {
+					src = "// " + err.Error() + "\n"
+				}
+				out.WriteString(src)
+			}
+			continue
+		}
 		imp := func(name, sig string) {
 			fmt.Fprintf(&out, "//go:wasmimport %s %s\n//go:noescape\nfunc ffi_%s%s\n\n", cfg.ImportModule, name, name, sig)
 		}
@@ -128,8 +176,7 @@ func genGoSetBody(cfg config.BuildConfig, shapes *setShapes) (string, bool) {
 			fmt.Fprintf(&out, `// %s returns the id of SOME pattern matching the whole input.
 // A set is unordered, so which id you get is unspecified when several match.
 //
-// err is ErrBacktrackOverflow when a member pattern compiled to the
-// Backtracking engine and the input exhausted its frame budget: the engine
+// err is ErrOutOfMemory when the search could not get the memory it needed: the engine
 // cannot tell whether the input matches, so ok=false — a definite "no" —
 // would be a lie.
 func %s(input []byte) (id int, ok bool, err error) {
@@ -138,7 +185,7 @@ func %s(input []byte) (id int, ok bool, err error) {
 	// and the sentinel means the engine gave up. Folding the two — which this
 	// did — turns "unknown" into a confident "no".
 	if result == %d {
-		return 0, false, ErrBacktrackOverflow
+		return 0, false, ErrOutOfMemory
 	}
 	if result < 0 {
 		return 0, false, nil
@@ -146,7 +193,7 @@ func %s(input []byte) (id int, ok bool, err error) {
 	return int(result), true, nil
 }
 
-`, pub, pub, s.MatchAny, btOverflow)
+`, pub, pub, s.MatchAny, outOfMemory)
 		}
 		if s.MatchAll != "" {
 			needsIter = true
@@ -164,11 +211,12 @@ func %s(input []byte) (id int, ok bool, err error) {
 // iterator — the shape database/sql's Query has. Nothing after the call can
 // fail, so the iterator itself is infallible.
 func %s(input []byte) (iter.Seq[int], error) {
-	bits := make([]byte, (%s+7)/8)
+%s	bits := make([]byte, (%s+7)/8)
 	// The wide form returns a count, so the sentinel is distinguishable:
 	// overflow means the bitmap was never answered, not that it is empty.
-	if ffi_%s(unsafe.Pointer(unsafe.SliceData(input)), int32(len(input)), unsafe.Pointer(&bits[0])) == %d {
-		return nil, ErrBacktrackOverflow
+	r := ffi_%s(unsafe.Pointer(unsafe.SliceData(input)), int32(len(input)), unsafe.Pointer(&bits[0]))
+%s	if r == %d {
+		return nil, ErrOutOfMemory
 	}
 	return func(yield func(int) bool) {
 		for patternID := 0; patternID < %s; patternID++ {
@@ -181,7 +229,7 @@ func %s(input []byte) (iter.Seq[int], error) {
 	}, nil
 }
 
-`, pub, pub, idKonst, s.MatchAll, btOverflow, idKonst)
+`, pub, pub, takeBits, idKonst, s.MatchAll, giveBits, outOfMemory, idKonst)
 			} else {
 				imp(s.MatchAll, sig("match_all"))
 				fmt.Fprintf(&out, `// %s yields the id of every pattern matching the whole input.
@@ -219,7 +267,7 @@ func %s(input []byte, offset uint) (id int, ok bool, err error) {
 	// Tested exactly, not as "negative": -1 is a real answer (no pattern
 	// matched), the sentinel means the engine gave up and the answer is unknown.
 	if result == %d {
-		return 0, false, ErrBacktrackOverflow
+		return 0, false, ErrOutOfMemory
 	}
 	if result < 0 {
 		return 0, false, nil
@@ -227,7 +275,7 @@ func %s(input []byte, offset uint) (id int, ok bool, err error) {
 	return int(result), true, nil
 }
 
-`, pub, pub, s.ScanAny, btOverflow)
+`, pub, pub, s.ScanAny, outOfMemory)
 		}
 		if s.ScanAll != "" {
 			needsIter = true
@@ -236,11 +284,12 @@ func %s(input []byte, offset uint) (id int, ok bool, err error) {
 				imp(s.ScanAll, sig("scan_all"))
 				fmt.Fprintf(&out, `// %s yields the id of every pattern matching somewhere at or after offset.
 func %s(input []byte, offset uint) (iter.Seq[int], error) {
-	bits := make([]byte, (%s+7)/8)
+%s	bits := make([]byte, (%s+7)/8)
 	// The wide form returns a count, so the sentinel is distinguishable:
 	// overflow means the bitmap was never answered, not that it is empty.
-	if ffi_%s(unsafe.Pointer(unsafe.SliceData(input)), int32(len(input)), int32(offset), unsafe.Pointer(&bits[0])) == %d {
-		return nil, ErrBacktrackOverflow
+	r := ffi_%s(unsafe.Pointer(unsafe.SliceData(input)), int32(len(input)), int32(offset), unsafe.Pointer(&bits[0]))
+%s	if r == %d {
+		return nil, ErrOutOfMemory
 	}
 	return func(yield func(int) bool) {
 		for patternID := 0; patternID < %s; patternID++ {
@@ -253,7 +302,7 @@ func %s(input []byte, offset uint) (iter.Seq[int], error) {
 	}, nil
 }
 
-`, pub, pub, idKonst, s.ScanAll, btOverflow, idKonst)
+`, pub, pub, takeBits, idKonst, s.ScanAll, giveBits, outOfMemory, idKonst)
 			} else {
 				imp(s.ScanAll, sig("scan_all"))
 				fmt.Fprintf(&out, `// %s yields the id of every pattern matching somewhere at or after offset.
@@ -475,7 +524,7 @@ func (iter *%[1]sIter) Matches() iter.Seq[SetMatch] {
 			// finished", and ending the iteration here would report a partial
 			// answer as a complete one.
 			if tupleCount == %[9]d {
-				iter.err = ErrBacktrackOverflow
+				iter.err = ErrOutOfMemory
 				iter.done = true
 				return
 			}
@@ -502,7 +551,7 @@ func (iter *%[1]sIter) Matches() iter.Seq[SetMatch] {
 	}
 }
 
-`, pub, gateDoc, "", konst, gateDecl, s.Find, gateArg, konst, btOverflow, cacheField,
+`, pub, gateDoc, "", konst, gateDecl, s.Find, gateArg, konst, outOfMemory, cacheField,
 				malformedCache, outOfOrder, cacheWanted)
 		}
 	}
@@ -549,13 +598,12 @@ func %s(ptr unsafe.Pointer, length uint32) int32
 // The position is unsigned: it cannot be negative, and the comma-ok bool
 // already carries "no match", so nothing here needs a -1.
 //
-// err is ErrBacktrackOverflow when the pattern compiled to the Backtracking
-// engine and the input exhausted its frame budget: the engine cannot tell
+// err is ErrOutOfMemory when the search could not get the memory it needed: the engine cannot tell
 // whether the input matches, so ok=false — a definite "no" — would be a lie.
 func %s(input []byte) (end uint, ok bool, err error) {
 	result := %s(unsafe.Pointer(unsafe.SliceData(input)), uint32(len(input)))
 	if result == %d {
-		return 0, false, ErrBacktrackOverflow
+		return 0, false, ErrOutOfMemory
 	}
 	if result < 0 {
 		return 0, false, nil
@@ -563,7 +611,7 @@ func %s(input []byte) (end uint, ok bool, err error) {
 	return uint(result), true, nil
 }
 
-`, importModule, funcName, ffi, pub, pub, ffi, btOverflow)
+`, importModule, funcName, ffi, pub, pub, ffi, outOfMemory)
 }
 
 // genGoFindStub generates a find iterator returning iter.Seq2[int,int].
@@ -626,7 +674,7 @@ func (iter *%[1]sIter) Matches() iter.Seq2[uint, uint] {
 		for pos <= len(input) {
 			packed := %[3]s(base, uint32(len(input)), uint32(pos))
 			if packed == %[4]d {
-				iter.err = ErrBacktrackOverflow
+				iter.err = ErrOutOfMemory
 				iter.done = true
 				return
 			}
@@ -666,7 +714,7 @@ func (iter *%[1]sIter) Matches() iter.Seq2[uint, uint] {
 	}
 }
 
-`, pub, importModule, ffi, btOverflow, funcName)
+`, pub, importModule, ffi, outOfMemory, funcName)
 }
 
 // genGoGroupsStub generates a groups iterator returning iter.Seq2[[][]int, bool].
@@ -743,7 +791,7 @@ func (iter *%[1]sIter) Matches() iter.Seq[[]Span] {
 			}
 			result := %[4]s(base, uint32(len(input)), unsafe.Pointer(&slots[0]), uint32(pos))
 			if result == %[5]d {
-				iter.err = ErrBacktrackOverflow
+				iter.err = ErrOutOfMemory
 				iter.done = true
 				return
 			}
@@ -792,7 +840,7 @@ func (iter *%[1]sIter) Matches() iter.Seq[[]Span] {
 	}
 }
 
-`, pub, "", slotCount, ffi, btOverflow, numGroups)
+`, pub, "", slotCount, ffi, outOfMemory, numGroups)
 }
 
 // genGoStubsBody returns the body (no header, no imports) for single-pattern stubs.
@@ -804,13 +852,19 @@ func genGoStubsBody(entries []config.PatternEntry, importModule string) (string,
 // genGoStubsBodySized is genGoStubsBody with each export's search block
 // (search_stub.go); nil sizes means none.
 func genGoStubsBodySized(entries []config.PatternEntry, importModule string, sizes map[string]compile.SearchSize) (string, bool, error) {
+	return genGoStubsBodyCounted(entries, importModule, sizes, nil)
+}
+
+// genGoStubsBodyCounted is genGoStubsBodySized with the max_memory count; nil
+// mc means none.
+func genGoStubsBodyCounted(entries []config.PatternEntry, importModule string, sizes map[string]compile.SearchSize, mc *memCount) (string, bool, error) {
 	var parts []string
 	needsIter := false
 	if anySearchBlock(sizes) {
-		parts = append(parts, goSearchPreamble(importModule))
+		parts = append(parts, goSearchPreamble(importModule, mc))
 	}
 	for _, re := range entries {
-		part, err := genGoStubsForEntrySized(re, importModule, sizes)
+		part, err := genGoStubsForEntrySized(re, importModule, sizes, mc)
 		if err != nil {
 			return "", false, err
 		}
@@ -846,17 +900,22 @@ func genGoStubFile(entries []config.PatternEntry, importModule, pkgName string) 
 
 // genGoStubsForEntrySized generates the Go stub content for a single regexp
 // entry, with each export's search block; nil sizes means none.
-func genGoStubsForEntrySized(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize) (string, error) {
+func genGoStubsForEntrySized(re config.PatternEntry, importModule string, sizes map[string]compile.SearchSize, mc *memCount) (string, error) {
 	var out string
 	written := false
+	if re.Streaming.On {
+		// Its streams are written by genGoStream.
+		re.MatchFunc, re.FindFunc = "", ""
+	}
 
 	if re.MatchFunc != "" {
 		out += genGoMatchStub(importModule, re.MatchFunc)
 		written = true
 	}
 	if re.FindFunc != "" {
-		out += goWithSearch(genGoFindStub(importModule, re.FindFunc), re.FindFunc, "ffi_"+re.FindFunc,
-			sizes[re.FindFunc], false)
+		sz := sizes[re.FindFunc]
+		src := goWithSearchCounted(genGoFindStub(importModule, re.FindFunc), re.FindFunc, "ffi_"+re.FindFunc, sz, false, mc)
+		out += goIterClose(src, re.FindFunc, searchFixedBytes(sz), sz, mc)
 		written = true
 	}
 	if re.GroupsFunc != "" {
@@ -864,8 +923,10 @@ func genGoStubsForEntrySized(re config.PatternEntry, importModule string, sizes 
 		if err != nil {
 			return "", err
 		}
-		out += goWithSearch(genGoGroupsStub(importModule, re.GroupsFunc, re.GroupsExportName(), true, numGroups),
-			re.GroupsFunc, "ffi_"+re.GroupsExportName(), sizes[re.GroupsFunc], true)
+		sz := sizes[re.GroupsFunc]
+		src := goWithSearchCounted(genGoGroupsStub(importModule, re.GroupsFunc, re.GroupsExportName(), true, numGroups),
+			re.GroupsFunc, "ffi_"+re.GroupsExportName(), sz, true, mc)
+		out += goIterClose(src, re.GroupsFunc, searchFixedBytes(sz)+numGroups*2*4, sz, mc)
 		out += genGoGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups)
 		written = true
 	}
@@ -988,17 +1049,18 @@ func %s() []string {
 // expose Err() after the loop, the shape sql.Rows has.
 func goErrorPreamble(cfg config.BuildConfig, needsSpan bool) string {
 	var sb strings.Builder
-	errName := namespaced(cfg, "ErrBacktrackOverflow")
+	errName := namespaced(cfg, "ErrOutOfMemory")
 	cacheErrName := namespaced(cfg, "ErrMalformedCache")
 	orderErrName := namespaced(cfg, "ErrOutOfOrder")
-	fmt.Fprintf(&sb, `// %s means the Backtracking engine exhausted its frame
-// budget mid-search. The result is UNKNOWN — NOT "no match". Reporting it as
-// "no" would be a false negative that scales with input length and carries no
-// diagnostic, which is the failure this sentinel exists to prevent.
+	fmt.Fprintf(&sb, `// %s means the search could not get the memory it needed:
+// the allocator failed, or max_memory would be passed. The result is UNKNOWN —
+// NOT "no match". Reporting it as "no" would be a false negative that scales
+// with input length and carries no diagnostic, which is the failure this
+// sentinel exists to prevent.
 //
 // Test for it with errors.Is.
-var %s = errors.New("regexped: backtracking stack overflow — " +
-	"input too large for this pattern's frame budget; the match result is unknown, " +
+var %s = errors.New("regexped: out of memory — " +
+	"the search could not get the memory it needed; the match result is unknown, " +
 	"not negative (see docs/engines.md)")
 
 // %s means the overlapping answer cache handed to an overlapping set's find

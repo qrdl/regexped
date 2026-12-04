@@ -39,6 +39,9 @@ type witSet struct {
 	caps     []witSetCap // the stateless capabilities, in config order
 	resource string      // kebab name of the find resource, "" when find is not declared
 	findOrig string      // the configured `find:` name behind that resource
+	// streams: a STREAMING set's capabilities, each a stream resource (no
+	// stateless function, no find resource of the old shape).
+	streams []witSetCap
 }
 
 // witSets maps cfg.Sets onto WIT, rejecting anything unrepresentable rather
@@ -68,6 +71,10 @@ func witSets(cfg config.BuildConfig, claimed map[string]witFunc) ([]witSet, erro
 					s.Name, c.Field, c.Name, prev, kebab)
 			}
 			seen[kebab] = c.Name
+			if s.Streaming.On {
+				ws.streams = append(ws.streams, witSetCap{kebab: kebab, origin: c.Name, field: c.Field, doc: streamDoc(c.Field)})
+				continue
+			}
 			if c.Field == "find" {
 				ws.resource, ws.findOrig = kebab, c.Name
 				continue
@@ -120,7 +127,7 @@ func setCapDoc(field string) string {
 }
 
 // renderWitSets appends the `sets` interface. Empty when cfg declares no set.
-func renderWitSets(sets []witSet) string {
+func renderWitSets(cfg config.BuildConfig, sets []witSet) string {
 	if len(sets) == 0 {
 		return ""
 	}
@@ -131,7 +138,7 @@ func renderWitSets(sets []witSet) string {
 	// that enum, and the two interfaces stay independently bindable. Both stubs
 	// map the two enums onto one error type, so a consumer never sees the
 	// duplication.
-	b.WriteString("    /// The Backtracking engine exhausted its frame budget; the answer is unknown.\n")
+	b.WriteString("    /// The search could not get the memory it needed; the answer is unknown.\n")
 	// THREE cases, and the last two are only reachable on a set.
 	//
 	// `malformed-cache` is what an overlapping `find` answers when the answer
@@ -142,9 +149,10 @@ func renderWitSets(sets []witSet) string {
 	// `out-of-order` is a position below the floor of the engaged cache — a
 	// scan that went backwards. The resource only moves forward, so a consumer
 	// cannot provoke it either; it is here for the same reason.
-	b.WriteString("    enum error-code { backtrack-overflow, malformed-cache, out-of-order }\n")
+	b.WriteString(errorCodeEnum(cfg))
 	b.WriteString("\n    /// One match: which pattern, and where.\n")
 	b.WriteString("    record set-match { id: u32, start: u32, end: u32 }\n")
+	b.WriteString(witSetStreamTypes(sets))
 
 	for _, s := range sets {
 		for _, c := range s.caps {
@@ -153,6 +161,13 @@ func renderWitSets(sets []witSet) string {
 				fmt.Fprintf(&b, "    /// %s\n", line)
 			}
 			fmt.Fprintf(&b, "    %s: %s;\n", c.kebab, c.sig)
+		}
+		for _, c := range s.streams {
+			b.WriteString("\n")
+			for _, line := range strings.Split(c.doc, "\n") {
+				fmt.Fprintf(&b, "    /// %s\n", line)
+			}
+			b.WriteString(streamResource(c.kebab, c.field, "set-step"))
 		}
 		if s.resource != "" {
 			fmt.Fprintf(&b, `
@@ -232,4 +247,40 @@ func setExportNames(prefix string, sets []witSet) map[string]SetExportNames {
 		out[s.name] = n
 	}
 	return out
+}
+
+// witSetStreamTypes are the types the sets interface's streams use.
+func witSetStreamTypes(sets []witSet) string {
+	var find, scanAny, ids bool
+	for _, s := range sets {
+		for _, c := range s.streams {
+			switch c.field {
+			case "find":
+				find = true
+			case "scan_any":
+				scanAny = true
+			case "scan_all", "match_all":
+				ids = true
+			}
+		}
+	}
+	var b strings.Builder
+	if find {
+		b.WriteString("\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
+			"    /// max_input_buffer is full: step, then push the rest), or complete —\n" +
+			"    /// nothing more can be reported, nothing taken.\n" +
+			"    variant push-result { taken(u32), complete }\n" +
+			"\n    /// One step of a set's find stream: matches (the order between members is\n" +
+			"    /// unspecified); need-input with the keep count; done.\n" +
+			"    variant set-step { results(list<set-match>), need-input(u32), done }\n")
+	}
+	if scanAny {
+		b.WriteString("\n    /// What a scan_any stream's push found, and whether the stream is complete.\n" +
+			"    record scan-push { found: option<u32>, complete: bool }\n")
+	}
+	if ids {
+		b.WriteString("\n    /// The ids a stream's push found, ascending, and whether it is complete.\n" +
+			"    record ids-push { found: list<u32>, complete: bool }\n")
+	}
+	return b.String()
 }

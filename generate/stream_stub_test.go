@@ -1,0 +1,2138 @@
+package generate
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/qrdl/regexped/config"
+)
+
+// The EARLY streaming stubs (Phase 3): the Rust and C stubs of a pattern's
+// streaming find_func and match_func, each built with a hand-written caller,
+// merged with the module and run — every input pushed in chunks of 1, 7 and
+// 4,096 bytes, a find stream rebased at every NEED INPUT to its keep count —
+// and compared operation by operation with Go's regexp. The C stub runs both
+// ways: with an allocator (its own malloc / realloc / free, no sysroot
+// needed) and with no libc, on the caller's buffers.
+
+const streamStubConfig = `import_module: rx
+wasm_file: rx.wasm
+output: merged.wasm
+patterns:
+  - regexp: 'a\w*z|a'
+    find_func: unb_find
+    streaming: {unbounded_buffer: 64KiB}
+  - regexp: '[a-z]+@[a-z]+\.com'
+    find_func: mail_find
+    streaming: {max_input_buffer: 64, results_per_call: 4}
+  - regexp: 'ab+c'
+    match_func: abc_match
+    streaming: true
+sets:
+  - name: sx
+    find: sx_find
+    scan_any: sx_any
+    scan_all: sx_all
+    match_any: sx_many
+    match_all: sx_mall
+    regexps: ['foo[0-9]+', 'b+', 'q[a-z]*@[a-z]+\.com']
+    streaming: {results_per_call: 2}
+`
+
+var streamStubInputs = []struct {
+	piece string
+	n     int
+}{
+	{"x a@b.com yy aaaz aa q@w.com", 1},
+	{"a", 5000}, // unb_find re-reads every byte: its notes are asked for
+	{"", 1},
+	{"abbbc", 1},
+	{"zz a@bb.com, aaz ", 300},
+	{"ab", 2000},
+	{"foo7 bb ", 3},
+	{"bbb", 1},
+}
+
+var streamStubChunks = []int{1, 7, 4096}
+
+// streamStubOps are the operations in the drivers' order: each stream over
+// every input and chunk size — the pattern streams, then the set's.
+type streamStubOp struct {
+	fn, re   string
+	find     bool
+	in, chnk int
+}
+
+// The set sx's members, ids 3, 4, 5 (after the three patterns).
+var streamStubSet = []string{`foo[0-9]+`, `b+`, `q[a-z]*@[a-z]+\.com`}
+
+func streamStubOps() []streamStubOp {
+	var ops []streamStubOp
+	for _, s := range []struct {
+		fn, re string
+		find   bool
+	}{{"unb_find", `a\w*z|a`, true}, {"mail_find", `[a-z]+@[a-z]+\.com`, true}, {"abc_match", `ab+c`, false},
+		{"sx_find", "", true}, {"sx_any", "", false}, {"sx_all", "", false}, {"sx_many", "", false}, {"sx_mall", "", false}} {
+		for i := range streamStubInputs {
+			for _, c := range streamStubChunks {
+				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c})
+			}
+		}
+	}
+	return ops
+}
+
+// streamStubCheck reports whether got is a right answer to op: Go's hash, or
+// for scan_any / match_any one of the matching ids (NONE when none matches).
+func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
+	x := streamStubInput(op.in)
+	ids := func(whole bool) []uint32 {
+		var out []uint32
+		for k, p := range streamStubSet {
+			re := regexp.MustCompile(p)
+			if whole {
+				re = regexp.MustCompile(`^(?:` + p + `)$`)
+			}
+			if re.MatchString(x) {
+				out = append(out, uint32(3+k))
+			}
+		}
+		return out
+	}
+	idsHash := func(ids []uint32) uint32 {
+		sum := uint32(0)
+		for _, id := range ids {
+			sum += diffMix(diffBasis, id)
+		}
+		return diffMix(sum, uint32(len(ids)))
+	}
+	switch op.fn {
+	case "sx_find":
+		sum, cnt := uint32(0), 0
+		for k, p := range streamStubSet {
+			for _, m := range regexp.MustCompile(p).FindAllStringIndex(x, -1) {
+				sum += diffMix(diffMix(diffMix(diffBasis, uint32(3+k)), uint32(m[0])), uint32(m[1]))
+				cnt++
+			}
+		}
+		w := diffMix(sum, uint32(cnt))
+		return got == w, fmt.Sprint(w)
+	case "sx_all", "sx_mall":
+		w := idsHash(ids(op.fn == "sx_mall"))
+		return got == w, fmt.Sprint(w)
+	case "sx_any", "sx_many":
+		want := ids(op.fn == "sx_many")
+		if len(want) == 0 {
+			return got == 0xFFFFFFFF, "none"
+		}
+		for _, id := range want {
+			if got == id {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprint("one of ", want)
+	}
+	w := streamStubWant(op)
+	return got == w, fmt.Sprint(w)
+}
+
+func streamStubInput(i int) string {
+	return strings.Repeat(streamStubInputs[i].piece, streamStubInputs[i].n)
+}
+
+// streamStubWant is Go's answer, hashed as the drivers hash theirs.
+func streamStubWant(op streamStubOp) uint32 {
+	x := streamStubInput(op.in)
+	if !op.find {
+		if regexp.MustCompile(`^(?:` + op.re + `)$`).MatchString(x) {
+			return uint32(len(x))
+		}
+		return 0xFFFFFFFF
+	}
+	h := diffBasis
+	ms := regexp.MustCompile(op.re).FindAllStringIndex(x, -1)
+	for _, m := range ms {
+		h = diffMix(diffMix(h, uint32(m[0])), uint32(m[1]))
+	}
+	return diffMix(h, uint32(len(ms)))
+}
+
+func streamStubInputsLiteral(open, sep, close string) string {
+	var parts []string
+	for _, in := range streamStubInputs {
+		parts = append(parts, open+strconv.Quote(in.piece)+sep+strconv.Itoa(in.n)+close)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func streamStubRustDriver() string {
+	return `include!("stubs.rs");
+use rx::*;
+
+const BASIS: u32 = 2166136261;
+const NONE: u32 = 0xFFFFFFFF;
+const ERR: u32 = 0xFFFFFFFE;
+fn mix(h: u32, x: u32) -> u32 { (h ^ x).wrapping_mul(16777619) }
+
+const INPUTS: &[(&str, usize)] = &[` + streamStubInputsLiteral("(", ", ", ")") + `];
+const CHUNKS: &[usize] = &[1, 7, 4096];
+
+macro_rules! drive_find {
+    ($open:expr, $x:expr, $c:expr) => {{
+        let x: &[u8] = $x;
+        let c: usize = $c;
+        let mut s = match $open { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
+        let (mut h, mut cnt, mut base, mut pushed, mut sent, mut fin) = (BASIS, 0u32, 0usize, 0usize, 0usize, false);
+        loop {
+            match s.step() {
+                Err(_) => return mix(BASIS, ERR),
+                Ok(Step::Match((a, b))) => {
+                    h = mix(mix(h, (a + base) as u32), (b + base) as u32);
+                    cnt += 1;
+                }
+                Ok(Step::Done) => break,
+                Ok(Step::NeedInput(keep)) => {
+                    if fin || s.rebase(keep).is_err() {
+                        return mix(BASIS, ERR);
+                    }
+                    base = pushed - keep;
+                    if sent == x.len() {
+                        if s.finish().is_err() {
+                            return mix(BASIS, ERR);
+                        }
+                        fin = true;
+                        continue;
+                    }
+                    let end = (sent + c).min(x.len());
+                    match s.push(&x[sent..end]) {
+                        Ok(Pushed::Taken(n)) => {
+                            sent += n;
+                            pushed += n;
+                        }
+                        Ok(Pushed::Complete) => {}
+                        Err(_) => return mix(BASIS, ERR),
+                    }
+                }
+            }
+        }
+        mix(h, cnt)
+    }};
+}
+
+fn unb(x: &[u8], c: usize) -> u32 { drive_find!(unb_find(), x, c) }
+fn mail(x: &[u8], c: usize) -> u32 { drive_find!(mail_find(), x, c) }
+
+fn sx(x: &[u8], c: usize) -> u32 {
+    let mut s = match sx_find() { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
+    let (mut sum, mut cnt, mut base, mut pushed, mut sent, mut fin) = (0u32, 0u32, 0usize, 0usize, 0usize, false);
+    loop {
+        match s.step() {
+            Err(_) => return mix(BASIS, ERR),
+            Ok(Step::Match(m)) => {
+                sum = sum.wrapping_add(mix(mix(mix(BASIS, m.pattern_id as u32), (m.start + base) as u32), (m.end + base) as u32));
+                cnt += 1;
+            }
+            Ok(Step::Done) => break,
+            Ok(Step::NeedInput(keep)) => {
+                if fin || s.rebase(keep).is_err() {
+                    return mix(BASIS, ERR);
+                }
+                base = pushed - keep;
+                if sent == x.len() {
+                    if s.finish().is_err() {
+                        return mix(BASIS, ERR);
+                    }
+                    fin = true;
+                    continue;
+                }
+                let end = (sent + c).min(x.len());
+                match s.push(&x[sent..end]) {
+                    Ok(Pushed::Taken(n)) => {
+                        sent += n;
+                        pushed += n;
+                    }
+                    Ok(Pushed::Complete) => {}
+                    Err(_) => return mix(BASIS, ERR),
+                }
+            }
+        }
+    }
+    mix(sum, cnt)
+}
+
+// An id stream: a step after every push (the stream keeps what it found),
+// then finish and the rest. any: the id (NONE for none); else a sum.
+macro_rules! drive_ids {
+    ($open:expr, $x:expr, $c:expr, $any:expr) => {{
+        let x: &[u8] = $x;
+        let c: usize = $c;
+        let mut s = match $open { Ok(s) => s, Err(_) => return ERR };
+        let mut ids: Vec<u32> = Vec::new();
+        let mut sent = 0;
+        let mut complete = false;
+        while sent < x.len() && !complete {
+            let end = (sent + c).min(x.len());
+            match s.push(&x[sent..end]) {
+                Ok(Pushed::Taken(n)) => sent += n,
+                Ok(Pushed::Complete) => complete = true,
+                Err(_) => return ERR,
+            }
+            loop {
+                match s.step() {
+                    Ok(Step::Match(id)) => ids.push(id as u32),
+                    Ok(_) => break,
+                    Err(_) => return ERR,
+                }
+            }
+        }
+        if s.finish().is_err() {
+            return ERR;
+        }
+        loop {
+            match s.step() {
+                Ok(Step::Match(id)) => ids.push(id as u32),
+                Ok(Step::Done) => break,
+                _ => return ERR,
+            }
+        }
+        if $any {
+            match ids.len() {
+                0 => NONE,
+                1 => ids[0],
+                _ => ERR,
+            }
+        } else {
+            let mut sum = 0u32;
+            for &id in &ids {
+                sum = sum.wrapping_add(mix(BASIS, id));
+            }
+            mix(sum, ids.len() as u32)
+        }
+    }};
+}
+
+fn sx_a(x: &[u8], c: usize) -> u32 { drive_ids!(sx_any(), x, c, true) }
+fn sx_l(x: &[u8], c: usize) -> u32 { drive_ids!(sx_all(), x, c, false) }
+fn sx_ma(x: &[u8], c: usize) -> u32 { drive_ids!(sx_many(), x, c, true) }
+fn sx_ml(x: &[u8], c: usize) -> u32 { drive_ids!(sx_mall(), x, c, false) }
+
+fn abc(x: &[u8], c: usize) -> u32 {
+    let mut s = match abc_match() { Ok(s) => s, Err(_) => return ERR };
+    let mut sent = 0;
+    while sent < x.len() {
+        let end = (sent + c).min(x.len());
+        match s.push(&x[sent..end]) {
+            Ok(Pushed::Taken(n)) => sent += n,
+            Ok(Pushed::Complete) => break,
+            Err(_) => return ERR,
+        }
+    }
+    if s.finish().is_err() {
+        return ERR;
+    }
+    let mut ans = NONE;
+    loop {
+        match s.step() {
+            Ok(Step::Match(end)) => ans = end as u32,
+            Ok(Step::Done) => return ans,
+            _ => return ERR,
+        }
+    }
+}
+
+fn main() {
+    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml] {
+        for &(p, n) in INPUTS {
+            let x = p.repeat(n).into_bytes();
+            for &c in CHUNKS {
+                println!("{}", f(&x, c));
+            }
+        }
+    }
+}
+`
+}
+
+// streamStubCDriver: line(k) answers operation k. alloc: the C stub uses
+// malloc / realloc (this driver's own arena); otherwise the caller's buffers.
+func streamStubCDriver(alloc bool) string {
+	var b strings.Builder
+	if alloc {
+		b.WriteString(`#include "stubs.h"
+void *memset(void *d, int c, size_t n) {
+    volatile unsigned char *p = d;
+    while (n--) {
+        *p++ = (unsigned char)c;
+    }
+    return d;
+}
+static unsigned char arena[8 << 20];
+static size_t top;
+/* Every block handed out scribbled over: the module clears the notes it uses. */
+void *malloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (top + n + 16 > sizeof arena) return 0;
+    size_t *h = (size_t *)(arena + top);
+    *h = n;
+    top += 16 + n;
+    volatile unsigned char *v = arena + top - n;
+    for (size_t i = 0; i < n; i++) {
+        v[i] = 0xC3;
+    }
+    return arena + top - n;
+}
+void free(void *p) { (void)p; }
+void *realloc(void *p, size_t n) {
+    unsigned char *q = malloc(n);
+    if (q && p) {
+        size_t o = *(size_t *)((unsigned char *)p - 16);
+        volatile unsigned char *v = q;
+        for (size_t i = 0; i < o && i < n; i++) {
+            v[i] = ((unsigned char *)p)[i];
+        }
+    }
+    return q;
+}
+#define GIVE(f, s)
+`)
+	} else {
+		b.WriteString(`#include "stubs.h"
+static unsigned char in_buf[70000], notes_buf[65536];
+/* N is handed over scribbled over: the module clears what it uses. */
+static void scribble_notes(void) {
+    volatile unsigned char *p = notes_buf;
+    for (size_t k = 0; k < sizeof notes_buf; k++) {
+        p[k] = 0xC3;
+    }
+}
+#define GIVE(f, s) do { \
+    scribble_notes(); \
+    if (f##_set_input(&s, in_buf, f##_input_min() > 64 ? f##_input_min() : 64) != 0) return ERRV; \
+    if (f##_notes_max() && f##_set_notes(&s, notes_buf, f##_notes_max()) != 0) return ERRV; \
+} while (0)
+`)
+	}
+	fmt.Fprintf(&b, `
+#define BASIS 2166136261u
+#define NONE 0xFFFFFFFFu
+#define ERRV 0xFFFFFFFEu
+static unsigned mix(unsigned h, unsigned x) { h ^= x; return h * 16777619u; }
+static const struct { const char *p; int n; } inputs[] = {%s};
+static const size_t chunks[] = {1, 7, 4096};
+static unsigned char x[16384];
+
+static size_t build(int i) {
+    size_t k = 0, l = 0;
+    while (inputs[i].p[l]) l++;
+    for (int r = 0; r < inputs[i].n; r++)
+        for (size_t c = 0; c < l; c++) x[k++] = (unsigned char)inputs[i].p[c];
+    return k;
+}
+
+#define DRIVE_FIND(f) \
+static unsigned f##_drive(size_t len, size_t c) { \
+    rx_##f##_stream_t s; \
+    rx_match_t m; \
+    unsigned h = BASIS, cnt = 0; \
+    size_t base = 0, pushed = 0, sent = 0; \
+    int fin = 0, r; \
+    if (f##_open(&s) != 0) return mix(BASIS, ERRV); \
+    GIVE(f, s); \
+    for (;;) { \
+        r = f##_step(&s, &m); \
+        if (r < 0) break; \
+        if (r == RX_STEP_DONE) break; \
+        if (r == RX_STEP_MATCH) { \
+            h = mix(mix(h, (unsigned)(m.start + base)), (unsigned)(m.end + base)); \
+            cnt++; \
+            continue; \
+        } \
+        size_t keep = (size_t)m.start; \
+        if (fin || f##_rebase(&s, keep) != 0) { r = -100; break; } \
+        base = pushed - keep; \
+        if (sent == len) { \
+            if (f##_finish(&s) != 0) { r = -100; break; } \
+            fin = 1; \
+            continue; \
+        } \
+        size_t n = len - sent < c ? len - sent : c; \
+        int t = f##_push(&s, x + sent, n); \
+        if (t == RX_PUSH_COMPLETE) continue; \
+        if (t < 0) { r = t; break; } \
+        sent += (size_t)t; \
+        pushed += (size_t)t; \
+    } \
+    f##_close(&s); \
+    return r < 0 ? mix(BASIS, ERRV) : mix(h, cnt); \
+}
+DRIVE_FIND(unb_find)
+DRIVE_FIND(mail_find)
+
+static unsigned abc_drive(size_t len, size_t c) {
+    rx_abc_match_stream_t s;
+    rx_match_t m;
+    unsigned ans = NONE;
+    if (abc_match_open(&s) != 0) return ERRV;
+    for (size_t sent = 0; sent < len;) {
+        size_t n = len - sent < c ? len - sent : c;
+        int t = abc_match_push(&s, x + sent, n);
+        if (t == RX_PUSH_COMPLETE) break;
+        if (t < 0) { abc_match_close(&s); return ERRV; }
+        sent += (size_t)t;
+    }
+    if (abc_match_finish(&s) != 0) { abc_match_close(&s); return ERRV; }
+    for (;;) {
+        int r = abc_match_step(&s, &m);
+        if (r == RX_STEP_MATCH) { ans = (unsigned)m.end; continue; }
+        abc_match_close(&s);
+        return r == RX_STEP_DONE ? ans : ERRV;
+    }
+}
+
+static unsigned sx_drive(size_t len, size_t c) {
+    rx_sx_find_stream_t s;
+    rx_set_match_t m;
+    unsigned sum = 0, cnt = 0;
+    size_t base = 0, pushed = 0, sent = 0;
+    int fin = 0, r;
+    if (sx_find_open(&s) != 0) return mix(BASIS, ERRV);
+    GIVE(sx_find, s);
+    for (;;) {
+        r = sx_find_step(&s, &m);
+        if (r < 0) break;
+        if (r == RX_STEP_DONE) break;
+        if (r == RX_STEP_MATCH) {
+            sum += mix(mix(mix(BASIS, (unsigned)m.pattern_id), (unsigned)(m.start + base)), (unsigned)(m.end + base));
+            cnt++;
+            continue;
+        }
+        size_t keep = (size_t)m.start;
+        if (fin || sx_find_rebase(&s, keep) != 0) { r = -100; break; }
+        base = pushed - keep;
+        if (sent == len) {
+            if (sx_find_finish(&s) != 0) { r = -100; break; }
+            fin = 1;
+            continue;
+        }
+        size_t n = len - sent < c ? len - sent : c;
+        int t = sx_find_push(&s, x + sent, n);
+        if (t == RX_PUSH_COMPLETE) continue;
+        if (t < 0) { r = t; break; }
+        sent += (size_t)t;
+        pushed += (size_t)t;
+    }
+    sx_find_close(&s);
+    return r < 0 ? mix(BASIS, ERRV) : mix(sum, cnt);
+}
+
+#define DRIVE_IDS(f, any) \
+static unsigned f##_drive(size_t len, size_t c) { \
+    rx_##f##_stream_t s; \
+    int id; \
+    unsigned sum = 0, cnt = 0, first = NONE; \
+    int complete = 0, r; \
+    if (f##_open(&s) != 0) return ERRV; \
+    for (size_t sent = 0; sent < len && !complete;) { \
+        size_t n = len - sent < c ? len - sent : c; \
+        int t = f##_push(&s, x + sent, n); \
+        if (t == RX_PUSH_COMPLETE) complete = 1; \
+        else if (t < 0) { f##_close(&s); return ERRV; } \
+        else sent += (size_t)t; \
+        while ((r = f##_step(&s, &id)) == RX_STEP_MATCH) { \
+            sum += mix(BASIS, (unsigned)id); cnt++; if (first == NONE) first = (unsigned)id; \
+        } \
+        if (r < 0) { f##_close(&s); return ERRV; } \
+    } \
+    if (f##_finish(&s) != 0) { f##_close(&s); return ERRV; } \
+    while ((r = f##_step(&s, &id)) == RX_STEP_MATCH) { \
+        sum += mix(BASIS, (unsigned)id); cnt++; if (first == NONE) first = (unsigned)id; \
+    } \
+    f##_close(&s); \
+    if (r != RX_STEP_DONE) return ERRV; \
+    if (any) return cnt > 1 ? ERRV : first; \
+    return mix(sum, cnt); \
+}
+DRIVE_IDS(sx_any, 1)
+DRIVE_IDS(sx_all, 0)
+DRIVE_IDS(sx_many, 1)
+DRIVE_IDS(sx_mall, 0)
+
+__attribute__((export_name("line")))
+unsigned line(int k) {
+    int per = (int)(sizeof inputs / sizeof inputs[0]) * 3;
+    int f = k / per, i = (k %% per) / 3;
+    size_t c = chunks[k %% 3], len = build(i);
+    switch (f) {
+    case 0: return unb_find_drive(len, c);
+    case 1: return mail_find_drive(len, c);
+    case 2: return abc_drive(len, c);
+    case 3: return sx_drive(len, c);
+    case 4: return sx_any_drive(len, c);
+    case 5: return sx_all_drive(len, c);
+    case 6: return sx_many_drive(len, c);
+    }
+    return sx_mall_drive(len, c);
+}
+`, streamStubInputsLiteral("{", ", ", "}"))
+	return b.String()
+}
+
+func TestStreamStubs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a program per stub language; skipped in -short")
+	}
+	if _, err := exec.LookPath("wasmtime"); err != nil {
+		t.Skip("wasmtime not on PATH")
+	}
+	merge := wasmMergeForTest(t)
+	if merge == "" {
+		t.Skip("wasm-merge not found")
+	}
+	bin := filepath.Join(t.TempDir(), "regexped")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/qrdl/regexped").CombinedOutput(); err != nil {
+		t.Fatalf("build regexped: %v\n%s", err, out)
+	}
+	ops := streamStubOps()
+	setup := func(t *testing.T, stub string, files map[string]string) string {
+		t.Helper()
+		dir := t.TempDir()
+		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
+			"output: merged.wasm\nstub_file: "+stub+"\nwasm_merge_path: '"+merge+"'\n", 1)
+		for name, body := range files {
+			p := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	compare := func(t *testing.T, got func(k int) uint32) {
+		t.Helper()
+		bad := 0
+		for k, op := range ops {
+			if g := got(k); !func() bool { ok, _ := streamStubCheck(op, g); return ok }() {
+				_, w := streamStubCheck(op, g)
+				t.Errorf("%s input %d chunks of %d: %d, Go's regexp gives %s", op.fn, op.in, op.chnk, g, w)
+				if bad++; bad > 10 {
+					t.Fatal("too many differences")
+				}
+			}
+		}
+	}
+
+	t.Run("rust", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := setup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n",
+			"main.rs":    streamStubRustDriver()})
+		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip1")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "target may not be installed") {
+				t.Skipf("no wasm32-wasip1 target:\n%s", out)
+			}
+			t.Fatalf("cargo build: %v\n%s", err, out)
+		}
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip1/release/drive.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "merged.wasm")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		lines := strings.Fields(string(out))
+		if len(lines) != len(ops) {
+			t.Fatalf("%d results, want %d:\n%s", len(lines), len(ops), out)
+		}
+		compare(t, func(k int) uint32 {
+			v, err := strconv.ParseUint(lines[k], 10, 32)
+			if err != nil {
+				t.Fatalf("driver printed %q", lines[k])
+			}
+			return uint32(v)
+		})
+	})
+
+	parseLines := func(t *testing.T, out []byte) func(k int) uint32 {
+		t.Helper()
+		lines := strings.Fields(string(out))
+		if len(lines) != len(ops) {
+			t.Fatalf("%d results, want %d:\n%s", len(lines), len(ops), out)
+		}
+		return func(k int) uint32 {
+			v, err := strconv.ParseUint(lines[k], 10, 32)
+			if err != nil {
+				t.Fatalf("driver printed %q", lines[k])
+			}
+			return uint32(v)
+		}
+	}
+	t.Run("go", func(t *testing.T) {
+		dir := setup(t, "stubs.go", map[string]string{"go.mod": "module drive\n\ngo 1.26\n", "main.go": streamStubGoDriver()})
+		run(t, dir, []string{"GOOS=wasip1", "GOARCH=wasm"}, "go", "build", "-o", "main.wasm", ".")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "merged.wasm")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		compare(t, parseLines(t, out))
+	})
+	for _, ext := range []string{"js", "ts"} {
+		t.Run(ext, func(t *testing.T) {
+			if _, err := exec.LookPath("node"); err != nil {
+				t.Skip("node not on PATH")
+			}
+			dir := setupStandalone(t, bin, "stubs."+ext, map[string]string{"drive.mjs": streamStubJSDriver()})
+			if ext == "ts" {
+				src, err := os.ReadFile(filepath.Join(dir, "stubs.ts"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				js, err := transpileTS(t, dir, string(src))
+				if err != nil {
+					t.Skip(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "stubs.js"), []byte(js), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeESMPackageJSON(t, dir)
+			cmd := exec.Command("node", "drive.mjs")
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("node: %v\n%s", err, out)
+			}
+			compare(t, parseLines(t, out))
+		})
+	}
+	t.Run("as", func(t *testing.T) {
+		asc, err := exec.LookPath("asc")
+		if err != nil {
+			t.Skip("asc not on PATH")
+		}
+		dir := setup(t, "stubs.ts\nstub_type: as", map[string]string{"main.ts": streamStubASDriver()})
+		run(t, dir, nil, asc, "main.ts", "--runtime", "stub", "--use", "abort=", "-O2", "-o", "main.wasm")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+		compare(t, func(k int) uint32 {
+			cmd := exec.Command("wasmtime", "run", "--invoke", "line", "merged.wasm", strconv.Itoa(k))
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wasmtime --invoke line %d: %v\n%s", k, err, out)
+			}
+			v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+			if err != nil {
+				t.Fatalf("line %d printed %q", k, out)
+			}
+			return uint32(v)
+		})
+	})
+
+	// The component stubs: the same drivers over the stream resources.
+	compSetup := func(t *testing.T, stub string, files map[string]string) string {
+		t.Helper()
+		for _, tool := range []string{"wasm-tools", "wac"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s not on PATH", tool)
+			}
+		}
+		dir := t.TempDir()
+		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
+			"wasm_format: component\noutput: composed.wasm\nstub_file: "+stub+"\n", 1)
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	t.Run("rust component", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := compSetup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
+			"main.rs":    streamStubRustDriver()})
+		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip2")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "target may not be installed") || strings.Contains(string(out), "offline") {
+				t.Skipf("cannot build for wasm32-wasip2 offline:\n%s", out)
+			}
+			t.Fatalf("cargo build: %v\n%s", err, out)
+		}
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip2/release/drive.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "composed.wasm")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		compare(t, parseLines(t, out))
+	})
+	t.Run("c component", func(t *testing.T) {
+		clang := wasiClang(t)
+		if clang == "" {
+			t.Skip("no clang that targets wasm32-wasi")
+		}
+		dir := compSetup(t, "stubs.h", map[string]string{"guest.c": streamStubCDriver(false)})
+		cw, err := os.ReadFile(filepath.Join(dir, "wit", "consumer.wit"))
+		if err != nil {
+			t.Fatalf("generate wrote no consumer world: %v", err)
+		}
+		end := strings.LastIndex(string(cw), "}")
+		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n" + string(cw[end:])
+		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`world (\S+) \{`).FindStringSubmatch(world)
+		if m == nil {
+			t.Fatalf("no world in the consumer WIT:\n%s", world)
+		}
+		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
+			"-DRX_SET_CACHE=0", "-o", "core.wasm", "guest.c", "stubs.c")
+		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
+		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		compare(t, func(k int) uint32 {
+			cmd := exec.Command("wasmtime", "run", "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wasmtime --invoke line(%d): %v\n%s", k, err, out)
+			}
+			v, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
+			if err != nil {
+				t.Fatalf("line %d printed %q", k, out)
+			}
+			return uint32(v)
+		})
+	})
+
+	for _, alloc := range []bool{true, false} {
+		t.Run(fmt.Sprintf("c alloc=%v", alloc), func(t *testing.T) {
+			clang := wasiClang(t)
+			if clang == "" {
+				t.Skip("no clang that targets wasm32-wasi")
+			}
+			files := map[string]string{"guest.c": streamStubCDriver(alloc)}
+			flag := "-DRX_SET_CACHE=0"
+			if alloc {
+				files["inc/stdlib.h"] = "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"
+				flag = "-DRX_SET_CACHE=1"
+			}
+			dir := setup(t, "stubs.h", files)
+			run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
+				flag, "-isystem", "inc", "-o", "guest.wasm", "guest.c", "stubs.c")
+			run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+			compare(t, func(k int) uint32 {
+				cmd := exec.Command("wasmtime", "run", "--invoke", "line", "merged.wasm", strconv.Itoa(k))
+				cmd.Dir = dir
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("wasmtime --invoke line %d: %v\n%s", k, err, out)
+				}
+				v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+				if err != nil {
+					t.Fatalf("line %d printed %q", k, out)
+				}
+				return uint32(v)
+			})
+		})
+	}
+}
+
+// The stream stubs' sources, generated in-process (TestStreamStubs runs the
+// binary): every kind of stream, with and without max_memory, and a stream
+// whose sizes are missing.
+func TestStreamStubSources(t *testing.T) {
+	// A non-streaming pattern and set beside the streams: the generators that
+	// write both kinds must tell them apart.
+	extra := `
+  - name: plain
+    find: plain_find
+    regexps: ['zz+']
+`
+	plain := "patterns:\n  - regexp: 'xy+'\n    find_func: plain_pat\n"
+	ext := map[string]string{"rust": "rs", "c": "h", "go": "go", "js": "js", "ts": "ts", "as": "ts", "wit": "wit"}
+	for _, k := range []struct {
+		st        string
+		component bool
+	}{{"rust", false}, {"c", false}, {"go", false}, {"js", false}, {"ts", false}, {"as", false},
+		{"rust", true}, {"c", true}, {"wit", true}} {
+		for _, mem := range []string{"", "max_memory: 100MB\n"} {
+			if k.component && mem != "" {
+				continue
+			}
+			dir := t.TempDir()
+			p := filepath.Join(dir, "regexped.yaml")
+			text := mem + strings.Replace(streamStubConfig, "patterns:\n", plain, 1) + extra
+			if k.component {
+				text = strings.Replace(text, "output: merged.wasm\n", "wasm_format: component\n", 1)
+			}
+			if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadConfig(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.StubType = k.st
+			out := filepath.Join(dir, "stub."+ext[k.st])
+			if err := CmdGenerateStub(cfg, out); err != nil {
+				t.Fatalf("%s component %v %q: %v", k.st, k.component, mem, err)
+			}
+			src, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if k.st == "c" {
+				c, err := os.ReadFile(strings.TrimSuffix(out, ".h") + ".c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				src = append(src, c...)
+			}
+			names := []string{"abc_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "plain_pat", "plain_find"}
+			if k.st == "wit" {
+				names = []string{"abc-match", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "plain-pat", "plain-find"}
+			}
+			for _, want := range names {
+				if !strings.Contains(string(src), want) {
+					t.Errorf("%s component %v %q: no %s", k.st, k.component, mem, want)
+				}
+			}
+			if counts := map[string]string{"rust": "rx_take", "c": "rx_mem_take_", "go": "rxMemTake", "as": "_rxMemTake"}[k.st]; counts != "" && !k.component {
+				if counted := strings.Contains(string(src), counts); counted != (mem != "") {
+					t.Errorf("%s %q: max_memory counting %v", k.st, mem, counted)
+				}
+			}
+		}
+	}
+	// A stream whose sizes are missing (the compile behind them failed) is an
+	// error naming it, in every language.
+	on := config.StreamingConfig{On: true}
+	for _, st := range []string{"rust", "c", "go", "js", "ts", "as"} {
+		for _, cfg := range []config.BuildConfig{
+			{Patterns: []config.PatternEntry{{Regexp: `(`, FindFunc: "f", Streaming: on}}},
+			{Patterns: []config.PatternEntry{{Regexp: `(`, MatchFunc: "m", Streaming: on}}},
+			{Sets: []config.SetConfig{{Name: "s", Find: "sf", ScanAll: "sa", Regexps: []string{`(`}, Streaming: on}}},
+		} {
+			cfg.StubType, cfg.ImportModule, cfg.WasmFile = st, "im", "im.wasm"
+			out := filepath.Join(t.TempDir(), "stub."+ext[st])
+			if err := CmdGenerateStub(cfg, out); err == nil || !strings.Contains(err.Error(), "no stream sizes") ||
+				!strings.Contains(err.Error(), "missing closing )") {
+				t.Errorf("%s %+v: %v", st, cfg, err)
+			}
+			// The generators' own nets, under the check above: an error, or —
+			// where a set's part cannot return one — the message in the stub.
+			err := generateStub(cfg, st, out)
+			if len(cfg.Sets) > 0 && (st == "rust" || st == "go") {
+				if src, rerr := os.ReadFile(out); err != nil || rerr != nil || !strings.Contains(string(src), "no stream sizes") {
+					t.Errorf("%s set: %v %v", st, err, rerr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "no stream sizes") {
+				t.Errorf("%s %+v unchecked: %v", st, cfg, err)
+			}
+		}
+	}
+}
+
+// streamStubGoDriver drives every stream of streamStubConfig through the Go
+// stub and prints one answer per operation, in streamStubOps' order.
+func streamStubGoDriver() string {
+	return `package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+const basis = uint32(2166136261)
+const none = uint32(0xFFFFFFFF)
+const errv = uint32(0xFFFFFFFE)
+
+func mix(h, x uint32) uint32 { return (h ^ x) * 16777619 }
+
+var inputs = []struct {
+	p string
+	n int
+}{` + streamStubInputsLiteral("{", ", ", "}") + `}
+var chunks = []int{1, 7, 4096}
+
+type findStream[M any] interface {
+	Push([]byte) (uint, bool, error)
+	Step() (Step[M], error)
+	Finish() error
+	Rebase(uint) error
+	Close()
+}
+
+func driveFind[M any](s findStream[M], err error, x []byte, c int, key func(M) (uint32, uint, uint), set bool) uint32 {
+	if err != nil {
+		return mix(basis, errv)
+	}
+	defer s.Close()
+	h, sum, cnt := basis, uint32(0), uint32(0)
+	var base, pushed, sent uint
+	fin := false
+	for {
+		st, err := s.Step()
+		if err != nil {
+			return mix(basis, errv)
+		}
+		switch st.Kind {
+		case StepMatch:
+			id, a, b := key(st.Match)
+			if set {
+				sum += mix(mix(mix(basis, id), uint32(a+base)), uint32(b+base))
+			} else {
+				h = mix(mix(h, uint32(a+base)), uint32(b+base))
+			}
+			cnt++
+			continue
+		case StepDone:
+			if set {
+				return mix(sum, cnt)
+			}
+			return mix(h, cnt)
+		}
+		if fin || s.Rebase(st.Keep) != nil {
+			return mix(basis, errv)
+		}
+		base = pushed - st.Keep
+		if sent == uint(len(x)) {
+			if s.Finish() != nil {
+				return mix(basis, errv)
+			}
+			fin = true
+			continue
+		}
+		end := min(sent+uint(c), uint(len(x)))
+		n, _, err := s.Push(x[sent:end])
+		if err != nil {
+			return mix(basis, errv)
+		}
+		sent += n
+		pushed += n
+	}
+}
+
+type idStream interface {
+	Push([]byte) (uint, bool, error)
+	Step() (Step[int], error)
+	Finish() error
+	Close()
+}
+
+func driveIDs(s idStream, err error, x []byte, c int, any bool) uint32 {
+	if err != nil {
+		return errv
+	}
+	defer s.Close()
+	var ids []uint32
+	take := func() bool {
+		for {
+			st, err := s.Step()
+			if err != nil {
+				return false
+			}
+			if st.Kind != StepMatch {
+				return true
+			}
+			ids = append(ids, uint32(st.Match))
+		}
+	}
+	for sent := 0; sent < len(x); {
+		n, complete, err := s.Push(x[sent:min(sent+c, len(x))])
+		if err != nil || !take() {
+			return errv
+		}
+		if complete {
+			break
+		}
+		sent += int(n)
+	}
+	if s.Finish() != nil || !take() {
+		return errv
+	}
+	if any {
+		switch len(ids) {
+		case 0:
+			return none
+		case 1:
+			return ids[0]
+		}
+		return errv
+	}
+	sum := uint32(0)
+	for _, id := range ids {
+		sum += mix(basis, id)
+	}
+	return mix(sum, uint32(len(ids)))
+}
+
+func abc(x []byte, c int) uint32 {
+	s, err := abc_match()
+	if err != nil {
+		return errv
+	}
+	defer s.Close()
+	for sent := 0; sent < len(x); {
+		n, complete, err := s.Push(x[sent:min(sent+c, len(x))])
+		if err != nil {
+			return errv
+		}
+		if complete {
+			break
+		}
+		sent += int(n)
+	}
+	if s.Finish() != nil {
+		return errv
+	}
+	ans := none
+	for {
+		st, err := s.Step()
+		if err != nil {
+			return errv
+		}
+		if st.Kind == StepMatch {
+			ans = uint32(st.Match)
+			continue
+		}
+		return ans
+	}
+}
+
+func span(m StreamSpan) (uint32, uint, uint) { return 0, m.Start, m.End }
+func setm(m SetMatch) (uint32, uint, uint)   { return uint32(m.PatternID), m.Start, m.End }
+
+func main() {
+	fs := []func([]byte, int) uint32{
+		func(x []byte, c int) uint32 { s, err := unb_find(); return driveFind[StreamSpan](s, err, x, c, span, false) },
+		func(x []byte, c int) uint32 { s, err := mail_find(); return driveFind[StreamSpan](s, err, x, c, span, false) },
+		abc,
+		func(x []byte, c int) uint32 { s, err := sx_find(); return driveFind[SetMatch](s, err, x, c, setm, true) },
+		func(x []byte, c int) uint32 { s, err := sx_any(); return driveIDs(s, err, x, c, true) },
+		func(x []byte, c int) uint32 { s, err := sx_all(); return driveIDs(s, err, x, c, false) },
+		func(x []byte, c int) uint32 { s, err := sx_many(); return driveIDs(s, err, x, c, true) },
+		func(x []byte, c int) uint32 { s, err := sx_mall(); return driveIDs(s, err, x, c, false) },
+	}
+	for _, f := range fs {
+		for _, in := range inputs {
+			x := []byte(strings.Repeat(in.p, in.n))
+			for _, c := range chunks {
+				fmt.Println(f(x, c))
+			}
+		}
+	}
+}
+`
+}
+
+// streamStubJSDriver drives every stream through the JS stub (TS too, once
+// transpiled): strings for the find streams, bytes for the rest.
+func streamStubJSDriver() string {
+	return `import { readFileSync } from 'node:fs';
+import * as rx from './stubs.js';
+await rx.init(readFileSync('rx.wasm'));
+const basis = 2166136261, none = 0xFFFFFFFF, errv = 0xFFFFFFFE;
+const mix = (h, x) => Math.imul((h ^ x) >>> 0, 16777619) >>> 0;
+const inputs = [` + streamStubInputsLiteral("[", ", ", "]") + `];
+const chunks = [1, 7, 4096];
+function driveFind(open, x, c, set) {
+    let s;
+    try { s = open(); } catch { return mix(basis, errv); }
+    let h = basis, sum = 0, cnt = 0, base = 0, pushed = 0, sent = 0, fin = false;
+    try {
+        for (;;) {
+            const st = s.step();
+            if (st.kind === rx.STEP_MATCH) {
+                if (set) sum = (sum + mix(mix(mix(basis, st.id), st.start + base), st.end + base)) >>> 0;
+                else h = mix(mix(h, st.start + base), st.end + base);
+                cnt++;
+                continue;
+            }
+            if (st.kind === rx.STEP_DONE) return set ? mix(sum, cnt) : mix(h, cnt);
+            if (fin) return mix(basis, errv);
+            s.rebase(st.keep);
+            base = pushed - st.keep;
+            if (sent === x.length) { s.finish(); fin = true; continue; }
+            const n = s.push(x.slice(sent, Math.min(sent + c, x.length)));
+            if (n !== rx.PUSH_COMPLETE) { sent += n; pushed += n; }
+        }
+    } catch { return mix(basis, errv); } finally { s.close(); }
+}
+function driveIDs(open, x, c, any) {
+    const s = open(), ids = [];
+    try {
+        const take = () => { for (let st = s.step(); st.kind === rx.STEP_MATCH; st = s.step()) ids.push(st.id ?? st.end); };
+        const b = new TextEncoder().encode(x);
+        for (let sent = 0; sent < b.length;) {
+            const n = s.push(b.subarray(sent, Math.min(sent + c, b.length)));
+            take();
+            if (n === rx.PUSH_COMPLETE) break;
+            sent += n;
+        }
+        s.finish();
+        take();
+    } catch { return errv; } finally { s.close(); }
+    if (any) return ids.length === 0 ? none : ids.length === 1 ? ids[0] : errv;
+    let sum = 0;
+    for (const id of ids) sum = (sum + mix(basis, id)) >>> 0;
+    return mix(sum, ids.length);
+}
+function abc(x, c) {
+    const r = driveIDs(rx.abc_match, x, c, true);
+    return r;
+}
+const fs = [
+    (x, c) => driveFind(rx.unb_find, x, c, false),
+    (x, c) => driveFind(rx.mail_find, x, c, false),
+    abc,
+    (x, c) => driveFind(rx.sx_find, x, c, true),
+    (x, c) => driveIDs(rx.sx_any, x, c, true),
+    (x, c) => driveIDs(rx.sx_all, x, c, false),
+    (x, c) => driveIDs(rx.sx_many, x, c, true),
+    (x, c) => driveIDs(rx.sx_mall, x, c, false),
+];
+const out = [];
+for (const f of fs) for (const [p, n] of inputs) for (const c of chunks) out.push(f(p.repeat(n), c));
+console.log(out.join('\n'));
+`
+}
+
+// streamStubASDriver: line(k) answers operation k through the AS stub.
+func streamStubASDriver() string {
+	return `import { unb_find, mail_find, abc_match, sx_find, sx_any, sx_all, sx_many, sx_mall,
+  STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE } from "./stubs";
+
+const BASIS: u32 = 2166136261;
+const NONE: u32 = 0xFFFFFFFF;
+const ERRV: u32 = 0xFFFFFFFE;
+function mix(h: u32, x: u32): u32 { return (h ^ x) * 16777619; }
+const P: string[] = [` + func() string {
+		var ps []string
+		for _, in := range streamStubInputs {
+			ps = append(ps, strconv.Quote(in.piece))
+		}
+		return strings.Join(ps, ", ")
+	}() + `];
+` + "const N: i32[] = [" + func() string {
+		var ns []string
+		for _, in := range streamStubInputs {
+			ns = append(ns, strconv.Itoa(in.n))
+		}
+		return strings.Join(ns, ", ")
+	}() + `];
+const CH: i32[] = [1, 7, 4096];
+
+function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, b); }
+
+// One generic drive per stream kind: AS has no interfaces over generated
+// classes, so a macro-like copy per class.
+` + func() string {
+		var b strings.Builder
+		for _, f := range []string{"unb_find", "mail_find", "sx_find"} {
+			set := f == "sx_find"
+			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
+  const s = %[1]s();
+  if (s == null) return mix(BASIS, ERRV);
+  let h = BASIS, sum: u32 = 0, cnt: u32 = 0, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
+  while (true) {
+    const st = s.step();
+    if (st.kind == STEP_MATCH) {
+      if (%[2]v) sum += mix(mix(mix(BASIS, <u32>st.id), st.start + base), st.end + base);
+      else h = mix(mix(h, st.start + base), st.end + base);
+      cnt++;
+      continue;
+    }
+    if (st.kind == STEP_DONE) break;
+    if (st.kind != STEP_NEED_INPUT || fin || s.rebase(st.keep) != 0) { bad = true; break; }
+    base = pushed - st.keep;
+    if (sent == x.byteLength) {
+      if (s.finish() != 0) { bad = true; break; }
+      fin = true;
+      continue;
+    }
+    const e = min(sent + c, x.byteLength);
+    const n = s.push(slice(x, sent, e));
+    if (n == PUSH_COMPLETE) continue;
+    if (n < 0) { bad = true; break; }
+    sent += n;
+    pushed += <u32>n;
+  }
+  s.close();
+  if (bad) return mix(BASIS, ERRV);
+  return %[2]v ? mix(sum, cnt) : mix(h, cnt);
+}
+
+`, f, set)
+		}
+		for _, x := range [][2]string{{"abc_match", "true"}, {"sx_any", "true"}, {"sx_all", "false"}, {"sx_many", "true"}, {"sx_mall", "false"}} {
+			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
+  const s = %[1]s();
+  if (s == null) return ERRV;
+  const ids = new Array<u32>();
+  let bad = false;
+  for (let sent = 0; sent < x.byteLength;) {
+    const n = s.push(slice(x, sent, min(sent + c, x.byteLength)));
+    for (let st = s.step(); st.kind == STEP_MATCH; st = s.step()) ids.push(%[3]s);
+    if (n == PUSH_COMPLETE) break;
+    if (n < 0) { bad = true; break; }
+    sent += n;
+  }
+  if (!bad && s.finish() != 0) bad = true;
+  for (let st = s.step(); st.kind == STEP_MATCH; st = s.step()) ids.push(%[3]s);
+  s.close();
+  if (bad) return ERRV;
+  if (%[2]s) return ids.length == 0 ? NONE : ids.length == 1 ? ids[0] : ERRV;
+  let sum: u32 = 0;
+  for (let i = 0; i < ids.length; i++) sum += mix(BASIS, ids[i]);
+  return mix(sum, <u32>ids.length);
+}
+
+`, x[0], x[1], map[bool]string{true: "st.end", false: "<u32>st.id"}[x[0] == "abc_match"])
+		}
+		return b.String()
+	}() + `export function line(k: i32): u32 {
+  const per = P.length * 3;
+  const f = k / per, i = (k % per) / 3;
+  const c = CH[k % 3];
+  const x = String.UTF8.encode(P[i].repeat(N[i]));
+  switch (f) {
+    case 0: return drive_unb_find(x, c);
+    case 1: return drive_mail_find(x, c);
+    case 2: return drive_abc_match(x, c);
+    case 3: return drive_sx_find(x, c);
+    case 4: return drive_sx_any(x, c);
+    case 5: return drive_sx_all(x, c);
+    case 6: return drive_sx_many(x, c);
+  }
+  return drive_sx_mall(x, c);
+}
+`
+}
+
+// setupStandalone writes streamStubConfig as a STANDALONE build (no output:,
+// for JS/TS) with stub, and files, then compiles and generates.
+func setupStandalone(t *testing.T, bin, stub string, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n", "stub_file: "+stub+"\n", 1)
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+	run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+	return dir
+}
+
+// The memory cases of the stream stubs, per language, under max_memory: two
+// streams driven at once (the first one's input buffer growing while the
+// second is open; in Rust the stream values MOVED between calls), max_memory
+// reached at open (opens until out of memory, then all closed and a new one
+// opened), and reached while the input buffer and notes grow (in push —
+// retryable, the stream still answers — or in step — the stream dead). Each
+// driver prints six numbers: the two streams' hashes, the open check, where
+// the growth ran out (1 push, 2 step), the after-the-error check, and one
+// per-language check (C: a too-small caller buffer refused; Go: the count
+// back where it started; JS/TS: a string cut inside a 4-byte character, the
+// hash of its matches; else 1).
+const streamMemConfig = `import_module: rx
+wasm_file: rx.wasm
+output: merged.wasm
+max_memory: 4MiB
+patterns:
+  - regexp: 'a\w*z|a'
+    find_func: unb_find
+    streaming: {unbounded_buffer: 64MiB}
+`
+
+var streamMemX1 = strings.Repeat("a", 20000) + "z b"
+var streamMemX2 = strings.Repeat("x aaz aa q", 50)
+
+const streamMemCut = "xa\U0001F600az"
+
+func streamMemWant(x string) uint32 {
+	h := diffBasis
+	ms := regexp.MustCompile(`a\w*z|a`).FindAllStringIndex(x, -1)
+	for _, m := range ms {
+		h = diffMix(diffMix(h, uint32(m[0])), uint32(m[1]))
+	}
+	return diffMix(h, uint32(len(ms)))
+}
+
+func streamMemRustDriver() string {
+	return `include!("stubs.rs");
+use rx::*;
+const BASIS: u32 = 2166136261;
+fn mix(h: u32, x: u32) -> u32 { (h ^ x).wrapping_mul(16777619) }
+
+struct Drive { x: Vec<u8>, h: u32, cnt: u32, base: usize, pushed: usize, sent: usize, fin: bool, done: bool, bad: bool }
+
+// Steps until one push (or the end).
+fn round(s: &mut UnbFindStream, d: &mut Drive) {
+    while !d.done && !d.bad {
+        match s.step() {
+            Err(_) => d.bad = true,
+            Ok(Step::Match((a, b))) => {
+                d.h = mix(mix(d.h, (a + d.base) as u32), (b + d.base) as u32);
+                d.cnt += 1;
+            }
+            Ok(Step::Done) => d.done = true,
+            Ok(Step::NeedInput(keep)) => {
+                if d.fin || s.rebase(keep).is_err() {
+                    d.bad = true;
+                    break;
+                }
+                d.base = d.pushed - keep;
+                if d.sent == d.x.len() {
+                    if s.finish().is_err() {
+                        d.bad = true;
+                    }
+                    d.fin = true;
+                    continue;
+                }
+                let end = (d.sent + 7).min(d.x.len());
+                match s.push(&d.x[d.sent..end]) {
+                    Ok(Pushed::Taken(n)) => {
+                        d.sent += n;
+                        d.pushed += n;
+                    }
+                    Ok(Pushed::Complete) => {}
+                    Err(_) => d.bad = true,
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut x1 = vec![b'a'; 20000];
+    x1.extend_from_slice(b"z b");
+    let mk = |x: Vec<u8>| Drive { x, h: BASIS, cnt: 0, base: 0, pushed: 0, sent: 0, fin: false, done: false, bad: false };
+    let mut ds = [mk(x1), mk(b"x aaz aa q".repeat(50))];
+    let mut ss = vec![unb_find().unwrap(), unb_find().unwrap()];
+    while !(ds[0].done || ds[0].bad) || !(ds[1].done || ds[1].bad) {
+        // Moved between calls: out of the Vec and back, in the other order.
+        let b = ss.pop().unwrap();
+        let mut a = ss.pop().unwrap();
+        let mut b = Box::new(b);
+        round(&mut a, &mut ds[0]);
+        round(&mut b, &mut ds[1]);
+        ss.push(a);
+        ss.push(*b);
+    }
+    drop(ss);
+    for d in &ds {
+        println!("{}", if d.bad { 0 } else { mix(d.h, d.cnt) });
+    }
+    let mut open = Vec::new();
+    let mut oom = false;
+    while open.len() < 1_000_000 {
+        match unb_find() {
+            Ok(s) => open.push(s),
+            Err(Error::OutOfMemory) => {
+                oom = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let n = open.len();
+    drop(open);
+    println!("{}", (oom && n > 0 && unb_find().is_ok()) as u32);
+    let mut s = unb_find().unwrap();
+    let chunk = vec![b'a'; 65536];
+    let (mut at, mut after) = (0u32, 0u32);
+    'grow: for _ in 0..2000 {
+        match s.push(&chunk) {
+            Err(Error::OutOfMemory) => {
+                at = 1;
+                after = matches!(s.step(), Ok(Step::NeedInput(_))) as u32;
+                break;
+            }
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        loop {
+            match s.step() {
+                Ok(Step::Match(_)) => {}
+                Ok(_) => break,
+                Err(Error::OutOfMemory) => {
+                    at = 2;
+                    after = matches!(s.step(), Err(Error::OutOfMemory)) as u32;
+                    break 'grow;
+                }
+                Err(_) => break 'grow,
+            }
+        }
+    }
+    println!("{}", at);
+    println!("{}", after);
+    println!("1");
+}
+`
+}
+
+func streamMemGoDriver() string {
+	return `package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+const basis = uint32(2166136261)
+
+func mix(h, x uint32) uint32 { return (h ^ x) * 16777619 }
+
+type drive struct {
+	x                   []byte
+	h, cnt              uint32
+	base, pushed, sent  uint
+	fin, done, bad      bool
+}
+
+func round(s *unb_findStream, d *drive) {
+	for !d.done && !d.bad {
+		st, err := s.Step()
+		if err != nil {
+			d.bad = true
+			return
+		}
+		switch st.Kind {
+		case StepMatch:
+			d.h = mix(mix(d.h, uint32(st.Match.Start+d.base)), uint32(st.Match.End+d.base))
+			d.cnt++
+			continue
+		case StepDone:
+			d.done = true
+			return
+		}
+		if d.fin || s.Rebase(st.Keep) != nil {
+			d.bad = true
+			return
+		}
+		d.base = d.pushed - st.Keep
+		if d.sent == uint(len(d.x)) {
+			if s.Finish() != nil {
+				d.bad = true
+			}
+			d.fin = true
+			continue
+		}
+		n, _, err := s.Push(d.x[d.sent:min(d.sent+7, uint(len(d.x)))])
+		if err != nil {
+			d.bad = true
+		}
+		d.sent += n
+		d.pushed += n
+		return
+	}
+}
+
+func main() {
+	start := rxMemHeld
+	ds := []*drive{{x: []byte(strings.Repeat("a", 20000) + "z b"), h: basis}, {x: []byte(strings.Repeat("x aaz aa q", 50)), h: basis}}
+	s1, _ := unb_find()
+	s2, _ := unb_find()
+	for !(ds[0].done || ds[0].bad) || !(ds[1].done || ds[1].bad) {
+		round(s1, ds[0])
+		round(s2, ds[1])
+	}
+	s1.Close()
+	s2.Close()
+	for _, d := range ds {
+		if d.bad {
+			fmt.Println(0)
+		} else {
+			fmt.Println(mix(d.h, d.cnt))
+		}
+	}
+	var open []*unb_findStream
+	oom := false
+	for len(open) < 1000000 {
+		s, err := unb_find()
+		if err != nil {
+			oom = errors.Is(err, ErrOutOfMemory)
+			break
+		}
+		open = append(open, s)
+	}
+	n := len(open)
+	for _, s := range open {
+		s.Close()
+	}
+	s, err := unb_find()
+	ok := oom && n > 0 && err == nil
+	fmt.Println(map[bool]int{true: 1, false: 0}[ok])
+	chunk := []byte(strings.Repeat("a", 65536))
+	at, after := 0, 0
+grow:
+	for range 2000 {
+		if _, _, err := s.Push(chunk); err != nil {
+			if errors.Is(err, ErrOutOfMemory) {
+				at = 1
+				if st, err := s.Step(); err == nil && st.Kind != StepMatch && st.Kind != StepDone {
+					after = 1
+				}
+			}
+			break
+		}
+		for {
+			st, err := s.Step()
+			if err != nil {
+				if errors.Is(err, ErrOutOfMemory) {
+					at = 2
+					if _, err := s.Step(); errors.Is(err, ErrOutOfMemory) {
+						after = 1
+					}
+				}
+				break grow
+			}
+			if st.Kind != StepMatch {
+				break
+			}
+		}
+	}
+	s.Close()
+	fmt.Println(at)
+	fmt.Println(after)
+	fmt.Println(map[bool]int{true: 1, false: 0}[rxMemHeld == start])
+}
+`
+}
+
+func streamMemCDriver() string {
+	return `#include "stubs.h"
+void *memset(void *d, int c, size_t n) {
+    volatile unsigned char *p = d;
+    while (n--) {
+        *p++ = (unsigned char)c;
+    }
+    return d;
+}
+void *memcpy(void *d, const void *src, size_t n) {
+    volatile unsigned char *p = d;
+    const unsigned char *q = src;
+    while (n--) {
+        *p++ = *q++;
+    }
+    return d;
+}
+static unsigned char arena[48 << 20];
+static size_t top;
+void *malloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (top + n + 16 > sizeof arena) return 0;
+    unsigned char *p = arena + top + 16;
+    *(size_t *)(p - 16) = n;
+    top += n + 16;
+    return p;
+}
+void *realloc(void *old, size_t n) {
+    unsigned char *p = malloc(n);
+    if (!p || !old) return p;
+    size_t had = *(size_t *)((unsigned char *)old - 16);
+    for (size_t k = 0; k < had && k < n; k++) p[k] = ((unsigned char *)old)[k];
+    return p;
+}
+void free(void *p) { (void)p; }
+
+static unsigned mix(unsigned h, unsigned x) { return (h ^ x) * 16777619u; }
+
+typedef struct {
+    const unsigned char *x;
+    size_t len, base, pushed, sent;
+    unsigned h, cnt;
+    int fin, done, bad;
+} drive_t;
+
+static void round_(rx_unb_find_stream_t *s, drive_t *d) {
+    while (!d->done && !d->bad) {
+        rx_match_t m;
+        int r = unb_find_step(s, &m);
+        if (r == RX_STEP_MATCH) {
+            d->h = mix(mix(d->h, (unsigned)(m.start + d->base)), (unsigned)(m.end + d->base));
+            d->cnt++;
+            continue;
+        }
+        if (r == RX_STEP_DONE) {
+            d->done = 1;
+            return;
+        }
+        if (r != RX_STEP_NEED_INPUT || d->fin || unb_find_rebase(s, (size_t)m.start) != 0) {
+            d->bad = 1;
+            return;
+        }
+        d->base = d->pushed - (size_t)m.start;
+        if (d->sent == d->len) {
+            if (unb_find_finish(s) != 0) d->bad = 1;
+            d->fin = 1;
+            continue;
+        }
+        size_t e = d->sent + 7 < d->len ? d->sent + 7 : d->len;
+        int n = unb_find_push(s, d->x + d->sent, e - d->sent);
+        if (n < 0 && n != RX_PUSH_COMPLETE) {
+            d->bad = 1;
+            return;
+        }
+        if (n > 0) {
+            d->sent += (size_t)n;
+            d->pushed += (size_t)n;
+        }
+        return;
+    }
+}
+
+static unsigned char x1[20003], x2[500], chunk[65536];
+static rx_unb_find_stream_t ss[2];
+static rx_unb_find_stream_t many[100000];
+
+__attribute__((export_name("line")))
+unsigned line(int k) {
+    if (k <= 1) {
+        for (int i = 0; i < 20000; i++) x1[i] = 'a';
+        x1[20000] = 'z';
+        x1[20001] = ' ';
+        x1[20002] = 'b';
+        for (int i = 0; i < 500; i++) x2[i] = "x aaz aa q"[i % 10];
+        drive_t ds[2] = {{x1, sizeof x1, 0, 0, 0, 2166136261u, 0, 0, 0, 0}, {x2, sizeof x2, 0, 0, 0, 2166136261u, 0, 0, 0, 0}};
+        unb_find_open(&ss[0]);
+        unb_find_open(&ss[1]);
+        while (!(ds[0].done || ds[0].bad) || !(ds[1].done || ds[1].bad)) {
+            round_(&ss[0], &ds[0]);
+            round_(&ss[1], &ds[1]);
+        }
+        unb_find_close(&ss[0]);
+        unb_find_close(&ss[1]);
+        return ds[k].bad ? 0 : mix(ds[k].h, ds[k].cnt);
+    }
+    if (k == 2) {
+        int n = 0, r = 0;
+        while (n < 100000 && (r = unb_find_open(&many[n])) == 0) n++;
+        for (int i = 0; i < n; i++) unb_find_close(&many[i]);
+        int again = unb_find_open(&many[0]);
+        return r == RX_ERR_OUT_OF_MEMORY && n > 0 && again == 0;
+    }
+    if (k == 3 || k == 4) {
+        rx_unb_find_stream_t *s = &ss[0];
+        unb_find_open(s);
+        for (int i = 0; i < 65536; i++) chunk[i] = 'a';
+        unsigned at = 0, after = 0;
+        for (int round = 0; round < 2000 && !at; round++) {
+            int n = unb_find_push(s, chunk, sizeof chunk);
+            rx_match_t m;
+            if (n == RX_ERR_OUT_OF_MEMORY) {
+                at = 1;
+                after = unb_find_step(s, &m) == RX_STEP_NEED_INPUT;
+                break;
+            }
+            if (n < 0) break;
+            for (;;) {
+                int r = unb_find_step(s, &m);
+                if (r == RX_STEP_MATCH) continue;
+                if (r == RX_ERR_OUT_OF_MEMORY) {
+                    at = 2;
+                    after = unb_find_step(s, &m) == RX_ERR_OUT_OF_MEMORY;
+                }
+                if (r < 0) round = 2000;
+                break;
+            }
+        }
+        unb_find_close(s);
+        return k == 3 ? at : after;
+    }
+    rx_unb_find_stream_t s;
+    unb_find_open(&s);
+    int r = unb_find_set_input(&s, chunk, unb_find_input_min() - 1);
+    unb_find_close(&s);
+    return r == RX_ERR_RANGE && unb_find_input_min() > 0;
+}
+`
+}
+
+func streamMemJSDriver() string {
+	return `import { readFileSync } from 'node:fs';
+import * as rx from './stubs.js';
+await rx.init(readFileSync('rx.wasm'));
+const basis = 2166136261;
+const mix = (h, x) => Math.imul((h ^ x) >>> 0, 16777619) >>> 0;
+function mk(x) { return { x, h: basis, cnt: 0, base: 0, pushed: 0, sent: 0, fin: false, done: false, bad: false }; }
+// Bytes, so positions and the keep count are in bytes.
+function round(s, d) {
+    try {
+        while (!d.done && !d.bad) {
+            const st = s.step();
+            if (st.kind === rx.STEP_MATCH) { d.h = mix(mix(d.h, st.start + d.base), st.end + d.base); d.cnt++; continue; }
+            if (st.kind === rx.STEP_DONE) { d.done = true; return; }
+            if (d.fin) { d.bad = true; return; }
+            s.rebase(st.keep);
+            d.base = d.pushed - st.keep;
+            if (d.sent === d.x.length) { s.finish(); d.fin = true; continue; }
+            const n = s.push(d.x.subarray(d.sent, Math.min(d.sent + 7, d.x.length)));
+            if (n !== rx.PUSH_COMPLETE) { d.sent += n; d.pushed += n; }
+            return;
+        }
+    } catch { d.bad = true; }
+}
+const enc = new TextEncoder();
+const out = [];
+{
+    const ds = [mk(enc.encode('a'.repeat(20000) + 'z b')), mk(enc.encode('x aaz aa q'.repeat(50)))];
+    const s1 = rx.unb_find(), s2 = rx.unb_find();
+    while (!(ds[0].done || ds[0].bad) || !(ds[1].done || ds[1].bad)) { round(s1, ds[0]); round(s2, ds[1]); }
+    s1.close(); s2.close();
+    for (const d of ds) out.push(d.bad ? 0 : mix(d.h, d.cnt));
+}
+{
+    const open = [];
+    let oom = false;
+    while (open.length < 1000000) {
+        try { open.push(rx.unb_find()); } catch (e) { oom = /memory/.test(String(e.message)); break; }
+    }
+    const n = open.length;
+    for (let i = n - 1; i >= 0; i--) open[i].close();
+    let again = false;
+    try { rx.unb_find().close(); again = true; } catch {}
+    out.push(oom && n > 0 && again ? 1 : 0);
+}
+{
+    const s = rx.unb_find(), chunk = new Uint8Array(65536).fill(97);
+    let at = 0, after = 0;
+    grow: for (let r = 0; r < 2000; r++) {
+        try { s.push(chunk); } catch (e) {
+            if (/memory/.test(String(e.message))) {
+                at = 1;
+                try { after = s.step().kind === rx.STEP_NEED_INPUT ? 1 : 0; } catch {}
+            }
+            break;
+        }
+        for (;;) {
+            let st;
+            try { st = s.step(); } catch (e) {
+                if (/memory/.test(String(e.message))) {
+                    at = 2;
+                    try { s.step(); } catch (e2) { after = /memory/.test(String(e2.message)) ? 1 : 0; }
+                }
+                break grow;
+            }
+            if (st.kind !== rx.STEP_MATCH) break;
+        }
+    }
+    s.close();
+    out.push(at, after);
+}
+{
+    // A string cut inside a 4-byte character: push takes the units before it,
+    // and the character goes whole with the next string. No rebase: positions
+    // from the stream's start.
+    const s = rx.unb_find();
+    let h = basis, cnt = 0, carry = '', first = -1, ok = true;
+    const pieces = ['xa\uD83D', '\uDE00az'];
+    let p = 0, fin = false;
+    for (;;) {
+        const st = s.step();
+        if (st.kind === rx.STEP_MATCH) { h = mix(mix(h, st.start), st.end); cnt++; continue; }
+        if (st.kind === rx.STEP_DONE) break;
+        if (p === pieces.length) { if (fin) { ok = false; break; } s.finish(); fin = true; continue; }
+        const str = carry + pieces[p++];
+        const n = s.push(str);
+        if (first < 0) first = n;
+        carry = str.substring(n);
+    }
+    s.close();
+    out.push(ok && first === 2 && carry === '' ? mix(h, cnt) : 0);
+}
+console.log(out.join('\n'));
+`
+}
+
+func streamMemASDriver() string {
+	return `import { unb_find, unb_findStream, STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE, RX_ERR_OUT_OF_MEMORY } from "./stubs";
+
+const BASIS: u32 = 2166136261;
+function mix(h: u32, x: u32): u32 { return (h ^ x) * 16777619; }
+
+class Drive {
+  h: u32 = BASIS; cnt: u32 = 0; base: u32 = 0; pushed: u32 = 0; sent: i32 = 0;
+  fin: bool = false; done: bool = false; bad: bool = false;
+  constructor(public x: ArrayBuffer) {}
+}
+
+function round(s: unb_findStream, d: Drive): void {
+  while (!d.done && !d.bad) {
+    const st = s.step();
+    if (st.kind == STEP_MATCH) { d.h = mix(mix(d.h, st.start + d.base), st.end + d.base); d.cnt++; continue; }
+    if (st.kind == STEP_DONE) { d.done = true; return; }
+    if (st.kind != STEP_NEED_INPUT || d.fin || s.rebase(st.keep) != 0) { d.bad = true; return; }
+    d.base = d.pushed - st.keep;
+    if (d.sent == d.x.byteLength) { if (s.finish() != 0) d.bad = true; d.fin = true; continue; }
+    const n = s.push(d.x.slice(d.sent, min(d.sent + 7, d.x.byteLength)));
+    if (n == PUSH_COMPLETE) return;
+    if (n < 0) { d.bad = true; return; }
+    d.sent += n;
+    d.pushed += <u32>n;
+    return;
+  }
+}
+
+export function line(k: i32): u32 {
+  if (k <= 1) {
+    const ds = [new Drive(String.UTF8.encode("a".repeat(20000) + "z b")), new Drive(String.UTF8.encode("x aaz aa q".repeat(50)))];
+    const s1 = unb_find()!, s2 = unb_find()!;
+    while (!(ds[0].done || ds[0].bad) || !(ds[1].done || ds[1].bad)) { round(s1, ds[0]); round(s2, ds[1]); }
+    s1.close(); s2.close();
+    return ds[k].bad ? 0 : mix(ds[k].h, ds[k].cnt);
+  }
+  if (k == 2) {
+    const open = new Array<unb_findStream>();
+    let oom = false;
+    while (open.length < 1000000) {
+      const s = unb_find();
+      if (s == null) { oom = true; break; }
+      open.push(s);
+    }
+    const n = open.length;
+    for (let i = 0; i < n; i++) open[i].close();
+    const again = unb_find();
+    return oom && n > 0 && again != null ? 1 : 0;
+  }
+  if (k == 3 || k == 4) {
+    const s = unb_find()!;
+    const chunk = String.UTF8.encode("a".repeat(65536));
+    let at: u32 = 0, after: u32 = 0;
+    for (let r = 0; r < 2000 && at == 0; r++) {
+      const n = s.push(chunk);
+      if (n == RX_ERR_OUT_OF_MEMORY) { at = 1; after = s.step().kind == STEP_NEED_INPUT ? 1 : 0; break; }
+      if (n < 0) break;
+      let stop = false;
+      while (true) {
+        const st = s.step();
+        if (st.kind == STEP_MATCH) continue;
+        if (st.kind == RX_ERR_OUT_OF_MEMORY) { at = 2; after = s.step().kind == RX_ERR_OUT_OF_MEMORY ? 1 : 0; }
+        if (st.kind < 0) stop = true;
+        break;
+      }
+      if (stop) break;
+    }
+    s.close();
+    return k == 3 ? at : after;
+  }
+  return 1;
+}
+`
+}
+
+func TestStreamStubMemory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a program per stub language; skipped in -short")
+	}
+	if _, err := exec.LookPath("wasmtime"); err != nil {
+		t.Skip("wasmtime not on PATH")
+	}
+	merge := wasmMergeForTest(t)
+	if merge == "" {
+		t.Skip("wasm-merge not found")
+	}
+	bin := filepath.Join(t.TempDir(), "regexped")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/qrdl/regexped").CombinedOutput(); err != nil {
+		t.Fatalf("build regexped: %v\n%s", err, out)
+	}
+	setup := func(t *testing.T, stub string, files map[string]string, standalone bool) string {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := strings.Replace(streamMemConfig, "output: merged.wasm\n",
+			"output: merged.wasm\nstub_file: "+stub+"\nwasm_merge_path: '"+merge+"'\n", 1)
+		if standalone {
+			cfg = strings.Replace(cfg, "output: merged.wasm\n", "", 1)
+		}
+		files["regexped.yaml"] = cfg
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	check := func(t *testing.T, got []uint32, cut bool) {
+		t.Helper()
+		if len(got) != 6 {
+			t.Fatalf("%d values, want 6: %v", len(got), got)
+		}
+		last := uint32(1)
+		if cut {
+			last = streamMemWant(streamMemCut)
+		}
+		for k, c := range []struct {
+			what string
+			ok   bool
+		}{
+			{"first of two streams", got[0] == streamMemWant(streamMemX1)},
+			{"second of two streams", got[1] == streamMemWant(streamMemX2)},
+			{"opens until out of memory, then again", got[2] == 1},
+			{"growth ran out in push (1) or step (2)", got[3] == 1 || got[3] == 2},
+			{"after the error", got[4] == 1},
+			{"the language's own check", got[5] == last},
+		} {
+			if !c.ok {
+				t.Errorf("%s: value %d = %d", c.what, k, got[k])
+			}
+		}
+	}
+	lines := func(t *testing.T, out []byte) []uint32 {
+		t.Helper()
+		var vs []uint32
+		for _, f := range strings.Fields(string(out)) {
+			v, err := strconv.ParseUint(f, 10, 32)
+			if err != nil {
+				t.Fatalf("driver printed %q:\n%s", f, out)
+			}
+			vs = append(vs, uint32(v))
+		}
+		return vs
+	}
+	invoke := func(t *testing.T, dir string) []uint32 {
+		t.Helper()
+		var vs []uint32
+		for k := range 6 {
+			cmd := exec.Command("wasmtime", "run", "--invoke", "line", "merged.wasm", strconv.Itoa(k))
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wasmtime --invoke line %d: %v\n%s", k, err, out)
+			}
+			vs = append(vs, lines(t, out)...)
+		}
+		return vs
+	}
+
+	t.Run("rust", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := setup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n",
+			"main.rs":    streamMemRustDriver()}, false)
+		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip1")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("cargo build: %v\n%s", err, out)
+		}
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip1/release/drive.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "merged.wasm")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		check(t, lines(t, out), false)
+	})
+	t.Run("go", func(t *testing.T) {
+		dir := setup(t, "stubs.go", map[string]string{"go.mod": "module drive\n\ngo 1.26\n", "main.go": streamMemGoDriver()}, false)
+		run(t, dir, []string{"GOOS=wasip1", "GOARCH=wasm"}, "go", "build", "-o", "main.wasm", ".")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "merged.wasm")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		check(t, lines(t, out), false)
+	})
+	t.Run("c", func(t *testing.T) {
+		clang := wasiClang(t)
+		if clang == "" {
+			t.Skip("no clang that targets wasm32-wasi")
+		}
+		dir := setup(t, "stubs.h", map[string]string{"guest.c": streamMemCDriver(),
+			"stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"}, false)
+		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
+			"-DRX_SET_CACHE=1", "-isystem", ".", "-o", "guest.wasm", "guest.c", "stubs.c")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		check(t, invoke(t, dir), false)
+	})
+	for _, ext := range []string{"js", "ts"} {
+		t.Run(ext, func(t *testing.T) {
+			if _, err := exec.LookPath("node"); err != nil {
+				t.Skip("node not on PATH")
+			}
+			dir := setup(t, "stubs."+ext, map[string]string{"drive.mjs": streamMemJSDriver()}, true)
+			if ext == "ts" {
+				src, err := os.ReadFile(filepath.Join(dir, "stubs.ts"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				js, err := transpileTS(t, dir, string(src))
+				if err != nil {
+					t.Skip(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "stubs.js"), []byte(js), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeESMPackageJSON(t, dir)
+			cmd := exec.Command("node", "drive.mjs")
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("node: %v\n%s", err, out)
+			}
+			check(t, lines(t, out), true)
+		})
+	}
+	t.Run("as", func(t *testing.T) {
+		asc, err := exec.LookPath("asc")
+		if err != nil {
+			t.Skip("asc not on PATH")
+		}
+		dir := setup(t, "stubs.ts\nstub_type: as", map[string]string{"main.ts": streamMemASDriver()}, false)
+		run(t, dir, nil, asc, "main.ts", "--runtime", "stub", "--use", "abort=", "-O2", "-o", "main.wasm")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=main.wasm", "rx.wasm")
+		check(t, invoke(t, dir), false)
+	})
+}
+
+// A TypeScript stub with only find streams, or only one-shot streams,
+// declares nothing it does not use: tsc refuses an unused declaration.
+func TestTSStreamStubsCompileAlone(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	for _, re := range []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: on}, {Regexp: `a+`, MatchFunc: "m", Streaming: on}} {
+		dir := t.TempDir()
+		cfg := config.BuildConfig{StubType: "ts", WasmFile: "rx.wasm", Patterns: []config.PatternEntry{re}}
+		if err := CmdGenerateStub(cfg, filepath.Join(dir, "stubs.ts")); err != nil {
+			t.Fatal(err)
+		}
+		src, err := os.ReadFile(filepath.Join(dir, "stubs.ts"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := transpileTS(t, dir, string(src)); err != nil {
+			if strings.Contains(err.Error(), "error TS") {
+				t.Errorf("%+v: %v", re, err)
+			} else {
+				t.Skip(err)
+			}
+		}
+	}
+}

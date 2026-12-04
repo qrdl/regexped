@@ -646,6 +646,22 @@ func coreSetCfg() config.BuildConfig {
 	}
 }
 
+// A streaming entry is refused before anything is built: streams are not
+// built yet, in a component least of all.
+// A streaming set builds as a component: its capabilities are stream
+// resources (compile/component_stream.go), in the WIT and in the core.
+func TestCoreBuildsStreamingSet(t *testing.T) {
+	cfg := coreSetCfg()
+	cfg.Sets[0].Streaming = config.StreamingConfig{On: true}
+	core, witText, err := Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("Core(streaming set): %v", err)
+	}
+	if len(core) == 0 || !strings.Contains(witText, "constructor();") || !strings.Contains(witText, "stream-finished") {
+		t.Fatalf("the WIT has no stream resource:\n%s", witText)
+	}
+}
+
 // A set-bearing config must reach the SET assembler and come out with the set's
 // canonical exports in it — the arm the single-pattern fixture cannot exercise.
 func TestCoreBuildsSetComponent(t *testing.T) {

@@ -270,7 +270,67 @@ host-boundary crossings, and C, Go, Rust and AssemblyScript are compiled to
 wasm and merged — their call into the module is a direct call inside one module
 with no boundary to amortise. The hint is a no-op there.
 
+## Strings, bytes and byte mode
+
+A `string` input is matched as its UTF-8 BYTES: a non-ASCII character is two to
+four of them (`é` is `C3 A9`). Positions are byte offsets into that encoding,
+and in BYTE mode — the default for a pattern that names no character above
+U+007F — the pattern matches those bytes one at a time: `.` and a negated class
+can match PART of a character, and `\w`, `\b` and `(?i)` are ASCII only.
+
+```js
+[...byte_dot('é')]   // `.`, byte mode:  [[0, 1], [1, 2]] — one byte each
+[...char_dot('é')]   // `.`, unicode: true: [[0, 2]] — the whole character
+```
+
+When the text may hold multi-byte characters and the pattern must treat them as
+characters, compile it in Unicode mode (`unicode: true`, or a pattern that names
+such a character). See [cli.md](cli.md) for `byte_mode:` and `unicode:`.
+
+## Streams
+
+An entry with [`streaming:`](streaming.md) gets a STREAM opener per
+streamable export instead of the whole-input function:
+
+```js
+const s = error_lines();      // find_func; also a set's find, match_func, scan_*/match_*
+s.push(chunk)                 // string | Uint8Array → units or bytes taken, or PUSH_COMPLETE
+s.step()                      // { kind: STEP_MATCH, start, end } | { kind: STEP_NEED_INPUT, keep } | { kind: STEP_DONE }
+s.finish()
+s.rebase(y)
+s.close()                     // MANDATORY — or `using s = error_lines()`
+```
+
+A set's `find` step adds `id`; `match_func`'s gives `end`; `scan_*` and
+`match_*` give `id`. `push` returns how much it took — fewer than the chunk
+when the input buffer is at `max_input_buffer`: step, then push the rest — or
+`PUSH_COMPLETE` once nothing more can be reported. Errors are THROWN, with a
+message naming the cause (see [streaming.md](streaming.md), "Errors"); after a
+fatal one every call throws it again.
+
+**Push bytes when you use positions.** For a `string`, `push` counts what it
+took in UTF-16 UNITS, while a match's `start`/`end` and the keep count are
+UTF-8 BYTES:
+
+```js
+const s = cafe();             // `caf.`, byte mode
+s.push('café')                // 4 — four UTF-16 units
+s.finish();
+s.step()                      // { kind: 1, start: 0, end: 4 } — 4 BYTES: `caf` + the first byte of é
+```
+
+A `string` push never takes the first half of a surrogate pair at its end
+(`push('ab\uD83D')` takes 2): push it again with the rest of the character.
+A caller that keeps bytes for its matches, or uses the keep count, should push
+`Uint8Array`s — as [log-accounts](../examples/node/log-accounts) does.
+
+The stream's input buffer and notes are regions of the module's memory, under
+its `max_memory`; `close()` frees them.
+
 ## Notes
+
+[memory.md](memory.md) explains why the stub copies every input into the
+module's memory, and how that compares with a merged module and a component.
 
 - All positions are byte offsets into the UTF-8 encoding of the input, not indices into a JavaScript (UTF-16) string. A `string` input is UTF-8 encoded before matching, so for non-ASCII input `input.slice(start, end)` does NOT return the match; slice the encoded bytes instead, e.g. `new TextEncoder().encode(input).subarray(start, end)`. For ASCII input the two coincide.
 - `init()` must be awaited before calling any matcher. Calling a matcher before `init()` will throw.
@@ -306,9 +366,9 @@ generator allocates the fallback's memo — `(len + 1) × ⌈instructions / 8⌉
 bytes — so a scan whose every call would exhaust the budget pays for it once. It comes from the same arena and
 fails the same way.
 
-## Backtracking stack overflow
+## Out of memory
 
-A pattern compiled to the Backtracking engine hands any call its ordinary body cannot finish — too much backtracking, or an input past its compile-time frame stack or memo — to a fallback body that sizes that memory from the input. Only when the memory cannot be had (linear memory cannot grow any further: WASM32's 4 GiB, or a lower limit the host set) does the engine give up. It then cannot say whether the input matches, so the WASM returns a distinct `-2` sentinel rather than "no match".
+A search sometimes needs memory that grows with the input: a Backtracking pattern's frame stack and memo, a search's notes, a set's answer cache. When that memory cannot be had — the allocator fails, or linear memory cannot grow any further (WASM32's 4 GiB, the config's `max_memory`, or a lower limit the host set) — the search stops unfinished. It then cannot say whether the input matches, so it answers a distinct `-2` sentinel rather than "no match". The error is named after what happened, out of memory, and not after the engine that was running.
 
 The generated function **throws** an `Error` whose message names the function. Since the find/groups functions are generators, the throw surfaces from the `next()` call (i.e. from the `for...of` loop), not from the call that creates the generator.
 
@@ -322,14 +382,14 @@ The real sentinel cannot reach that form at all: a set with a Backtracking
 member is compiled to the WIDE `_all` ABI, where the return is a COUNT and
 `-2` is unambiguous.
 
-This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough to pass the budget. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
+This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough that the memory it needs cannot be had. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
 
 ### The overlapping answer cache's header
 
 An `overlapping: true` set's `find` reads a caller-owned region — the answer
 cache — and returns a distinct **`-4`** when its header contradicts itself: a
 stride below 1, or a layout that is not one a sweep would have written. Like the
-backtracking sentinel it means UNKNOWN, not finished: the drive stopped without
+out-of-memory sentinel it means UNKNOWN, not finished: the drive stopped without
 knowing what remained.
 
 The generated generator cannot produce it: it sizes the region and writes the stride
