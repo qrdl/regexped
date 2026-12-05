@@ -141,10 +141,8 @@ func (t *ssTables) add(ids []uint32) (int, error) {
 // ssProductSrc is what a one-shot product's tables are built from.
 type ssProductSrc struct {
 	// idle: the product's idle states (every member at its idle state of
-	// one kind of byte before), idleOfKind[k] the one of kind k (−1: not a
-	// state); nil: no skip.
-	idle       []int32
-	idleOfKind [4]int32
+	// one kind of byte before); nil: no skip.
+	idle []int32
 	// Existence products: each idle state's group, and each group's idle
 	// state of each kind (−1: none).
 	idleGroup map[int32]string
@@ -179,7 +177,6 @@ func existSrc(p *existProduct) ssProductSrc {
 		}
 	}
 	groups := map[string]*[4]int32{}
-	var order []string
 	src.idleGroup = map[int32]string{}
 	for si, v := range p.tuples {
 		if p.done[si] {
@@ -205,7 +202,6 @@ func existSrc(p *existProduct) ssProductSrc {
 		g := string(mask)
 		if groups[g] == nil {
 			groups[g] = &[4]int32{-1, -1, -1, -1}
-			order = append(order, g)
 		}
 		groups[g][k] = int32(si)               //nolint:gosec // under 2^16
 		src.idleGroup[int32(si)] = g           //nolint:gosec // under 2^16

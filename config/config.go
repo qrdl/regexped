@@ -530,8 +530,8 @@ func SetDefaultBatchCap(patternCount int) int {
 }
 
 // SetCursorOverflowPos is the resume-position word reserved to mean "the
-// Backtracking engine exhausted its frame budget, and this scan's result is
-// UNKNOWN". A find_batch call returning it has
+// search could not get the memory it needed (out of memory), and this scan's
+// result is UNKNOWN". A find_batch call returning it has
 // answered nothing: its count field is zero and no tuples were written.
 //
 // It lives in the POSITION word, beside 0xFFFFFFFF for "done", rather than in

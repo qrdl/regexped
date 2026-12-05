@@ -41,16 +41,18 @@ var tsAnnot = regexp.MustCompile(`/\*:\s*([^*]*?)\s*\*/`)
 // them (JS).
 func jsTyped(src string, ts bool) string {
 	if ts {
-		src = strings.NewReplacer("/*!*/", "!", "/*private*/ ", "private ", "/*as any*/", " as any").Replace(src)
+		src = strings.NewReplacer("/*!*/", "!", "/*private*/ ", "private ", "/*protected*/ ", "protected ", "/*as any*/", " as any").Replace(src)
 		return tsAnnot.ReplaceAllString(src, ": $1")
 	}
-	src = strings.NewReplacer("/*!*/", "", "/*private*/ ", "", "/*as any*/", "").Replace(src)
+	src = strings.NewReplacer("/*!*/", "", "/*private*/ ", "", "/*protected*/ ", "", "/*as any*/", "").Replace(src)
 	return tsAnnot.ReplaceAllString(src, "")
 }
 
 // jsStreamShared is the constants, the region helpers and the stream
-// classes the config uses (TypeScript refuses an unused one).
-func jsStreamShared(ts, find, oneShot bool) string {
+// classes the config uses (TypeScript refuses an unused one): find streams'
+// (find), one-shot streams' (oneShot), and match_func's, which adds rebase to
+// the one-shot class (match; implies oneShot).
+func jsStreamShared(ts, find, oneShot, match bool) string {
 	src := strings.NewReplacer("{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream")).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
 // step's kinds and push's COMPLETE: numbers, so a step's kind narrows in TS.
@@ -155,24 +157,31 @@ class _RxFindStream {
                 dropped = k;
             }
         }
-        const need = this.ilen + chunk.length;
-        const cap = this.ir ? this.ir.top - this.ir.at : 0;
-        if (need > cap) {
-            const want = Math.min(Math.max(need, 2 * cap, 1), o.limit);
-            this.ir = this.ir ? _resize(this.ir, want) : _region(want);
-        }
-        let room = Math.min(this.ir/*!*/.top - this.ir/*!*/.at, o.limit) - this.ilen;
-        let [bytes, units] = this.put(chunk, this.ir/*!*/.at + this.ilen, Math.max(room, 0));
-        // A string with characters over one byte: grow for three a unit left.
-        while (typeof chunk === 'string' && units < chunk.length && this.ilen + bytes < o.limit) {
-            const want = Math.min(this.ilen + bytes + 3 * (chunk.length - units), o.limit);
-            if (want <= this.ir/*!*/.top - this.ir/*!*/.at) break;
-            this.ir = _resize(this.ir/*!*/, want);
-            room = want - this.ilen - bytes;
-            const [b2, u2] = this.put(chunk.slice(units), this.ir/*!*/.at + this.ilen + bytes, room);
-            if (u2 === 0) break;
-            bytes += b2;
-            units += u2;
+        let bytes = 0, units = 0;
+        try {
+            const need = this.ilen + chunk.length;
+            const cap = this.ir ? this.ir.top - this.ir.at : 0;
+            if (need > cap) {
+                const want = Math.min(Math.max(need, 2 * cap, 1), o.limit);
+                this.ir = this.ir ? _resize(this.ir, want) : _region(want);
+            }
+            let room = Math.min(this.ir/*!*/.top - this.ir/*!*/.at, o.limit) - this.ilen;
+            [bytes, units] = this.put(chunk, this.ir/*!*/.at + this.ilen, Math.max(room, 0));
+            // A string with characters over one byte: grow for three a unit left.
+            while (typeof chunk === 'string' && units < chunk.length && this.ilen + bytes < o.limit) {
+                const want = Math.min(this.ilen + bytes + 3 * (chunk.length - units), o.limit);
+                if (want <= this.ir/*!*/.top - this.ir/*!*/.at) break;
+                this.ir = _resize(this.ir/*!*/, want);
+                room = want - this.ilen - bytes;
+                const [b2, u2] = this.put(chunk.slice(units), this.ir/*!*/.at + this.ilen + bytes, room);
+                if (u2 === 0) break;
+                bytes += b2;
+                units += u2;
+            }
+        } catch (e) {
+            // A refused growth: the module still learns of the bytes moved out.
+            _ex()[o.f + '_push'](this.a, dropped, 0);
+            throw e;
         }
         const r = _ex()[o.f + '_push'](this.a, dropped, bytes);
         if (r < 0) {
@@ -241,10 +250,10 @@ class _RxFindStream {
 }
 
 // A one-shot stream: push scans the chunk where it is written; the answers
-// are kept until step gives them (A4, 2026-12-02 (a)).
+// are kept until step gives them.
 class _RxOneShotStream {
-    /*private*/ o/*: any */;
-    /*private*/ ab/*: { at: number; top: number; free: boolean } | null */;
+    /*protected*/ o/*: any */;
+    /*protected*/ ab/*: { at: number; top: number; free: boolean } | null */;
     /*private*/ pending/*: number[] */ = [];
     /*private*/ found = false;
     /*private*/ complete = false;
@@ -293,11 +302,6 @@ class _RxOneShotStream {
         if (st < 0) throw _streamError(st);
         this.finished = true;
     }
-    rebase(y/*: number */)/*: void */ {
-        if (y > 0xFFFFFFFF) throw _streamError(-14);
-        const r = _ex()[this.o.f + '_rebase'](this.ab/*!*/.at, y | 0);
-        if (r !== 0) throw _streamError(r);
-    }
     step()/*: any */ {
         if (this.pending.length > 0) {
             const v = this.pending.shift();
@@ -312,8 +316,21 @@ class _RxOneShotStream {
     [(Symbol/*as any*/).dispose]()/*: void */ { this.close(); }
 }
 
+// A match_func stream: the one one-shot stream with positions, so the one
+// that rebases (a set's one-shot streams report none).
+class _RxMatchStream extends _RxOneShotStream {
+    rebase(y/*: number */)/*: void */ {
+        if (y > 0xFFFFFFFF) throw _streamError(-14);
+        const r = _ex()[this.o.f + '_rebase'](this.ab/*!*/.at, y | 0);
+        if (r !== 0) throw _streamError(r);
+    }
+}
+
 `)
-	const findAt, oneAt = "// A find stream: I and N are regions it grows.", "// A one-shot stream:"
+	const findAt, oneAt, matchAt = "// A find stream: I and N are regions it grows.", "// A one-shot stream:", "// A match_func stream:"
+	if !match {
+		src = src[:strings.Index(src, matchAt)]
+	}
 	f, o := strings.Index(src, findAt), strings.Index(src, oneAt)
 	if !oneShot {
 		src = src[:o]
@@ -358,13 +375,17 @@ export function %[1]s()/*: _RxFindStream */ {
 	if kind == "" {
 		kind = "ids"
 	}
+	class := "_RxOneShotStream"
+	if field == "match_func" {
+		class = "_RxMatchStream"
+	}
 	return jsTyped(fmt.Sprintf(`// %[1]s() — a STREAM of the input (%[4]s): push chunks, finish, step until
 // STEP_DONE. close() is mandatory.
-export function %[1]s()/*: _RxOneShotStream */ {
-    return new _RxOneShotStream({ f: '%[1]s', a: %[2]d, asize: %[3]d, out: %[5]d, kind: '%[6]s' });
+export function %[1]s()/*: %[7]s */ {
+    return new %[7]s({ f: '%[1]s', a: %[2]d, asize: %[3]d, out: %[5]d, kind: '%[6]s' });
 }
 
-`, f, a, sz.StateBytes, field, sz.OutBytes, kind), ts), nil
+`, f, a, sz.StateBytes, field, sz.OutBytes, kind, class), ts), nil
 }
 
 // jsStreams is every streaming export's opener, with the shared part first;
@@ -374,11 +395,14 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 		return "", nil
 	}
 	var b strings.Builder
-	find, oneShot := false, false
+	find, oneShot, match := false, false, false
 	kind := func(field string) {
-		if field == "find_func" || field == "find" {
+		switch field {
+		case "find_func", "find":
 			find = true
-		} else {
+		case "match_func":
+			oneShot, match = true, true
+		default:
 			oneShot = true
 		}
 	}
@@ -411,5 +435,5 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 			b.WriteString(src)
 		}
 	}
-	return jsStreamShared(ts, find, oneShot) + b.String(), nil
+	return jsStreamShared(ts, find, oneShot, match) + b.String(), nil
 }

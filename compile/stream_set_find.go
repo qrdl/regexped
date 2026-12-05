@@ -679,7 +679,9 @@ func (f *setFindEmit) nextBody(base int) []byte {
 		w.call(f.subFn(base, k, 3))
 		w.set(lr)
 	}
-	// What every answer but a count does: a fatal code, WANT NOTES.
+	// What every answer but a count does: a fatal code — kept for the next
+	// call when this one already wrote results, which it returns first —
+	// WANT NOTES.
 	common := func() {
 		w.get(lr)
 		w.i32(0)
@@ -688,7 +690,10 @@ func (f *setFindEmit) nextBody(base int) []byte {
 		w.get(la)
 		w.get(lr)
 		w.b = smStore(w.b, sshFatal)
+		w.get(lcnt)
 		w.get(lr)
+		w.get(lcnt)
+		w.op(0x1B) // select: the count when non-zero
 		w.op(0x0F)
 		w.end()
 		w.get(lr)

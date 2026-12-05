@@ -2,6 +2,10 @@ package compile
 
 import (
 	"encoding/binary"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
@@ -44,9 +48,25 @@ const (
 	smFinished = 2
 )
 
-// A match_func table entry: the next state in the low 16 bits; smDead when
-// it is dead.
-const smDead = 1 << 16
+// A match_func table entry is the next state's ROW: its byte offset from the
+// transition table's start (state × classes × 4), so a byte's step is one
+// load with no multiply (at most 65,536 states × 256 classes × 4 = 64 MiB).
+// The automaton is minimized first (minimizeAnchored), so there is at most
+// one dead state, whose row loops to itself: push walks 8 bytes between dead
+// tests, as a byte after death cannot leave it.
+//
+// THE LOOP SKIP. A state that every byte but a few (its EXIT set, sparse in
+// text: shuftiBeatsScalar) leaves unchanged — `[^,\n]*` in a CSV line — is a
+// SKIP state. The skip states are numbered first (at most smMaxSkips), so
+// "the walk is in one" is `state < skipLimit`, tested once per 8-byte block;
+// in one, a SIMD probe goes 16 bytes at a time to the first exit byte, and
+// one masked probe over the 16 bytes ending at the chunk's end covers its
+// last 1-15 (when that address is at least 16: the lanes before the read
+// position are dropped). The state does not change over the bytes crossed,
+// so the walk resumes at the exit byte in the same state. Streams are built
+// for chunks of hundreds of bytes and more (docs/streaming.md, "Costs"):
+// under 8 bytes a push pays the block test, at 8 the skip test.
+const smMaxSkips = 8
 
 // patternStream is a pattern's streaming exports.
 type patternStream struct {
@@ -62,8 +82,14 @@ type streamMatchEmit struct {
 	auto      *anchoredAuto
 	cmapOff   int32 // byte → class, 256 bytes
 	acceptOff int32 // state → 1 when the input may end there, a byte each
-	transOff  int32 // state × class → entry, 4 bytes each
-	start     int32
+	transOff  int32 // state × class → entry (the next row), 4 bytes each
+	rowBytes  int32 // a row's bytes: classes × 4
+	start     int32 // the start state's row
+	deadRow   int32 // the dead state's row; -1 when nothing is dead
+	// skips: the skip states' exit sets, state k's at k; skipLimit is
+	// len(skips) × rowBytes, the rows below it are skip states'.
+	skips     [][]byte
+	skipLimit int32
 }
 
 // StreamSize is what a stub needs to know about one streaming export.
@@ -123,14 +149,21 @@ func (m *streamMatchEmit) size() StreamSize {
 // tables out from tableBase: the emit and its data segment, and one past the
 // tables' end.
 func buildStreamMatchEmit(re config.PatternEntry, rp resolvedProg, tableBase int64) (*streamMatchEmit, []byte, int64, error) {
-	limit := re.Streaming.MaxStatesFor(rp.unicode())
+	limit, err := streamMaxStates(re.Owner(), re.Streaming, rp.unicode())
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	a, err := buildAnchoredAuto(rp, limit)
 	if err != nil {
 		return nil, nil, 0, streamLimitError(re.Owner(), "its streaming match_func automaton", limit)
 	}
-	m := &streamMatchEmit{export: re.MatchFunc, auto: a}
+	m := &streamMatchEmit{export: re.MatchFunc}
+	a, m.skips = skipStatesFirst(minimizeAnchored(a))
+	m.auto = a
 	n, nc := len(a.states), len(a.reps)
-	m.cmapOff = int32(tableBase) //nolint:gosec // a table address
+	m.rowBytes = int32(4 * nc)                     //nolint:gosec // at most 1,024
+	m.skipLimit = int32(len(m.skips)) * m.rowBytes //nolint:gosec // at most 8 rows
+	m.cmapOff = int32(tableBase)                   //nolint:gosec // a table address
 	m.acceptOff = m.cmapOff + 256
 	m.transOff = (m.acceptOff + int32(n) + 3) &^ 3 //nolint:gosec // a state count
 	data := make([]byte, int(m.transOff-m.cmapOff)+4*n*nc)
@@ -142,15 +175,48 @@ func buildStreamMatchEmit(re config.PatternEntry, rp resolvedProg, tableBase int
 	}
 	tr := data[m.transOff-m.cmapOff:]
 	for i, to := range a.trans {
-		v := uint32(to) //nolint:gosec // a state below the limit, under 2^16
-		if a.dead[to] {
-			v |= smDead
-		}
-		binary.LittleEndian.PutUint32(tr[4*i:], v)
+		binary.LittleEndian.PutUint32(tr[4*i:], uint32(to)*uint32(m.rowBytes)) //nolint:gosec // under 64 MiB
 	}
-	m.start = a.start // never dead: it holds the program's start
+	m.deadRow = -1
+	if d := slices.Index(a.dead, true); d >= 0 {
+		m.deadRow = int32(d) * m.rowBytes //nolint:gosec // under 64 MiB
+	}
+	m.start = a.start * m.rowBytes // never dead: it holds the program's start
 	seg := appendDataSegment(nil, m.cmapOff, data)
 	return m, seg, int64(m.transOff) + int64(4*n*nc), nil
+}
+
+// skipStatesFirst finds a's skip states — a state every byte outside its
+// exit set leaves unchanged, the set sparse in text — at most smMaxSkips of
+// them, and renumbers them first: a and their exit sets, state k's at k.
+func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
+	n, nc := len(a.states), len(a.reps)
+	var first, rest []int32
+	var exits [][]byte
+	for s := range n {
+		if !a.dead[s] && len(first) < smMaxSkips {
+			var exit []byte
+			for c := range 256 {
+				if a.trans[s*nc+int(a.classOf[c])] != int32(s) { //nolint:gosec // a state
+					exit = append(exit, byte(c))
+				}
+			}
+			if len(exit) > 0 && len(exit) <= maxSkipExitBytes && shuftiBeatsScalar(exit) {
+				first = append(first, int32(s)) //nolint:gosec // a state
+				exits = append(exits, exit)
+				continue
+			}
+		}
+		rest = append(rest, int32(s)) //nolint:gosec // a state
+	}
+	if len(first) == 0 {
+		return a, nil
+	}
+	to := make([]int32, n)
+	for i, s := range append(first, rest...) {
+		to[s] = int32(i) //nolint:gosec // a state
+	}
+	return mergeAnchored(a, to, n), exits
 }
 
 // The function slots a pattern's streams add, laid out after every other:
@@ -328,9 +394,12 @@ func (m *streamMatchEmit) pushBody(tableMemIdx int) []byte {
 	const (
 		la, lptr, llen = 0, 1, 2
 		lst, lp, lend  = 4, 5, 6
+		lv, lmask      = 7, 8 // the loop skip's
 	)
-	nc := int32(len(m.auto.reps)) //nolint:gosec // at most 256
 	b := []byte{0x01, 0x03, 0x7F} // 3 i32 locals
+	if len(m.skips) > 0 {
+		b = []byte{0x03, 0x03, 0x7F, 0x01, 0x7B, 0x01, 0x7F} // and a v128, an i32
+	}
 	// Finished → StreamFinished; complete → COMPLETE, nothing scanned.
 	b = append(b, 0x20, la)
 	b = smLoad(b, smFlags)
@@ -357,27 +426,58 @@ func (m *streamMatchEmit) pushBody(tableMemIdx int) []byte {
 	b = append(b, 0x21, lst)
 	b = append(b, 0x20, lptr, 0x21, lp)
 	b = append(b, 0x20, lptr, 0x20, llen, 0x6A, 0x21, lend)
-	b = append(b, 0x02, 0x40)                             // block $done
-	b = append(b, 0x03, 0x40)                             // loop $L
+	// st = trans[st + cmap[p[k]] * 4]: the next row.
+	step := func(b []byte, k uint32) []byte {
+		b = append(b, 0x20, lst)
+		b = append(b, 0x20, lp, 0x2D, 0x00) // i32.load8_u (memory 0) offset k
+		b = utils.AppendULEB128(b, k)
+		b = appendTableLoad8uAt(b, m.cmapOff, tableMemIdx)
+		b = i32Const(b, 2)
+		b = append(b, 0x74, 0x6A)                                    // i32.shl; i32.add
+		return appendTableLoad32(b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
+	}
+	// dead → COMPLETE: no continuation can match.
+	ifDead := func(b []byte) []byte {
+		b = i32Const(b, m.deadRow)
+		b = append(b, 0x46, 0x04, 0x40) // i32.eq; if
+		b = append(b, 0x20, la)
+		b = i32Const(b, smComplete)
+		b = smStore(b, smFlags)
+		b = i64Const(b, streamStatus(abi.StreamComplete, 0))
+		return append(b, 0x0F, 0x0B)
+	}
+	// 8 bytes a turn while 8 are left; the dead row loops to itself, so one
+	// dead test a turn.
+	b = append(b, 0x02, 0x40, 0x03, 0x40) // block $blocks; loop $B
+	b = append(b, 0x20, lend, 0x20, lp, 0x6B)
+	b = i32Const(b, 8)
+	b = append(b, 0x49, 0x0D, 0x01) // i32.lt_u; br_if $blocks
+	for k := range uint32(8) {
+		b = step(b, k)
+		b = append(b, 0x21, lst)
+	}
+	b = append(b, 0x20, lp)
+	b = i32Const(b, 8)
+	b = append(b, 0x6A, 0x21, lp)
+	if m.deadRow >= 0 {
+		b = append(b, 0x20, lst)
+		b = ifDead(b)
+	}
+	if len(m.skips) > 0 {
+		b = m.loopSkip(b, lst, lp, lend, lv, lmask)
+	}
+	b = append(b, 0x0C, 0x00) // br $B
+	b = append(b, 0x0B, 0x0B) // end loop; end block
+	// The last 0-7 bytes, one at a time.
+	b = append(b, 0x02, 0x40, 0x03, 0x40)                 // block $done; loop $L
 	b = append(b, 0x20, lp, 0x20, lend, 0x46, 0x0D, 0x01) // p == end → br $done
-	// st = trans[(st * nc + cmap[*p]) * 4]
-	b = append(b, 0x20, lst)
-	b = i32Const(b, nc)
-	b = append(b, 0x6C)                       // i32.mul
-	b = append(b, 0x20, lp, 0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
-	b = appendTableLoad8uAt(b, m.cmapOff, tableMemIdx)
-	b = append(b, 0x6A) // i32.add
-	b = i32Const(b, 2)
-	b = append(b, 0x74) // i32.shl
-	b = appendTableLoad32(b, tableMemIdx, uint32(m.transOff))
-	b = append(b, 0x22, lst) // local.tee st
-	b = i32Const(b, smDead)
-	b = append(b, 0x4F, 0x04, 0x40) // i32.ge_u; if — dead: no continuation can match
-	b = append(b, 0x20, la)
-	b = i32Const(b, smComplete)
-	b = smStore(b, smFlags)
-	b = i64Const(b, streamStatus(abi.StreamComplete, 0))
-	b = append(b, 0x0F, 0x0B)
+	b = step(b, 0)
+	if m.deadRow >= 0 {
+		b = append(b, 0x22, lst) // local.tee st
+		b = ifDead(b)
+	} else {
+		b = append(b, 0x21, lst)
+	}
 	b = append(b, 0x20, lp)
 	b = i32Const(b, 1)
 	b = append(b, 0x6A, 0x21, lp)
@@ -392,6 +492,67 @@ func (m *streamMatchEmit) pushBody(tableMemIdx int) []byte {
 	b = smStore(b, smPos)
 	b = i64Const(b, 0)
 	return append(b, 0x0B)
+}
+
+// loopSkip: at a block's end, in a skip state, p goes on to the first byte
+// of the state's exit set (or the chunk's end): 16 bytes a probe, then one
+// masked probe over the 16 bytes ending at the chunk's end when that address
+// is at least 16 (the lanes below p dropped).
+func (m *streamMatchEmit) loopSkip(b []byte, lst, lp, lend, lv, lmask byte) []byte {
+	b = append(b, 0x20, lst)
+	b = i32Const(b, m.skipLimit)
+	b = append(b, 0x49, 0x04, 0x40) // i32.lt_u; if
+	b = append(b, 0x02, 0x40)       // block $out
+	for k, exit := range m.skips {
+		b = append(b, 0x20, lst)
+		b = i32Const(b, int32(k)*m.rowBytes)        //nolint:gosec // under smMaxSkips rows
+		b = append(b, 0x46, 0x04, 0x40, 0x03, 0x40) // i32.eq; if $k; loop $S
+		b = append(b, 0x20, lend, 0x20, lp, 0x6B)
+		b = i32Const(b, 16)
+		b = append(b, 0x49, 0x04, 0x40) // fewer than 16 left: if
+		// end >= 16 && p < end: the masked probe.
+		b = append(b, 0x20, lend)
+		b = i32Const(b, 16)
+		b = append(b, 0x4F, 0x20, lp, 0x20, lend, 0x49, 0x71, 0x04, 0x40) // ge_u; lt_u; and; if
+		b = append(b, 0x20, lend)
+		b = i32Const(b, 16)
+		b = append(b, 0x6B, 0xFD, 0x00, 0x00, 0x00, 0x21, lv) // v128.load (memory 0)
+		b = emitShuftiMask(b, exit, lv, false)
+		// & −1 << (p − (end − 16)): not the lanes before p.
+		b = i32Const(b, -1)
+		b = append(b, 0x20, lp, 0x20, lend)
+		b = i32Const(b, 16)
+		b = append(b, 0x6B, 0x6B, 0x74, 0x71, 0x22, lmask, 0x04, 0x40) // sub; sub; shl; and; tee; if
+		b = append(b, 0x20, lend)
+		b = i32Const(b, 16)
+		b = append(b, 0x6B, 0x20, lmask, 0x68, 0x6A, 0x21, lp) // p = end − 16 + ctz
+		b = append(b, 0x05, 0x20, lend, 0x21, lp, 0x0B)        // else p = end
+		b = append(b, 0x0B)                                    // end masked
+		b = append(b, 0x0C, 0x03)                              // br $out (if, $S, $k, $out)
+		b = append(b, 0x0B)                                    // end fewer
+		b = append(b, 0x20, lp, 0xFD, 0x00, 0x00, 0x00, 0x21, lv)
+		b = emitShuftiMask(b, exit, lv, false)
+		b = append(b, 0x22, lmask, 0x04, 0x40)
+		b = append(b, 0x20, lp, 0x20, lmask, 0x68, 0x6A, 0x21, lp) // p += ctz
+		b = append(b, 0x0C, 0x03, 0x0B)                            // br $out; end
+		b = append(b, 0x20, lp)
+		b = i32Const(b, 16)
+		b = append(b, 0x6A, 0x21, lp, 0x0C, 0x00) // p += 16; br $S
+		b = append(b, 0x0B, 0x0B)                 // end loop; end if $k
+	}
+	return append(b, 0x0B, 0x0B) // end block $out; end if
+}
+
+// loopSkipNote is the report's line for the loop skip.
+func (m *streamMatchEmit) loopSkipNote() string {
+	if len(m.skips) == 0 {
+		return ""
+	}
+	sizes := make([]string, len(m.skips))
+	for i, e := range m.skips {
+		sizes[i] = strconv.Itoa(len(e))
+	}
+	return fmt.Sprintf("%d looping state(s): SIMD probe for the %s byte(s) that leave it", len(m.skips), strings.Join(sizes, ", "))
 }
 
 // finishBody: (a, out) → i64.
@@ -414,6 +575,8 @@ func (m *streamMatchEmit) finishBody(tableMemIdx int) []byte {
 	b = append(b, 0x0F, 0x0B)
 	b = append(b, 0x20, la)
 	b = smLoad(b, smState)
+	b = i32Const(b, m.rowBytes)
+	b = append(b, 0x6E) // i32.div_u: the row's state
 	b = appendTableLoad8uAt(b, m.acceptOff, tableMemIdx)
 	b = append(b, 0x45, 0x04, 0x40) // i32.eqz; if — the input may not end here
 	b = i64Const(b, 0)
@@ -478,7 +641,7 @@ func (p *compiledPattern) addStreamMatch(re config.PatternEntry, rp resolvedPatt
 		sz := m.size()
 		rep.cur.Streams = append(rep.cur.Streams, ReportStream{Export: m.export, Of: "match_func", Shape: "one-shot",
 			Automaton: "anchored, whole input", States: len(m.auto.states), Classes: len(m.auto.reps),
-			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes})
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, LoopSkip: m.loopSkipNote()})
 	}
 	return nil
 }

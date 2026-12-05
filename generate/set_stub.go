@@ -523,7 +523,7 @@ func namespaced(cfg config.BuildConfig, name string) string {
 // from a user name (`<func>_index`, `<func>_iter_t`), whose uniqueness
 // config.ValidateConfig checks directly.
 // Two entries were removed because no generator emits
-// them: `BacktrackOverflowError` in JS/TS (both throw a plain Error) and
+// them: an out-of-memory error class in JS/TS (both throw a plain Error) and
 // `SetMatch` in JS (a TS-only interface — JS yields a plain object literal).
 // A name listed here that is never emitted is not harmless: config-side
 // validation denies it as a user export name for nothing.

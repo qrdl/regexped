@@ -297,7 +297,7 @@ const s = error_lines();      // find_func; also a set's find, match_func, scan_
 s.push(chunk)                 // string | Uint8Array → units or bytes taken, or PUSH_COMPLETE
 s.step()                      // { kind: STEP_MATCH, start, end } | { kind: STEP_NEED_INPUT, keep } | { kind: STEP_DONE }
 s.finish()
-s.rebase(y)
+s.rebase(y)                   // find streams and match_func only
 s.close()                     // MANDATORY — or `using s = error_lines()`
 ```
 

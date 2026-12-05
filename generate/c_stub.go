@@ -64,19 +64,21 @@ func cTypesPreambleCache(wantCache bool) string {
 	hb.WriteString("#pragma once\n\n")
 	hb.WriteString("#ifndef REGEXPED_TYPES_DEFINED\n")
 	hb.WriteString("#define REGEXPED_TYPES_DEFINED\n")
-	// Types: size_t for lengths, offsets and
-	// capacities and ONLY those — it means "can hold the size of any object",
-	// which a pattern id is not. ptrdiff_t for positions coming back, because
-	// -1 is the sentinel for "no match" / "group absent" and an unsigned type
-	// has no room for it; this is the read() pairing. int for pattern ids and
-	// counts, which keeps a negative slot free for a future failure and avoids
-	// the signed/unsigned warning in for (int i = 0; i < n; i++).
+	// Types: size_t for lengths, offsets, capacities and a match's positions —
+	// it means "can hold the size of any object", which a pattern id is not; a
+	// position is unsigned 32-bit in the module, so on wasm32 a signed type
+	// read one at 2 GiB or past it as negative. ptrdiff_t for a group's
+	// positions, because -1 is the sentinel for "group absent" and an unsigned
+	// type has no room for it, and for match_func's answer (-1, or an error
+	// code). int for pattern ids and counts, which keeps a negative slot free
+	// for a future failure and avoids the signed/unsigned warning in
+	// for (int i = 0; i < n; i++).
 	hb.WriteString("#include <stddef.h>   /* size_t, ptrdiff_t -- freestanding-required, no libc */\n\n")
-	hb.WriteString("typedef struct { ptrdiff_t start, end; } rx_match_t;\n")
+	hb.WriteString("typedef struct { size_t start, end; } rx_match_t;\n")
 	// The `name` field is gone: identity is the INDEX now, so
 	// the name pointer duplicated the index-aligned table and cost a pointer per group.
 	hb.WriteString("typedef struct { ptrdiff_t start, end; } rx_group_t;\n")
-	hb.WriteString("typedef struct { int pattern_id; ptrdiff_t start, end; } rx_set_match_t;\n")
+	hb.WriteString("typedef struct { int pattern_id; size_t start, end; } rx_set_match_t;\n")
 	hb.WriteString("\n")
 	hb.WriteString("/* Out of memory: the search could not get the memory it needed (the\n")
 	hb.WriteString("   allocator failed, or max_memory would be passed). The search was not\n")
@@ -650,7 +652,7 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
        silently and report success. */
     if (got < 0) { s->done = 1; return got; }
     if (got == 0) { s->done = 1; return 0; }
-%[7]s    /* The module writes 12-byte {id, start, end} tuples. On wasm32 ptrdiff_t
+%[7]s    /* The module writes 12-byte {id, start, end} tuples. On wasm32 size_t
        is 4 bytes, rx_set_match_t IS that layout, and the answer is already in
        place — the branch below folds away. Anywhere else (a host build for an
        editor or a static check) the structs are wider, so expand in place from
@@ -658,12 +660,12 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
        S >= 12 while its ints sit at [i*12, i*12+12), so writing downward never
        clobbers a triple not yet read. */
     if (sizeof(rx_set_match_t) != 12) {
-        const int *raw = (const int *)buf;
+        const unsigned int *raw = (const unsigned int *)buf;
         for (int i = got - 1; i >= 0; i--) {
-            int id = raw[i * 3], st = raw[i * 3 + 1], en = raw[i * 3 + 2];
-            buf[i].pattern_id = id;
-            buf[i].start = (ptrdiff_t)st;
-            buf[i].end = (ptrdiff_t)en;
+            unsigned int id = raw[i * 3], st = raw[i * 3 + 1], en = raw[i * 3 + 2];
+            buf[i].pattern_id = (int)id;
+            buf[i].start = (size_t)st;
+            buf[i].end = (size_t)en;
         }
     }
     /* Every tuple in one call shares a start; resume one past it. */
@@ -880,8 +882,8 @@ int %[1]s_next(%[2]s *iter, rx_match_t *out_match) {
            reported changes; the advance above is unchanged. */
         if (start == end && iter->prev_end == start) continue;
         iter->prev_end = end;
-        out_match->start = (ptrdiff_t)start;
-        out_match->end   = (ptrdiff_t)end;
+        out_match->start = start;
+        out_match->end   = end;
         return 1;
     }
     iter->done = 1;

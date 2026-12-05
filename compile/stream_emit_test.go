@@ -110,7 +110,9 @@ func TestStreamMatchTables(t *testing.T) {
 	}{
 		{`a(?:b*c)?`, "abbbx"}, {`a(?:b*c)?`, "abbc"}, {`a(?:b*c)?`, "a"}, {`a+`, "aab"}, {`a|ab`, "ab"},
 		{`a|ab`, "abc"}, {`(?:ab|a)$`, "ab"}, {`x*`, ""}, {`x*`, "y"}, {`\bfoo\b`, "foo"}, {`\bfoo\b`, "foox"},
-		{`[^\x00-\xff]`, "a"},
+		{`[^\x00-\xff]`, "a"}, {`(?:[^,\n]*\n)*`, "ab,c\nde\n"}, {`(?:[^,\n]*\n)*`, "abc\nde"},
+		{`"(?:[^"\\]|\\.)*"`, `"a\"b\\"`}, {`"(?:[^"\\]|\\.)*"`, `"a"b"`},
+		{`(?:(?:a{1}){0,2})`, "aa"}, {`(?:(?:a{1}){0,2})`, "aaa"}, {`(?:a{0,1}){3,4}`, "aaa"},
 	} {
 		re := config.PatternEntry{Regexp: c.pat, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}
 		rp := sfProgTest(t, c.pat, false)
@@ -129,20 +131,107 @@ func TestStreamMatchTables(t *testing.T) {
 	}
 }
 
+// The match_func stream's automaton is minimized — the previous byte's kind
+// split `[^,\n]*` into states that alternate and none looped — and a state
+// every byte but a sparse set keeps is a SKIP state, numbered first and named
+// by --verbose; a pattern with none gets no skip.
+func TestStreamMatchLoopSkip(t *testing.T) {
+	for _, c := range []struct {
+		pat   string
+		skips int
+	}{
+		{`(?:[^,\n]*(?:,[^,\n]*)*\n)*`, 1}, {`"(?:[^"\\]|\\.)*"`, 1}, {`[^\x00-\x08\x0e-\x1f]*`, 1},
+		{`(?:\w+\s+)*\w*`, 0}, {`[A-Za-z0-9+/]*={0,2}`, 0}, {`(?:[0-9a-f]{2})*`, 0},
+	} {
+		rp := sfProgTest(t, c.pat, false)
+		a, err := buildAnchoredAuto(rp, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		re := config.PatternEntry{Regexp: c.pat, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}
+		m, _, _, err := buildStreamMatchEmit(re, rp, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(m.auto.states) > len(a.states) {
+			t.Errorf("%s: %d states minimized, %d built", c.pat, len(m.auto.states), len(a.states))
+		}
+		if len(m.skips) != c.skips || m.skipLimit != int32(c.skips)*m.rowBytes {
+			t.Errorf("%s: %d skip states (limit %d), want %d", c.pat, len(m.skips), m.skipLimit, c.skips)
+		}
+		for k, exit := range m.skips {
+			for b := range 256 {
+				stays := m.auto.trans[k*len(m.auto.reps)+int(m.auto.classOf[b])] == int32(k)
+				if stays == slices.Contains(exit, byte(b)) {
+					t.Errorf("%s: skip state %d, byte %#x: stays %v, in the exit set %v", c.pat, k, b, stays, !stays)
+				}
+			}
+		}
+		cfg := config.BuildConfig{Patterns: []config.PatternEntry{re}}
+		if got := reportOf(t, cfg).Patterns[0].Streams[0].LoopSkip; (got != "") != (c.skips > 0) {
+			t.Errorf("%s: report %q", c.pat, got)
+		}
+		r := &Reporter{}
+		if _, err := CompileModule(cfg, r); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		if err := r.Write(&b, VerboseFull, VerbosePlain); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(b.String(), "in a looping state: "); got != (c.skips > 0) {
+			t.Errorf("%s: full text report names the loop skip: %v\n%s", c.pat, got, b.String())
+		}
+	}
+	// `[^,\n]*` alone: one state, looping, after the merge (3 before: the kinds).
+	a, _ := buildAnchoredAuto(sfProgTest(t, `[^,\n]*`, false), 4096)
+	if b := minimizeAnchored(a); len(b.states) >= len(a.states) {
+		t.Errorf("[^,\\n]*: %d states minimized, %d built", len(b.states), len(a.states))
+	}
+}
+
+// chainAnchored is a hand-built automaton over one byte class: states 0 … n-2
+// a chain, n-2 accepting, n-1 dead and looping. No two states behave alike,
+// and refinement tells them apart one per pass, from the accepting end.
+func chainAnchored(n int) *anchoredAuto {
+	a := &anchoredAuto{reps: []int{0}, states: make([]*anState, n), trans: make([]int32, n),
+		accept: make([]bool, n), dead: make([]bool, n)}
+	for s := range n {
+		a.trans[s] = int32(min(s+1, n-1)) //nolint:gosec // below n
+	}
+	a.accept[n-2], a.dead[n-1] = true, true
+	return a
+}
+
+// minimizeAnchored returns its automaton unchanged when nothing merges, and
+// when refinement would need more than maxMinimizeDFAPasses passes.
+func TestMinimizeAnchoredUnchanged(t *testing.T) {
+	for _, n := range []int{3, 4, maxMinimizeDFAPasses + 8} {
+		a := chainAnchored(n)
+		if b := minimizeAnchored(a); b != a {
+			t.Errorf("chain of %d: %d states, want the automaton unchanged", n, len(b.states))
+		}
+	}
+	// The same chain with two dead states: they merge (control).
+	a := chainAnchored(4)
+	a.trans[2], a.dead[2], a.accept[2], a.accept[1] = 3, true, false, true
+	if b := minimizeAnchored(a); len(b.states) != 3 {
+		t.Errorf("two dead states: %d states, want 3", len(b.states))
+	}
+}
+
 // walkMatchTables runs the emitted tables over in, as push and finish do: the
 // end of the input when it matches, -1 otherwise.
 func walkMatchTables(m *streamMatchEmit, data []byte, in []byte) int {
 	base := m.cmapOff
-	nc := int32(len(m.auto.reps))
-	st := m.start
+	st := m.start // a row
 	for _, c := range in {
-		e := binary.LittleEndian.Uint32(data[m.transOff-base+4*(st*nc+int32(data[c])):])
-		if e&smDead != 0 {
+		st = int32(binary.LittleEndian.Uint32(data[m.transOff-base+st+4*int32(data[c]):]))
+		if st == m.deadRow {
 			return -1
 		}
-		st = int32(e & 0xFFFF)
 	}
-	if data[m.acceptOff-base+st] == 0 {
+	if data[m.acceptOff-base+st/m.rowBytes] == 0 {
 		return -1
 	}
 	return len(in)

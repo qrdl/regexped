@@ -287,6 +287,10 @@ that would need more answers "unknown" (`-2`) instead, and every other search
 is unaffected; `examples/wasmtime/go/sql-injection` sets one. See
 [complexity.md](complexity.md) for every per-input-byte memory cost.
 
+It warns too, once per entry, for a [streaming](streaming.md) find with
+`unbounded_buffer` when no cap is set: each stream keeps at most that many
+bytes plus their notes, but nothing limits all the open streams together.
+
 ```yaml
 max_memory: 100MB    # 100,000,000 bytes → 1,525 pages of 64 KiB
 ```
@@ -688,14 +692,14 @@ the entry it is written on.
 streaming: true                  # on, every setting at its default ({} is the same)
 streaming:
   unbounded_buffer: 64KiB        # allows a pattern whose read-past is unbounded; the per-stream cap
-  max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes)
+  max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes, at most 4 GiB − 1)
   results_per_call: 16           # results one step collects (default 1)
-  max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode)
+  max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode; at most 65,536)
   set_switch_window: 4KiB        # a set's find: how far one automaton may read ahead (default 4 KiB)
 ```
 
 Load errors, each naming the entry and line: an unknown setting; `true` or a
-size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes;
+size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes or over 4 GiB − 1; `max_states` over 65,536;
 `set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
 `max_input_buffer`, `results_per_call` without a find stream,
 `set_switch_window` outside a set's `find`); `streaming:` on a pattern with no

@@ -37,6 +37,19 @@ func streamLimitError(owner, what string, limit int) error {
 		"raise it on this entry with streaming: {max_states: N}, or turn streaming off for it", owner, what, limit)
 }
 
+// streamMaxStates is max_states for an entry of owner in Unicode mode
+// (unicode) or byte mode, or the compile error for one over
+// config.MaxStreamStates: a config built in code skips the load's check, and
+// a table entry keeps a state's number in 16 bits.
+func streamMaxStates(owner string, s config.StreamingConfig, unicode bool) (int, error) {
+	limit := s.MaxStatesFor(unicode)
+	if limit > config.MaxStreamStates {
+		return 0, fmt.Errorf("%s: streaming max_states is %d, over %d, the most a streaming table can number",
+			owner, limit, config.MaxStreamStates)
+	}
+	return limit, nil
+}
+
 // buildStreamPattern builds re's streaming automata. re streams (Streaming.On).
 func buildStreamPattern(re config.PatternEntry) (*streamPattern, error) {
 	owner := re.Owner()
@@ -49,7 +62,10 @@ func buildStreamPattern(re config.PatternEntry) (*streamPattern, error) {
 		return nil, fmt.Errorf("%s: %w", owner, err)
 	}
 	pg, _ := compileProg(tr) // syntax.Compile never fails (see detectUnicodeRune)
-	limit := re.Streaming.MaxStatesFor(rp.unicode())
+	limit, err := streamMaxStates(owner, re.Streaming, rp.unicode())
+	if err != nil {
+		return nil, err
+	}
 	sp := &streamPattern{}
 	if re.MatchFunc != "" {
 		if sp.match, err = buildAnchoredAuto(pg, limit); err != nil {
@@ -133,7 +149,10 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 		}
 		progs[i], _ = compileProg(tr) // syntax.Compile never fails (see detectUnicodeRune)
 	}
-	limit := sc.Streaming.MaxStatesFor(progs[0].unicode())
+	limit, err := streamMaxStates(owner, sc.Streaming, progs[0].unicode())
+	if err != nil {
+		return nil, err
+	}
 	ss := &streamSet{}
 	if sc.Find != "" {
 		autos := make([]*streamAuto, len(members))

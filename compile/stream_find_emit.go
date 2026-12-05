@@ -206,7 +206,10 @@ func notesRecs(keptCap uint64, recBytes int) (minRecs, maxRecs uint32) {
 // out from tableBase: the emit, its data segment, and one past the tables.
 func buildStreamFindEmit(re config.PatternEntry, rp resolvedProg, tableBase int64) (*streamFindEmit, []byte, int64, error) {
 	owner := re.Owner()
-	limit := re.Streaming.MaxStatesFor(rp.unicode())
+	limit, err := streamMaxStates(owner, re.Streaming, rp.unicode())
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	d, err := buildStreamFind(rp, limit, false)
 	if err != nil {
 		return nil, nil, 0, streamLimitError(owner, "its streaming find automaton", limit)

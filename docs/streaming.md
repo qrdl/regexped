@@ -83,15 +83,17 @@ streaming: true                # on, every setting at its default
 streaming: {}                  # the same
 streaming:
   unbounded_buffer: 64KiB      # allows an unbounded read-past (below); no default
-  max_input_buffer: 1MiB       # a find stream's input buffer; default: no limit of its own
+  max_input_buffer: 1MiB       # a find stream's input buffer; default: no limit of its own; at most 4 GiB − 1
   results_per_call: 16         # results one step collects from the module; default 1
-  max_states: 8192             # every automaton of the entry; default 4,096 (16,384 Unicode)
+  max_states: 8192             # every automaton of the entry; default 4,096 (16,384 Unicode), at most 65,536
   set_switch_window: 4KiB      # a set's find; default 4 KiB
 ```
 
 Sizes take the units `max_memory` takes (`KB`/`MB` = 1,000, `KiB`/`MiB` =
 1,024). `max_dfa_states` has no effect on a stream: its automata are bounded by
 `max_states`, and an automaton over it is a compile error naming the entry.
+`max_states` is at most 65,536 (a load error above it): a streaming table
+numbers its states in 16 bits.
 
 ## The model
 
@@ -284,7 +286,19 @@ largest chunk pushed plus the bytes kept) — and, with `unbounded_buffer`, its
 notes. `max_memory` counts EVERY open stream: a service that opens one stream
 per request shares one budget among them, and an adversarial input can make
 ONE stream's notes ask for memory, so out of memory from `step` is to be
-expected there.
+expected there. `regexped compile` WARNS for each streaming find with
+`unbounded_buffer` when `max_memory` is not set: each stream is capped, but
+nothing caps all of an instance's open streams together.
+
+WebAssembly memory NEVER SHRINKS: memory grown for streams — a burst of open
+streams, one stream's large input buffer or notes — stays the instance's after
+they close. Closed streams' memory is reused by the next ones; the instance
+gives it back only when it ends.
+
+A caller of the module's exports directly (not through a generated stub) hands
+over each stream's state block by address; the address is NOT CHECKED, so a
+block handed over must be the one `open` initialised (see
+[wasm.md](wasm.md)).
 
 `compile --verbose` reports each stream's state block, answer area, K and
 input-buffer minimum; `--verbose=full` its automaton and notes.
@@ -302,6 +316,14 @@ explicit:
 | component | dropping the resource | everything, inside the component |
 
 ## Costs
+
+**Streams are built for chunks of hundreds to thousands of bytes**, which is
+what a file, socket or HTTP body reader hands over. Every stream's code is
+optimised for that size: wherever a faster walk over 100 bytes and more costs
+something on a tiny chunk, the tiny chunk pays. A push of a few bytes costs
+more per byte than a push of a few hundred, so a caller whose source delivers
+small pieces (a byte or a short token at a time) should collect them into a
+larger chunk before pushing.
 
 Measured in FUEL (WASM instructions, exact): a pattern's find stream at 4 KB
 chunks against the whole-input find drive of the same pattern (one call per

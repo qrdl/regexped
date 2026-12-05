@@ -128,7 +128,7 @@ func refIsStart(in []byte, p int) bool {
 			continue
 		}
 		r, size := utf8.DecodeRune(in[q:])
-		return !((r != utf8.RuneError || size > 1) && size > p-q)
+		return (r == utf8.RuneError && size <= 1) || size <= p-q
 	}
 	return true
 }

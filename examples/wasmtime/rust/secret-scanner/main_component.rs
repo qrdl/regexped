@@ -64,8 +64,8 @@ fn main() -> Result<()> {
         // One call per matching POSITION, as in the module route. Every match in
         // a batch shares a start; an empty batch means the scan is finished.
         //
-        // The inner Result is the interface's own `error-code`: a Backtracking
-        // member exhausted its frame budget, so what remains is UNKNOWN. It is
+        // The inner Result is the interface's own `error-code`: the search ran
+        // out of memory, so what remains is UNKNOWN. It is
         // NOT "no more matches", which is why it cannot simply end the loop.
         let batch = match sets.scan_secrets().call_next(&mut store, scan)? {
             Ok(batch) => batch,

@@ -39,7 +39,10 @@ func goStub(cfg config.BuildConfig, out string) error {
 		return fmt.Errorf("generate Go stub: %w", err)
 	}
 	shapes := newSetShapes(cfg)
-	setBody, setNeedsIter := genGoSetBodyCounted(cfg, shapes, mc)
+	setBody, setNeedsIter, err := genGoSetBodyCounted(cfg, shapes, mc)
+	if err != nil {
+		return fmt.Errorf("generate Go stub: %w", err)
+	}
 	for _, s := range cfg.Sets {
 		if s.Find != "" && !s.Streaming.On {
 			blocks := sizes[s.Find].Blocks
@@ -117,15 +120,15 @@ func goStub(cfg config.BuildConfig, out string) error {
 // genGoSetBody generates Go set wrappers (body only, no file header or imports).
 // Returns (body string, needsIter bool).
 // Uses unified SetMatch for all match ops; SetAnchorMatch is removed.
-func genGoSetBody(cfg config.BuildConfig, shapes *setShapes) (string, bool) {
+func genGoSetBody(cfg config.BuildConfig, shapes *setShapes) (string, bool, error) {
 	return genGoSetBodyCounted(cfg, shapes, nil)
 }
 
 // genGoSetBodyCounted is genGoSetBody with the max_memory count; nil mc means
 // none.
-func genGoSetBodyCounted(cfg config.BuildConfig, shapes *setShapes, mc *memCount) (string, bool) {
+func genGoSetBodyCounted(cfg config.BuildConfig, shapes *setShapes, mc *memCount) (string, bool, error) {
 	if !hasSetExports(cfg) {
-		return "", false
+		return "", false, nil
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "// ---- set composition wrappers ----\n\n")
@@ -153,7 +156,7 @@ func genGoSetBodyCounted(cfg config.BuildConfig, shapes *setShapes, mc *memCount
 			for _, c := range s.Capabilities() {
 				src, err := genGoStream(cfg, c.Field, c.Name, sizes[c.Name].Stream, mc)
 				if err != nil {
-					src = "// " + err.Error() + "\n"
+					return "", false, err
 				}
 				out.WriteString(src)
 			}
@@ -568,13 +571,13 @@ func (iter *%[1]sIter) Matches() iter.Seq[SetMatch] {
 		}
 		out.WriteString("\treturn \"\"\n}\n\n")
 	}
-	return out.String(), needsIter
+	return out.String(), needsIter, nil
 }
 
 // genGoSetSection is kept for backward compatibility with tests.
 func genGoSetSection(cfg config.BuildConfig, _ string) string {
-	body, needsIter := genGoSetBody(cfg, newSetShapes(cfg))
-	if body == "" {
+	body, needsIter, err := genGoSetBody(cfg, newSetShapes(cfg))
+	if err != nil || body == "" {
 		return ""
 	}
 	if needsIter {

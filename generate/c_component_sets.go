@@ -312,8 +312,8 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
     /* cap >= %[5]s >= count, so every match of this position fits. */
     for (unsigned int i = 0; i < count; i++) {
         buf[i].pattern_id = (int)rx_cabi_u32(raw + %[7]d * i);
-        buf[i].start = (ptrdiff_t)rx_cabi_u32(raw + %[7]d * i + 4);
-        buf[i].end = (ptrdiff_t)rx_cabi_u32(raw + %[7]d * i + 8);
+        buf[i].start = (size_t)rx_cabi_u32(raw + %[7]d * i + 4);
+        buf[i].end = (size_t)rx_cabi_u32(raw + %[7]d * i + 8);
     }
     /* Every tuple in one call shares a start. The component already advanced
        its own position; the struct records the MODULE format's meaning, the

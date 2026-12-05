@@ -504,8 +504,8 @@ func genCComponentFind(importModule, funcName, witFunc string) string {
         /* Kept in step with the component's own position, so a caller reading
            it sees the module format's meaning: the next position to try. */
         iter->offset = (end > start) ? end : start + 1;
-        out_match->start = (ptrdiff_t)start;
-        out_match->end   = (ptrdiff_t)end;
+        out_match->start = (size_t)start;
+        out_match->end   = (size_t)end;
         return 1;
     }
     return 0;

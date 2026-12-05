@@ -55,6 +55,33 @@ func TestStreamCompileErrors(t *testing.T) {
 			}
 		}
 	}
+	// max_states over 65,536 in a config built in code (the load refuses it
+	// in a file): a table entry keeps a state's number in 16 bits.
+	over := streamOn("max_states", "65537")
+	want := "streaming max_states is 65537, over 65536"
+	for _, c := range []struct {
+		name string
+		re   config.PatternEntry
+	}{
+		{"match_func", config.PatternEntry{Regexp: `a[ab]{15}c`, MatchFunc: "m", Streaming: over}},
+		{"find_func", config.PatternEntry{Regexp: `a[ab]{15}c`, FindFunc: "f", Streaming: over}},
+	} {
+		if _, _, err := Compile([]config.PatternEntry{c.re}, 0, true); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s over 65,536: %v", c.name, err)
+		}
+		if _, err := buildStreamPattern(c.re); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s over 65,536, buildStreamPattern: %v", c.name, err)
+		}
+	}
+	sc := config.SetConfig{Name: "s", Find: "f", Regexps: []string{`a`}, Streaming: over}
+	if _, err := buildStreamSet(config.BuildConfig{Sets: []config.SetConfig{sc}}, sc); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("set over 65,536: %v", err)
+	}
+	// 65,536 itself is admitted.
+	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a[ab]{3}c`, MatchFunc: "m", FindFunc: "f",
+		Streaming: streamOn("max_states", "65536")}}, 0, true); err != nil {
+		t.Errorf("max_states 65,536: %v", err)
+	}
 	// The opt-in builds it, notes and all; match_func alongside.
 	sp, err := buildStreamPattern(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", MatchFunc: "m", Streaming: streamOn("unbounded_buffer", "64KB")})
 	if err != nil || sp.readPast != streamReadPastUnbounded || sp.match == nil || len(sp.find.rows) == 0 {

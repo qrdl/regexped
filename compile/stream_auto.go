@@ -459,10 +459,7 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 	}
 	// A pending start: a position whose empty match is recorded only if the
 	// sequence turns out to break. Only the earliest one matters.
-	newPend := false
-	if pendingPos && searching && !cl.hit && !pendAlive && b.startHits[s.ctx][next] {
-		newPend = true
-	}
+	newPend := pendingPos && searching && !cl.hit && !pendAlive && b.startHits[s.ctx][next]
 
 	act := sfAction{rec: sfNoRec, fresh: -1}
 	rej := s.rejected

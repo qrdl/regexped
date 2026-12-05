@@ -345,6 +345,44 @@ func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string
 	_ = binary.LittleEndian
 }
 
+// A scan_all stream that one push completes: finish answers an empty list and
+// writes no id at it. It wrote the completing push's ids there — past the end
+// of a list allocated for none, over the allocator's next block.
+func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(componentStreamConfig), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	n := names["ssl"]
+	handle := h.call(n.Constructor)
+	ptr, l := h.lower([]byte("ab foo1 a x"))
+	ret := h.call(n.Push, handle, ptr, l)
+	if h.b8(ret) != 0 || h.b8(ret+12) != 1 || h.u32(ret+8) != 3 {
+		t.Fatalf("push: %v, want 3 ids and complete", h.mem.UnsafeData(h.store)[ret:ret+16])
+	}
+	h.post(n.Push, ret)
+	ret = h.call(n.Finish, handle)
+	if h.b8(ret) != 0 || h.u32(ret+8) != 0 {
+		t.Fatalf("finish: %v, want an empty list", h.mem.UnsafeData(h.store)[ret:ret+12])
+	}
+	p := int32(h.u32(ret + 4))
+	if h.u32(p) == 0 && h.u32(p+4) == 1 && h.u32(p+8) == 2 {
+		t.Errorf("finish wrote the ids 0, 1, 2 at its empty list %d", p)
+	}
+	h.post(n.Finish, ret)
+	h.call(n.Dtor, handle)
+}
+
 // Under max_memory a find stream's push that cannot grow its input buffer
 // answers out-of-memory with nothing taken, and a smaller push afterwards is
 // taken (D10 (b)); the stream is not dead.

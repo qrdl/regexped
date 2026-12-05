@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,13 +123,34 @@ func (r *Reporter) noteModule(g *moduleGlobals) {
 	}
 }
 
-// WarnUnboundedMemory warns, once, when the module carries Backtracking code
-// and the config sets no max_memory: that engine's frame stacks and fallback
-// memo grow with the input, so without a cap an adversarial input can grow
-// the module's memory until the host runs out of it. With a cap the search
-// answers "unknown" (-2) instead. rep is the Reporter the compile filled.
+// WarnUnboundedMemory warns when the config sets no max_memory and something
+// in it grows memory without one. Once when the module carries Backtracking
+// code: that engine's frame stacks and fallback memo grow with the input, so
+// without a cap an adversarial input can grow the module's memory until the
+// host runs out of it; with a cap the search answers "unknown" (-2) instead.
+// And once per streaming find with unbounded_buffer: each of its streams
+// keeps up to that many bytes, plus their notes, and nothing caps the streams
+// of an instance together. rep is the Reporter the compile filled.
 func WarnUnboundedMemory(cfg config.BuildConfig, rep *Reporter) {
-	if rep == nil || !rep.Backtracking || cfg.MaxMemory.IsSet() {
+	if cfg.MaxMemory.IsSet() {
+		return
+	}
+	warnStream := func(owner string, st config.StreamingConfig) {
+		slog.Warn(fmt.Sprintf("%s keeps up to %s per stream (unbounded_buffer) and max_memory is not set: nothing limits the memory of all its open streams together",
+			owner, st.UnboundedBuffer),
+			"hint", "set max_memory (for example `max_memory: 64MiB`): a stream that would need more answers the out-of-memory error instead of growing memory")
+	}
+	for _, re := range cfg.Patterns {
+		if re.Streaming.On && re.FindFunc != "" && re.Streaming.UnboundedBuffer.IsSet() {
+			warnStream(re.Owner(), re.Streaming)
+		}
+	}
+	for _, sc := range cfg.Sets {
+		if sc.Streaming.On && sc.Find != "" && sc.Streaming.UnboundedBuffer.IsSet() {
+			warnStream("set "+strconv.Quote(sc.Name), sc.Streaming)
+		}
+	}
+	if rep == nil || !rep.Backtracking {
 		return
 	}
 	slog.Warn("Backtracking engine selected and max_memory is not set: memory is not limited, possible out-of-memory on adversarial input",

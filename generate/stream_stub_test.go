@@ -388,6 +388,29 @@ void *malloc(size_t n) {
     return arena + top - n;
 }
 void free(void *p) { (void)p; }
+/* memcpy / memmove: the stub copies with them where libc is there. */
+void *memcpy(void *d, const void *src, size_t n) {
+    volatile unsigned char *p = d;
+    const unsigned char *q = src;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = q[i];
+    }
+    return d;
+}
+void *memmove(void *d, const void *src, size_t n) {
+    volatile unsigned char *p = d;
+    const unsigned char *q = src;
+    if (p < q) {
+        for (size_t i = 0; i < n; i++) {
+            p[i] = q[i];
+        }
+    } else {
+        while (n--) {
+            p[n] = q[n];
+        }
+    }
+    return d;
+}
 void *realloc(void *p, size_t n) {
     unsigned char *q = malloc(n);
     if (q && p) {
@@ -416,6 +439,97 @@ static void scribble_notes(void) {
     if (f##_set_input(&s, in_buf, f##_input_min() > 64 ? f##_input_min() : 64) != 0) return ERRV; \
     if (f##_notes_max() && f##_set_notes(&s, notes_buf, f##_notes_max()) != 0) return ERRV; \
 } while (0)
+
+/* The caller's buffer full of bytes not stepped over: push takes none and
+   answers 0, not an error; after a step the next push takes bytes. */
+__attribute__((export_name("full")))
+unsigned full(void) {
+    rx_mail_find_stream_t s;
+    rx_match_t m;
+    unsigned char text[256];
+    size_t cap = mail_find_input_min();
+    unsigned ok = 0;
+    volatile unsigned char *t = text;
+    for (size_t k = 0; k < sizeof text; k++) {
+        t[k] = 'x';
+    }
+    if (cap >= sizeof text || mail_find_open(&s) != 0) return 0;
+    if (mail_find_set_input(&s, in_buf, cap) == 0 &&
+        mail_find_push(&s, text, cap) == (int)cap &&
+        mail_find_push(&s, text, 1) == 0 &&
+        mail_find_step(&s, &m) == RX_STEP_NEED_INPUT &&
+        mail_find_push(&s, text, 1) == 1) {
+        ok = 1;
+    }
+    mail_find_close(&s);
+    return ok;
+}
+
+/* Runs of 100 letters, never z, over more bytes than unb_find's buffer
+   (a\w*z|a reads from each a to the run's end, then re-reads from the kept
+   bytes): the buffer fills and the bytes kept are moved to its start (the
+   stub's RX_STREAM_MOVE_), then re-read. The letters vary, so bytes not moved
+   differ from those that should have been. Every a is a match of its own,
+   found where it is. */
+static unsigned char runs[101 * 700];
+__attribute__((export_name("moved")))
+unsigned moved(void) {
+    rx_unb_find_stream_t s;
+    rx_match_t m;
+    size_t sent = 0;
+    size_t next = 0;
+    unsigned ok = 1;
+    for (size_t k = 0; k < sizeof runs; k++) {
+        unsigned char c = (unsigned char)('a' + (k * 7 + k / 101) % 25);
+        runs[k] = k % 101 == 100 ? ' ' : c;
+    }
+    if (unb_find_open(&s) != 0) return 0;
+    scribble_notes();
+    if (unb_find_set_input(&s, in_buf, unb_find_input_min()) != 0 ||
+        unb_find_set_notes(&s, notes_buf, unb_find_notes_max()) != 0) {
+        unb_find_close(&s);
+        return 0;
+    }
+    for (;;) {
+        int r = unb_find_step(&s, &m);
+        if (r == RX_STEP_MATCH) {
+            while (next < sizeof runs && runs[next] != 'a') {
+                next++;
+            }
+            if (m.start != next || m.end != next + 1) {
+                ok = 0;
+            }
+            next++;
+            continue;
+        }
+        if (r == RX_STEP_DONE) {
+            break;
+        }
+        if (r != RX_STEP_NEED_INPUT) {
+            ok = 0;
+            break;
+        }
+        if (sent == sizeof runs) {
+            if (unb_find_finish(&s) != 0) {
+                ok = 0;
+                break;
+            }
+            continue;
+        }
+        size_t n = sizeof runs - sent < 4096 ? sizeof runs - sent : 4096;
+        int t = unb_find_push(&s, runs + sent, n);
+        if (t < 0) {
+            ok = 0;
+            break;
+        }
+        sent += (size_t)t;
+    }
+    unb_find_close(&s);
+    while (next < sizeof runs && runs[next] != 'a') {
+        next++;
+    }
+    return ok && next == sizeof runs;
+}
 `)
 	}
 	fmt.Fprintf(&b, `
@@ -562,6 +676,40 @@ DRIVE_IDS(sx_any, 1)
 DRIVE_IDS(sx_all, 0)
 DRIVE_IDS(sx_many, 1)
 DRIVE_IDS(sx_mall, 0)
+
+/* Positions at 2 GiB or later (rebased there) are reported, and read as
+   they are: a match_func stream's end, a find stream's start and end. */
+__attribute__((export_name("far")))
+unsigned far(void) {
+    rx_abc_match_stream_t s;
+    rx_mail_find_stream_t f;
+    rx_match_t m;
+    unsigned ok = 0;
+    if (abc_match_open(&s) != 0) return 0;
+    if (abc_match_rebase(&s, 0x80000000u) == 0 &&
+        abc_match_push(&s, (const unsigned char *)"abbc", 4) == 4 &&
+        abc_match_finish(&s) == 0 &&
+        abc_match_step(&s, &m) == RX_STEP_MATCH &&
+        (unsigned long long)m.end == 0x80000004ull &&
+        abc_match_step(&s, &m) == RX_STEP_DONE) {
+        ok = 1;
+    }
+    abc_match_close(&s);
+    if (!ok || mail_find_open(&f) != 0) return 0;
+    GIVE(mail_find, f);
+    ok = 0;
+    if (mail_find_rebase(&f, 0xFFFFFF00u) == 0 &&
+        mail_find_push(&f, (const unsigned char *)" ab@cd.com", 10) == 10 &&
+        mail_find_finish(&f) == 0 &&
+        mail_find_step(&f, &m) == RX_STEP_MATCH &&
+        (unsigned long long)m.start == 0xFFFFFF01ull &&
+        (unsigned long long)m.end == 0xFFFFFF0Aull &&
+        mail_find_step(&f, &m) == RX_STEP_DONE) {
+        ok = 1;
+    }
+    mail_find_close(&f);
+    return ok;
+}
 
 __attribute__((export_name("line")))
 unsigned line(int k) {
@@ -795,7 +943,7 @@ func TestStreamStubs(t *testing.T) {
 			t.Fatalf("generate wrote no consumer world: %v", err)
 		}
 		end := strings.LastIndex(string(cw), "}")
-		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n" + string(cw[end:])
+		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" + string(cw[end:])
 		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -808,6 +956,11 @@ func TestStreamStubs(t *testing.T) {
 		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
 		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
 		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		cmd := exec.Command("wasmtime", "run", "--invoke", "far()", "composed.wasm")
+		cmd.Dir = dir
+		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
+		}
 		compare(t, func(k int) uint32 {
 			cmd := exec.Command("wasmtime", "run", "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")
 			cmd.Dir = dir
@@ -823,22 +976,54 @@ func TestStreamStubs(t *testing.T) {
 		})
 	})
 
-	for _, alloc := range []bool{true, false} {
-		t.Run(fmt.Sprintf("c alloc=%v", alloc), func(t *testing.T) {
+	// The push's copies three ways: libc's memcpy / memmove (alloc), and with
+	// no libc memory.copy (bulk memory) or the stub's byte loop.
+	for _, v := range []struct{ alloc, bulk bool }{{true, false}, {false, false}, {false, true}} {
+		alloc := v.alloc
+		t.Run(fmt.Sprintf("c alloc=%v bulk=%v", alloc, v.bulk), func(t *testing.T) {
 			clang := wasiClang(t)
 			if clang == "" {
 				t.Skip("no clang that targets wasm32-wasi")
 			}
 			files := map[string]string{"guest.c": streamStubCDriver(alloc)}
-			flag := "-DRX_SET_CACHE=0"
+			flags := []string{"-DRX_SET_CACHE=0"}
 			if alloc {
 				files["inc/stdlib.h"] = "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"
-				flag = "-DRX_SET_CACHE=1"
+				files["inc/string.h"] = "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
+				flags = []string{"-DRX_SET_CACHE=1"}
+			}
+			if v.bulk {
+				flags = append(flags, "-mbulk-memory")
+			} else {
+				flags = append(flags, "-mno-bulk-memory")
 			}
 			dir := setup(t, "stubs.h", files)
-			run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
-				flag, "-isystem", "inc", "-o", "guest.wasm", "guest.c", "stubs.c")
+			args := append([]string{"--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror"}, flags...)
+			run(t, dir, nil, clang, append(args, "-isystem", "inc", "-o", "guest.wasm", "guest.c", "stubs.c")...)
+			if wat, err := exec.Command("wasm-tools", "print", filepath.Join(dir, "guest.wasm")).Output(); err == nil {
+				if got := strings.Contains(string(wat), "memory.copy"); got != v.bulk {
+					t.Errorf("memory.copy in the guest: %v, want %v", got, v.bulk)
+				}
+			}
 			run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+			for _, c := range []struct {
+				fn, what string
+				on       bool
+			}{
+				{"full", "a full caller's buffer", !alloc},
+				{"moved", "a match moved to the start of a caller's buffer", !alloc},
+				{"far", "a match_func stream's end past 2 GiB", true},
+			} {
+				if !c.on {
+					continue
+				}
+				cmd := exec.Command("wasmtime", "run", "--invoke", c.fn, "merged.wasm")
+				cmd.Dir = dir
+				out, err := cmd.Output()
+				if err != nil || strings.TrimSpace(string(out)) != "1" {
+					t.Errorf("%s: %v %q, want 1", c.what, err, out)
+				}
+			}
 			compare(t, func(k int) uint32 {
 				cmd := exec.Command("wasmtime", "run", "--invoke", "line", "merged.wasm", strconv.Itoa(k))
 				cmd.Dir = dir
@@ -941,7 +1126,7 @@ func TestStreamStubSources(t *testing.T) {
 			// The generators' own nets, under the check above: an error, or —
 			// where a set's part cannot return one — the message in the stub.
 			err := generateStub(cfg, st, out)
-			if len(cfg.Sets) > 0 && (st == "rust" || st == "go") {
+			if len(cfg.Sets) > 0 && st == "rust" {
 				if src, rerr := os.ReadFile(out); err != nil || rerr != nil || !strings.Contains(string(src), "no stream sizes") {
 					t.Errorf("%s set: %v %v", st, err, rerr)
 				}
@@ -1371,6 +1556,8 @@ var streamMemX2 = strings.Repeat("x aaz aa q", 50)
 
 const streamMemCut = "xa\U0001F600az"
 
+var streamMemX3 = strings.Repeat("x aaz aa q", 2000)
+
 func streamMemWant(x string) uint32 {
 	h := diffBasis
 	ms := regexp.MustCompile(`a\w*z|a`).FindAllStringIndex(x, -1)
@@ -1641,6 +1828,20 @@ void *memcpy(void *d, const void *src, size_t n) {
     }
     return d;
 }
+void *memmove(void *d, const void *src, size_t n) {
+    volatile unsigned char *p = d;
+    const unsigned char *q = src;
+    if (p < q) {
+        for (size_t i = 0; i < n; i++) {
+            p[i] = q[i];
+        }
+    } else {
+        while (n--) {
+            p[n] = q[n];
+        }
+    }
+    return d;
+}
 static unsigned char arena[48 << 20];
 static size_t top;
 void *malloc(size_t n) {
@@ -1865,6 +2066,39 @@ const out = [];
     s.close();
     out.push(ok && first === 2 && carry === '' ? mix(h, cnt) : 0);
 }
+{
+    // A push that moves the kept bytes out and then cannot grow: refused, and
+    // the module still learns of the bytes moved, so the retry's matches are
+    // at the right positions. No rebase: positions from the stream's start.
+    const x = enc.encode('x aaz aa q'.repeat(2000));
+    const s = rx.unb_find();
+    let h = basis, cnt = 0, ok = true, refused = 0;
+    const drain = () => {
+        for (;;) {
+            const st = s.step();
+            if (st.kind === rx.STEP_MATCH) { h = mix(mix(h, st.start), st.end); cnt++; continue; }
+            return st.kind === rx.STEP_NEED_INPUT;
+        }
+    };
+    drain();
+    let sent = s.push(x.subarray(0, 100));
+    drain();
+    const fill = [];
+    try { for (;;) fill.push(rx.unb_find()); } catch {}
+    try { s.push(x.subarray(sent)); ok = false; } catch (e) { refused = /memory/.test(String(e.message)) ? 1 : 0; }
+    for (let i = fill.length - 1; i >= 0; i--) fill[i].close();
+    while (ok && sent < x.length) {
+        const n = s.push(x.subarray(sent));
+        sent += n;
+        if (!drain()) ok = false;
+    }
+    if (ok) {
+        s.finish();
+        if (drain()) ok = false;
+    }
+    s.close();
+    out.push(ok && refused ? mix(h, cnt) : 0);
+}
 console.log(out.join('\n'));
 `
 }
@@ -1980,12 +2214,19 @@ func TestStreamStubMemory(t *testing.T) {
 	}
 	check := func(t *testing.T, got []uint32, cut bool) {
 		t.Helper()
-		if len(got) != 6 {
-			t.Fatalf("%d values, want 6: %v", len(got), got)
+		want := 6
+		if cut {
+			want = 7 // JS/TS: also a refused push that moved kept bytes, retried
+		}
+		if len(got) != want {
+			t.Fatalf("%d values, want %d: %v", len(got), want, got)
 		}
 		last := uint32(1)
 		if cut {
 			last = streamMemWant(streamMemCut)
+			if got[6] != streamMemWant(streamMemX3) {
+				t.Errorf("a refused push that moved kept bytes, retried: value 6 = %d", got[6])
+			}
 		}
 		for k, c := range []struct {
 			what string
@@ -2066,7 +2307,8 @@ func TestStreamStubMemory(t *testing.T) {
 			t.Skip("no clang that targets wasm32-wasi")
 		}
 		dir := setup(t, "stubs.h", map[string]string{"guest.c": streamMemCDriver(),
-			"stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"}, false)
+			"stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n",
+			"string.h": "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"}, false)
 		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
 			"-DRX_SET_CACHE=1", "-isystem", ".", "-o", "guest.wasm", "guest.c", "stubs.c")
 		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
@@ -2113,13 +2355,22 @@ func TestStreamStubMemory(t *testing.T) {
 	})
 }
 
-// A TypeScript stub with only find streams, or only one-shot streams,
-// declares nothing it does not use: tsc refuses an unused declaration.
+// A TypeScript stub with only find streams, or only one-shot streams, or
+// only a set's one-shot streams, declares nothing it does not use: tsc
+// refuses an unused declaration. A set's one-shot stream has no rebase (it
+// reports no positions), a match_func stream has: in TS a call of the first
+// is a compile error.
 func TestTSStreamStubsCompileAlone(t *testing.T) {
 	on := config.StreamingConfig{On: true}
-	for _, re := range []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: on}, {Regexp: `a+`, MatchFunc: "m", Streaming: on}} {
+	set := []config.SetConfig{{Name: "s", ScanAny: "sa", Patterns: config.PatternSelector{All: true}, Streaming: on}}
+	for _, cfg := range []config.BuildConfig{
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: on}}},
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, MatchFunc: "m", Streaming: on}}},
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, Name: "a"}}, Sets: set},
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, Name: "a", MatchFunc: "m", Streaming: on}}, Sets: set},
+	} {
 		dir := t.TempDir()
-		cfg := config.BuildConfig{StubType: "ts", WasmFile: "rx.wasm", Patterns: []config.PatternEntry{re}}
+		cfg.StubType, cfg.WasmFile = "ts", "rx.wasm"
 		if err := CmdGenerateStub(cfg, filepath.Join(dir, "stubs.ts")); err != nil {
 			t.Fatal(err)
 		}
@@ -2129,10 +2380,25 @@ func TestTSStreamStubsCompileAlone(t *testing.T) {
 		}
 		if _, err := transpileTS(t, dir, string(src)); err != nil {
 			if strings.Contains(err.Error(), "error TS") {
-				t.Errorf("%+v: %v", re, err)
+				t.Errorf("%+v: %v", cfg, err)
 			} else {
 				t.Skip(err)
 			}
+		}
+		if len(cfg.Sets) == 0 || cfg.Patterns[0].MatchFunc == "" {
+			continue
+		}
+		// rebase: m's compiles, sa's is refused.
+		if _, err := transpileTS(t, dir, string(src)+"export function good(): void { m().rebase(0); }\n"); err != nil {
+			t.Errorf("match_func rebase: %v", err)
+		}
+		tsDir := filepath.Join(dir, "ts")
+		if err := os.WriteFile(filepath.Join(tsDir, "stubs.ts"), append(src, "export function bad(): void { sa().rebase(0); }\n"...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("tsc", "-p", tsDir).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Property 'rebase' does not exist") {
+			t.Errorf("a set's one-shot stream's rebase compiled: %v\n%s", err, out)
 		}
 	}
 }

@@ -2865,6 +2865,11 @@ func TestUnicodeModeLimits(t *testing.T) {
 			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
 				"because its search DFA needs 7252 states, over 1024 (max_dfa_states; raise it",
 				"over max_bt_instructions (20000); raise max_bt_instructions to at least 23303"}},
+		// The same beside a STREAMING find_func, which builds no whole-input
+		// find: the search body is still the groups_func's.
+		{"groups beside a streaming find", config.PatternEntry{Name: "p", Regexp: `\pL{25}(x)`, GroupsFunc: "g", FindFunc: "f", Streaming: streamOn()},
+			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
+				"because its search DFA needs 7252 states"}},
 	} {
 		r, err := compileReport(c.re, CompileOptions{MaxDFAStates: 1024})
 		if !errors.Is(err, ErrBTProgramTooLarge) {
@@ -2931,7 +2936,8 @@ func TestUnicodeModeLimits(t *testing.T) {
 // TestWarnUnboundedMemory: `regexped compile` warns, once, when the module
 // carries Backtracking code and the config sets no max_memory — through a
 // pattern's own engine and through a set-bearing build alike — and is silent
-// with a cap, or with no Backtracking code at all.
+// with a cap, or with no Backtracking code at all; and once per streaming
+// find with unbounded_buffer, a pattern's or a set's, with no max_memory.
 func TestWarnUnboundedMemory(t *testing.T) {
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -2942,6 +2948,14 @@ func TestWarnUnboundedMemory(t *testing.T) {
 	bt := config.PatternEntry{Name: "bt", Regexp: `^(aa|a)*b`, GroupsFunc: "bt_groups"}
 	dfa := config.PatternEntry{Name: "dfa", Regexp: `abc`, FindFunc: "dfa_find"}
 	set := []config.SetConfig{{Name: "s", Find: "s_find", Patterns: config.PatternSelector{Names: []string{"dfa"}}}}
+	kb, err := config.ParseMemorySize("64KiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unb := config.StreamingConfig{On: true, UnboundedBuffer: kb}
+	ubuf := config.PatternEntry{Name: "u", Regexp: `a\w*z|a`, FindFunc: "u_find", Streaming: unb}
+	ubuf2 := config.PatternEntry{Name: "u2", Regexp: `b\w*z|b`, FindFunc: "u2_find", Streaming: unb}
+	ubufSet := []config.SetConfig{{Name: "us", Find: "us_find", Regexps: []string{`a\w*z|a`}, Streaming: unb}}
 	cases := []struct {
 		name string
 		cfg  config.BuildConfig
@@ -2952,6 +2966,12 @@ func TestWarnUnboundedMemory(t *testing.T) {
 		{"no backtracking", config.BuildConfig{Patterns: []config.PatternEntry{dfa}}, 0},
 		{"backtracking beside a set, no cap", config.BuildConfig{Patterns: []config.PatternEntry{bt, dfa}, Sets: set}, 1},
 		{"a set, no backtracking", config.BuildConfig{Patterns: []config.PatternEntry{dfa}, Sets: set}, 0},
+		// A streaming find with unbounded_buffer: once per entry, a set's too.
+		{"unbounded_buffer, no cap", config.BuildConfig{Patterns: []config.PatternEntry{ubuf, ubuf2}}, 2},
+		{"unbounded_buffer, capped", config.BuildConfig{Patterns: []config.PatternEntry{ubuf}, MaxMemory: capped}, 0},
+		{"bounded streaming find", config.BuildConfig{Patterns: []config.PatternEntry{
+			{Name: "b", Regexp: `abc`, FindFunc: "b_find", Streaming: config.StreamingConfig{On: true}}}}, 0},
+		{"a set's find with unbounded_buffer", config.BuildConfig{Patterns: []config.PatternEntry{dfa}, Sets: ubufSet}, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

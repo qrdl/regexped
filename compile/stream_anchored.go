@@ -142,6 +142,85 @@ func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 	return a, nil
 }
 
+// minimizeAnchored merges a's indistinguishable states — same accept, same
+// deadness, transitions into the same classes — by Moore refinement over the
+// byte classes. A state carries the previous byte's kind (ctx) whether or not
+// the program has an assertion that reads it, so `[^,\n]*` is two or three
+// states that alternate with the kind of byte read, and none of them loops on
+// itself; merged, it is one state that does, which the push's loop skip needs
+// (stream_emit.go). Every dead state merges into one, whose row loops to
+// itself. Past maxMinimizeDFAPasses passes a is returned unchanged:
+// merging over a partition that has not settled would be unsound.
+func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
+	n, nc := len(a.states), len(a.reps)
+	cls := make([]int32, n)
+	for s := range n {
+		switch {
+		case a.dead[s]:
+			cls[s] = 0
+		case a.accept[s]:
+			cls[s] = 1
+		default:
+			cls[s] = 2
+		}
+	}
+	key := make([]byte, 4*(nc+1))
+	// The classes there are: refinement has settled when a pass makes no new
+	// one, so the count must be the real one (a state set with no accepting
+	// state has two, not three).
+	num := 0
+	for _, has := range [3]bool{slices.Contains(cls, 0), slices.Contains(cls, 1), slices.Contains(cls, 2)} {
+		if has {
+			num++
+		}
+	}
+	for pass := 0; ; pass++ {
+		if pass >= maxMinimizeDFAPasses {
+			return a
+		}
+		ids := make(map[string]int32, num)
+		next := make([]int32, n)
+		for s := range n {
+			binary.LittleEndian.PutUint32(key, uint32(cls[s])) //nolint:gosec // a class, below n
+			for c := range nc {
+				binary.LittleEndian.PutUint32(key[4+4*c:], uint32(cls[a.trans[s*nc+c]])) //nolint:gosec // a class
+			}
+			id, ok := ids[string(key)]
+			if !ok {
+				id = int32(len(ids)) //nolint:gosec // below n
+				ids[string(key)] = id
+			}
+			next[s] = id
+		}
+		cls = next
+		if len(ids) == num {
+			break
+		}
+		num = len(ids)
+	}
+	if num == n {
+		return a
+	}
+	return mergeAnchored(a, cls, num)
+}
+
+// mergeAnchored is a with state s renamed to to[s], over num states; states
+// given one name must behave alike (one representative is kept).
+func mergeAnchored(a *anchoredAuto, to []int32, num int) *anchoredAuto {
+	nc := len(a.reps)
+	b := &anchoredAuto{prog: a.prog, classOf: a.classOf, reps: a.reps,
+		states: make([]*anState, num), trans: make([]int32, num*nc),
+		accept: make([]bool, num), dead: make([]bool, num), start: to[a.start]}
+	for s := range a.states {
+		k := int(to[s])
+		b.states[k], b.accept[k], b.dead[k] = a.states[s], a.accept[s], a.dead[s]
+		for c := range nc {
+			b.trans[k*nc+c] = to[a.trans[s*nc+c]]
+		}
+	}
+	return b
+}
+
 // anchoredProduct is a product of anchored automata.
 type anchoredProduct struct {
 	members []int

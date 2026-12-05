@@ -97,7 +97,7 @@ const cComponentStreamRebase = `int {F}_rebase({T} *s, size_t y) {
 
 const cComponentMatchStream = `int {F}_open({T} *s) {
     if (!s) return RX_ERR_NULL_ARG;
-    s->answer = -1;
+    s->answered = 0;
     s->complete = 0;
     s->finished = 0;
     s->held = 0;
@@ -123,16 +123,19 @@ int {F}_finish({T} *s) {
     __attribute__((aligned(4))) unsigned char area[12] = {0};
     {FIN}((int)s->a[0], area);
     if (area[0] != 0) return rx_stream_err_(area[4]);
-    if (area[4] != 0) s->answer = (ptrdiff_t)rx_cabi_u32(area + 8);
+    if (area[4] != 0) {
+        s->answer = (size_t)rx_cabi_u32(area + 8);
+        s->answered = 1;
+    }
     s->finished = 1;
     return 0;
 }
 
 ` + cComponentStreamRebase + `int {F}_step({T} *s, rx_match_t *m) {
-    if (s->answer >= 0) {
+    if (s->answered) {
         m->start = 0;
         m->end = s->answer;
-        s->answer = -1;
+        s->answered = 0;
         return RX_STEP_MATCH;
     }
     if (s->complete || s->finished) return RX_STEP_DONE;
@@ -274,12 +277,12 @@ int {F}_step({T} *s, int *id) {
 // cComponentFindStream is a find stream (a pattern's, or a set's when set).
 func cComponentFindStream(set bool, sz *compile.StreamSize) string {
 	entry, mtype := 2, "rx_match_t"
-	first := "    m->start = (ptrdiff_t)s->b[0];\n    m->end = (ptrdiff_t)s->b[1];"
-	kth := "        m->start = (ptrdiff_t)s->b[2 * s->at];\n        m->end = (ptrdiff_t)s->b[2 * s->at + 1];"
+	first := "    m->start = (size_t)s->b[0];\n    m->end = (size_t)s->b[1];"
+	kth := "        m->start = (size_t)s->b[2 * s->at];\n        m->end = (size_t)s->b[2 * s->at + 1];"
 	if set {
 		entry, mtype = 3, "rx_set_match_t"
-		first = "    m->pattern_id = (int)s->b[0];\n    m->start = (ptrdiff_t)s->b[1];\n    m->end = (ptrdiff_t)s->b[2];"
-		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (ptrdiff_t)s->b[3 * s->at + 1];\n        m->end = (ptrdiff_t)s->b[3 * s->at + 2];"
+		first = "    m->pattern_id = (int)s->b[0];\n    m->start = (size_t)s->b[1];\n    m->end = (size_t)s->b[2];"
+		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
 	}
 	limit := "0x7FFFFFFFu"
 	if sz.MaxInputBuffer.IsSet() {
@@ -373,7 +376,7 @@ int {F}_finish({T} *s) {
     }
     if (area[4] == 1) {
         regexped_cabi_release(mark);
-        m->start = (ptrdiff_t)rx_cabi_u32(area + 8);
+        m->start = (size_t)rx_cabi_u32(area + 8);
         m->end = 0;
         return RX_STEP_NEED_INPUT;
     }

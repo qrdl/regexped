@@ -1515,7 +1515,10 @@ func TestNamespacePrefixesOnlySharedSymbols(t *testing.T) {
 			{Name: "sec", Find: "scan_secrets", Patterns: config.PatternSelector{All: true}, EmitNameMap: true},
 		},
 	}
-	body, needsIter := genGoSetBody(cfg, newSetShapes(cfg))
+	body, needsIter, err := genGoSetBody(cfg, newSetShapes(cfg))
+	if err != nil {
+		t.Fatalf("genGoSetBody: %v", err)
+	}
 	single, _, err := genGoStubsBody(cfg.Patterns, cfg.ImportModule)
 	if err != nil {
 		t.Fatalf("genGoStubsBody: %v", err)

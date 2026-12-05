@@ -1582,7 +1582,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	if err == nil && p != nil && streamFind {
 		err = p.addStreamFind(re, rp, buildOpts.report())
 	}
-	if tl := (*btTooLarge)(nil); re.FindFunc == "" && errors.As(err, &tl) {
+	if tl := (*btTooLarge)(nil); body.FindFunc == "" && errors.As(err, &tl) {
 		tl.asGroupsSearch()
 	}
 	if err == nil && p != nil && wt != nil && wt.used {
@@ -1621,7 +1621,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	buildOpts.report().outputs(p.outGroups(), hasBatchHint(re.Hints))
 	p.report, p.reportIdx = buildOpts.report(), buildOpts.report().openIndex()
 	if rep := buildOpts.report(); rep != nil && rep.cur != nil && rep.cur.Find == "" &&
-		(re.FindFunc != "" || re.GroupsFunc != "") {
+		(body.FindFunc != "" || body.GroupsFunc != "") {
 		// Every find the classifier, the Backtracking find and the literal
 		// alternation do not name is a literal-chain body.
 		rep.findKind(findKindSpecialised, "a literal-chain body: one pass over the literal's hits")

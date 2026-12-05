@@ -243,15 +243,22 @@ regexped/
 │   │                          #   regression on ordinary finds, and only re-read bytes are waste
 │   ├── stream_emit.go         # STREAMING in WASM: a streaming match_func's ONE-SHOT exports
 │   │                          #   <f>_open/_push/_finish/_rebase (whole-input match, as the plain export:
-│   │                          #   the anchored automaton of stream_anchored.go, 4-byte table entries; push
-│   │                          #   scans the chunk in place, COMPLETE once dead, the end from finish). Every
+│   │                          #   the anchored automaton of stream_anchored.go, MINIMIZED (minimizeAnchored:
+│   │                          #   a state carries the previous byte's kind even with no assertion, so
+│   │                          #   `[^,\n]*` never looped on itself); 4-byte entries holding the next ROW's
+│   │                          #   byte offset (no multiply per byte); push scans the chunk in place 8 bytes
+│   │                          #   a turn with one dead test (the dead row loops to itself), and in a LOOP
+│   │                          #   SKIP state — numbered first, `state < skipLimit` once per turn — probes 16
+│   │                          #   bytes at a time to its exit set, a masked probe for the last 1-15 (address
+│   │                          #   >= 16). Streams are optimised for chunks of 100 B and more (docs/streaming.md
+│   │                          #   "Costs"). COMPLETE once dead, the end from finish). Every
 │   │                          #   call takes the caller's STATE BLOCK in memory 0; the module stores no
 │   │                          #   address and allocates nothing. StreamSize (SearchSize.Stream) tells a
 │   │                          #   stub the block's and answer area's sizes. internal/streamstub is the
 │   │                          #   harnesses' copy of what a stub does; re2test -stream drives it.
 │   │                          #   stream_find_emit.go: a streaming find_func's exports <f>_open/
 │   │                          #   _discardable/_push/_next/_finish/_rebase over the find automaton
-│   │                          #   (8-byte entries: next state, action index; actions by br_table), the
+│   │                          #   (4-byte entries: next state, action index; actions by br_table), the
 │   │                          #   input buffer the STUB owns and hands to next, which answers results,
 │   │                          #   NEED INPUT with the keep count, DONE, or WANT NOTES. An UNBOUNDED
 │   │                          #   read-past (unbounded_buffer: the cap on kept bytes, −15 past it, checked
@@ -1137,7 +1144,8 @@ max_memory:     100MB                # optional; declared as the module memory's
                                      #   throws RangeError, static size over it is a compile error.
                                      #   `compile` WARNS when the module carries Backtracking code and
                                      #   none is set (WarnUnboundedMemory; Reporter.Backtracking is the
-                                     #   fallback-scratch globals' existence, which every route sets).
+                                     #   fallback-scratch globals' existence, which every route sets),
+                                     #   and once per streaming find with unbounded_buffer
                                      #   With Backtracking code, a cap below static + 1 page (+1 more
                                      #   standalone) is a compile error: every Backtracking call would -2
 max_regexp_size: 4MiB                # optional; the most bytes any regexp may take once its references

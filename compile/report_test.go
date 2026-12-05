@@ -77,7 +77,7 @@ func TestReportSchemaFields(t *testing.T) {
 		"ReportSet.name", "ReportSet.split_out", "ReportSet.streams",
 		"ReportPattern.streams",
 		"ReportSizes.16MiB", "ReportSizes.1KiB", "ReportSizes.1MiB", "ReportSizes.64KiB",
-		"ReportStream.answer_bytes", "ReportStream.automaton", "ReportStream.byte_classes", "ReportStream.export", "ReportStream.idle_skip",
+		"ReportStream.answer_bytes", "ReportStream.automaton", "ReportStream.byte_classes", "ReportStream.export", "ReportStream.idle_skip", "ReportStream.loop_skip",
 		"ReportStream.of", "ReportStream.set_switch_window", "ReportStream.shape", "ReportStream.state_block_bytes", "ReportStream.states",
 		"ReportStream.read_past", "ReportStream.input_min", "ReportStream.max_input_buffer",
 		"ReportStream.unbounded", "ReportStream.notes_record_bytes", "ReportStream.notes_max_bytes",

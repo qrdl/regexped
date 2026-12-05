@@ -165,6 +165,9 @@ type ReportStream struct {
 	// IdleSkip is how a find stream crosses input while no attempt is alive
 	// ("": byte by byte).
 	IdleSkip string `json:"idle_skip,omitempty"`
+	// LoopSkip is how a match_func stream crosses a run of bytes that keep
+	// it in one state ("": byte by byte).
+	LoopSkip string `json:"loop_skip,omitempty"`
 	// Window, a set's find stream: set_switch_window, or "no effect" when
 	// the find is one automaton.
 	Window string `json:"set_switch_window,omitempty"`
@@ -1494,6 +1497,9 @@ func writeFull(w io.Writer, rep Report) {
 func writeStream(w io.Writer, indent string, st ReportStream) {
 	fmt.Fprintf(w, "%sstream: %s %s — %s, %s, %d states, %d byte classes; per open stream: state block %d B, answer area %d B\n",
 		indent, st.Of, st.Export, st.Shape, st.Automaton, st.States, st.Classes, st.StateBytes, st.OutBytes)
+	if st.LoopSkip != "" {
+		fmt.Fprintf(w, "%s        in a looping state: %s\n", indent, st.LoopSkip)
+	}
 	if st.Shape != "find" {
 		return
 	}

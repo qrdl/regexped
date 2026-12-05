@@ -79,6 +79,9 @@ const (
 	// costs about 290 states.
 	DefaultStreamMaxStates        = 4096
 	DefaultStreamMaxStatesUnicode = 16384
+	// MaxStreamStates is the most max_states may be: a streaming table
+	// entry keeps the next state's number in 16 bits.
+	MaxStreamStates = 1 << 16
 	// DefaultResultsPerCall is results_per_call unset.
 	DefaultResultsPerCall = 1
 	// DefaultSetSwitchWindow is set_switch_window unset, in bytes.
@@ -88,6 +91,9 @@ const (
 	// room for fewer a 4-byte character is never taken and the caller is
 	// stuck.
 	MinMaxInputBuffer = 4
+	// MaxMaxInputBuffer is the largest max_input_buffer: a wasm32 memory is
+	// 4 GiB, and a stub's limit is a 32-bit size.
+	MaxMaxInputBuffer = 1<<32 - 1
 	// UnboundedBufferHint is the starting value the messages suggest.
 	UnboundedBufferHint = "64KB"
 )
@@ -123,11 +129,19 @@ func (s *StreamingConfig) UnmarshalYAML(node ast.Node) error {
 				}
 			case streamKeyMaxStates:
 				err = out.MaxStates.UnmarshalYAML(val)
+				if err == nil && int(out.MaxStates) > MaxStreamStates {
+					return refuse(val, fmt.Sprintf("streaming: %s must be at most %d: a streaming table numbers its states in 16 bits",
+						name, MaxStreamStates))
+				}
 			case streamKeyMaxInputBuffer:
 				err = out.MaxInputBuffer.UnmarshalYAML(val)
 				if err == nil && out.MaxInputBuffer.Bytes() < MinMaxInputBuffer {
 					return refuse(val, fmt.Sprintf("streaming: %s must be at least %d bytes: one character can take %d, and a push never takes part of one",
 						name, MinMaxInputBuffer, MinMaxInputBuffer))
+				}
+				if err == nil && out.MaxInputBuffer.Bytes() > MaxMaxInputBuffer {
+					return refuse(val, fmt.Sprintf("streaming: %s must be at most %d bytes (4 GiB - 1): a wasm32 memory holds no more",
+						name, uint64(MaxMaxInputBuffer)))
 				}
 			case streamKeyResultsPerCall:
 				err = out.ResultsPerCall.UnmarshalYAML(val)

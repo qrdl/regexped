@@ -158,19 +158,21 @@ included without conflicts:
 ```c
 #include <stddef.h>   /* size_t, ptrdiff_t -- freestanding-required, no libc */
 
-typedef struct { ptrdiff_t start, end; } rx_match_t;
+typedef struct { size_t start, end; } rx_match_t;
 typedef struct { ptrdiff_t start, end; } rx_group_t;
-typedef struct { int pattern_id; ptrdiff_t start, end; } rx_set_match_t;
+typedef struct { int pattern_id; size_t start, end; } rx_set_match_t;
 ```
 
 `rx_set_match_t` is always emitted alongside the other two, even when the
 config has no `sets:` block — see [Sets](#sets) below.
 
-**The type choices.** `size_t` for lengths, offsets and capacities and ONLY
-those: it means "can hold the size of any object", which a pattern id is not.
-`ptrdiff_t` for positions coming back, because `-1` is the sentinel for "no
-match" / "group absent" and an unsigned type has no room for it — the same
-pairing `read()` uses. `int` for pattern ids and counts, which keeps a negative
+**The type choices.** `size_t` for lengths, offsets, capacities and a match's
+positions: it means "can hold the size of any object", which a pattern id is
+not, and a position is unsigned 32-bit in the module — a signed type on wasm32
+would read one at 2 GiB or past it, which a stream reaches, as negative.
+`ptrdiff_t` for a group's positions, because `-1` is the sentinel for "group
+absent" and an unsigned type has no room for it, and for `match_func`'s answer
+(`-1` or an error code) — the same pairing `read()` uses. `int` for pattern ids and counts, which keeps a negative
 slot free for a future failure and avoids the signed/unsigned warning in
 `for (int i = 0; i < n; i++)`. And `const char *` for input, not
 `const unsigned char *`: callers hold `char *` (argv, literals, read buffers),
@@ -384,7 +386,7 @@ rx_<set>_scanner_t s;
 if (<find>_init(&s, input, len, 0) != 0) { /* RX_ERR_* */ }
 for (int n; (n = <find>(&s, buf, <SET>_PATTERN_COUNT)) > 0; )
     for (int i = 0; i < n; i++)
-        printf("%d %td..%td\n", buf[i].pattern_id, buf[i].start, buf[i].end);
+        printf("%d %zu..%zu\n", buf[i].pattern_id, buf[i].start, buf[i].end);
 <find>_free(&s);
 ```
 
@@ -515,6 +517,12 @@ never grows, so it is also the stream's limit; a smaller one is refused with
 `RX_ERR_RANGE` — and `_set_notes` with `_notes_max()` bytes, any contents (0
 for a pattern with no notes). In a component build both are accepted and
 unused: the component holds the stream's memory.
+
+A find stream's `_push` copies the chunk into the input buffer, and from time
+to time moves the bytes it keeps to the buffer's start. With libc it does so
+with `memcpy` / `memmove`. Without libc, build with `-mbulk-memory`: the copies
+are then `memory.copy`, 15-20% faster per push than the byte loop a build
+without it gets (a find stream's whole drive, 64 B to 64 KB chunks).
 
 ## Notes
 

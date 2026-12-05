@@ -1,6 +1,8 @@
 package fuzz
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"regexp"
@@ -12,6 +14,9 @@ import (
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
 
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/streamstub"
 )
 
@@ -338,4 +343,156 @@ func (d *streamFuzzDrive) oneShot(fn string, chunks [][]byte) []uint32 {
 	}
 	take()
 	return got
+}
+
+// A set's find stream whose `next` call writes results and then meets a
+// member's fatal answer (here the unbounded member past its unbounded_buffer)
+// returns the results first and the fatal code on the next call: it returned
+// the code at once, and the results it had written were lost.
+func TestStreamSetFindResultsBeforeFatal(t *testing.T) {
+	const yml = `import_module: t
+patterns:
+  - name: b
+    regexp: 'b'
+  - name: a
+    regexp: 'a\w*z|a'
+sets:
+  - name: s
+    find: sf
+    patterns: all
+    streaming: {unbounded_buffer: 32, results_per_call: 8}
+`
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+	d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+	m, done := d.instance()
+	defer done()
+	s, err := streamstub.OpenFind(m, "sf", res.Streams["sf"], m.alloc, streamstub.FindOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Push([]byte("b b b " + strings.Repeat("a", 100))); err != nil {
+		t.Fatal(err)
+	}
+	var got []streamstub.Result
+	var se *streamstub.Error
+	for {
+		o, r, err := s.Step()
+		if err != nil {
+			if !errors.As(err, &se) || se.Code != abi.StreamUnboundedBufferCap {
+				t.Fatalf("step: %v, want the unbounded_buffer cap", err)
+			}
+			break
+		}
+		if o.Kind != streamstub.Match {
+			t.Fatalf("step: %+v before the unbounded_buffer cap", o)
+		}
+		got = append(got, r)
+	}
+	want := []streamstub.Result{{ID: 0, Start: 0, End: 1}, {ID: 0, Start: 2, End: 3}, {ID: 0, Start: 4, End: 5}}
+	if !slices.Equal(got, want) {
+		t.Errorf("results before the error: %v, want %v", got, want)
+	}
+}
+
+// A match_func stream walks 8 bytes between dead tests and crosses a run that
+// keeps it in one looping state with a SIMD probe, the last 1-15 bytes of a
+// chunk with one masked probe over the 16 bytes ending at the chunk's end —
+// not when that address is under 16, as a chunk at address 0 is (a JS stub's
+// input sits there). Every chunk size around those edges, chunks at address 0
+// and at 70,000, inputs left at every position by a byte that ends the run
+// (or kills the match): each answer is Go's whole-input match.
+func TestStreamMatchLoopSkipChunks(t *testing.T) {
+	type tc struct {
+		pat  string
+		good string // matches; long runs in the looping state
+		bad  []byte // put at each position in turn
+	}
+	csv := strings.Repeat("alpha beta,gamma delta epsilon,zeta eta theta iota kappa\n", 3)
+	cases := []tc{
+		{`(?:[^,\n]*(?:,[^,\n]*)*\n)*`, csv, []byte{'\n', 'x', 0}},
+		{`"(?:[^"\\]|\\.)*"`, `"` + strings.Repeat(`plain text \n then more plain text and \"quotes\" `, 3) + `"`, []byte{'"', '\\', 'q'}},
+		{`[^\x00-\x08\x0e-\x1f]*`, strings.Repeat("no control bytes in this text at all, ", 5), []byte{0x01, 'a'}},
+		{`a[^z]*z`, "a" + strings.Repeat("everything but the last letter ", 5) + "z", []byte{'z', 'q'}},
+		{`(?:\d{4}-\d\d-\d\d [^\n]*\n)*`, strings.Repeat("2026-12-05 INFO a long log line with words and numbers 12345\n", 3), []byte{'\n', 'x'}},
+	}
+	engine := wasmtime.NewEngine()
+	sizes := []int{1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 64, 100, 1000, 1 << 20}
+	for _, c := range cases {
+		re := regexp.MustCompile(`\A(?:` + c.pat + `)\z`)
+		w, _, err := compile.Compile([]config.PatternEntry{{Regexp: c.pat, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}}, 1<<17, true)
+		if err != nil {
+			t.Fatalf("%s: %v", c.pat, err)
+		}
+		mod, err := wasmtime.NewModule(engine, w)
+		if err != nil {
+			t.Fatalf("%s: %v", c.pat, err)
+		}
+		st := wasmtime.NewStore(engine)
+		inst, err := wasmtime.NewInstance(st, mod, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mem := inst.GetExport(st, "memory").Memory()
+		open, push, finish := inst.GetFunc(st, "m_open"), inst.GetFunc(st, "m_push"), inst.GetFunc(st, "m_finish")
+		const blk, out = 100000, 100100
+		run := func(in []byte, size int, at int) bool {
+			if r, err := open.Call(st, blk, 64); err != nil || r.(int32) != 0 {
+				t.Fatalf("open: %v %v", r, err)
+			}
+			for p := 0; p < len(in); p += size {
+				ch := in[p:min(p+size, len(in))]
+				copy(mem.UnsafeData(st)[at:], ch)
+				r, err := push.Call(st, blk, int32(at), int32(len(ch)), out) //nolint:gosec // short
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s := int32(r.(int64) >> 32); s == abi.StreamComplete {
+					break
+				} else if s != 0 {
+					t.Fatalf("push: status %d", s)
+				}
+			}
+			r, err := finish.Call(st, blk, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if uint32(r.(int64)) == 0 {
+				return false
+			}
+			if e := binary.LittleEndian.Uint32(mem.UnsafeData(st)[out:]); int(e) != len(in) {
+				t.Fatalf("%s: end %d, want %d", c.pat, e, len(in))
+			}
+			return true
+		}
+		inputs := [][]byte{[]byte(c.good)}
+		for i := range len(c.good) {
+			for _, b := range c.bad {
+				in := []byte(c.good)
+				in[i] = b
+				inputs = append(inputs, in)
+			}
+		}
+		for _, in := range inputs {
+			want := re.Match(in)
+			for _, size := range sizes {
+				for _, at := range []int{0, 3, 70000} {
+					if got := run(in, size, at); got != want {
+						t.Fatalf("%s over %q, chunks of %d at %d: %v, want %v", c.pat, in, size, at, got, want)
+					}
+				}
+			}
+		}
+	}
 }

@@ -135,7 +135,9 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"unbounded_buffer 0", pat("    find_func: f\n", "\n      unbounded_buffer: 0"), "at least 1 byte"},
 		{"unbounded_buffer not a size", pat("    find_func: f\n", "\n      unbounded_buffer: lots"), "is not a size"},
 		{"max_states 0", pat("    find_func: f\n", "\n      max_states: 0"), "want a whole number from 1"},
+		{"max_states over 65,536", pat("    match_func: m\n", "\n      max_states: 65537"), "max_states must be at most 65536"},
 		{"max_input_buffer 3", pat("    find_func: f\n", "\n      max_input_buffer: 3"), "at least 4 bytes"},
+		{"max_input_buffer 4GiB", pat("    find_func: f\n", "\n      max_input_buffer: 4GiB"), "at most 4294967295 bytes"},
 		{"max_input_buffer not a size", pat("    find_func: f\n", "\n      max_input_buffer: x"), "is not a size"},
 		{"results_per_call 0", pat("    find_func: f\n", "\n      results_per_call: 0"), "want a whole number from 1"},
 		{"set_switch_window 0", pat("    find_func: f\n", "\n      set_switch_window: 0"), "at least 1 byte"},
@@ -187,6 +189,9 @@ func TestStreamingSettingsThatCanAct(t *testing.T) {
 		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    scan_any: sa\n    regexps: ['b+']\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      set_switch_window: 1KB\n      max_states: 100\n",
 		// A match_func stream with max_states, the one setting it takes.
 		"patterns:\n  - regexp: 'a+'\n    match_func: m\n    streaming:\n      max_states: 100\n",
+		// max_states and max_input_buffer at their most.
+		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_input_buffer: 4294967295\n",
+		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_states: 65536\n",
 	} {
 		if _, err := loadCfgSrc(t, src); err != nil {
 			t.Errorf("%v\n%s", err, src)

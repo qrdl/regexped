@@ -7,10 +7,10 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"regexp/syntax"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,21 +79,32 @@ func readCorpus(t testing.TB, path string) []corpusBlock {
 }
 
 // corpusFiles is the corpora, each with whether it runs in Unicode mode.
+// goRoot is the GOROOT of the go command on PATH, where Go's RE2 corpora
+// are ("" when there is none: those corpora are then skipped).
+func goRoot() string {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func corpusFiles() []struct {
 	path string
 	uni  bool
 } {
 	re2 := filepath.Join("..", "tools", "re2test")
+	goroot := goRoot()
 	return []struct {
 		path string
 		uni  bool
 	}{
-		{filepath.Join(runtime.GOROOT(), "src", "regexp", "testdata", "re2-search.txt"), false},
+		{filepath.Join(goroot, "src", "regexp", "testdata", "re2-search.txt"), false},
 		{filepath.Join(re2, "custom-tests.txt"), false},
 		{filepath.Join(re2, "custom-tests-unicode.txt"), true},
 		{filepath.Join(re2, "re2-adjusted.txt"), false},
 		{filepath.Join(re2, "re2-unicode.txt"), true},
-		{filepath.Join(runtime.GOROOT(), "src", "regexp", "testdata", "re2-exhaustive.txt.bz2"), false},
+		{filepath.Join(goroot, "src", "regexp", "testdata", "re2-exhaustive.txt.bz2"), false},
 		{filepath.Join(re2, "custom-sets.txt"), false},
 		{filepath.Join(re2, "custom-sets-unicode.txt"), true},
 	}
@@ -311,7 +322,7 @@ func runOneSet(t *testing.T, pats []string, strs [][]byte, uni bool, rnd *rand.R
 		}
 		for _, cuts := range cutsFor(len(in), rnd) {
 			st.drives++
-			got := setFindAll(ss, len(pats), in, cuts, cuts != nil && len(cuts) > 1)
+			got := setFindAll(ss, len(pats), in, cuts, len(cuts) > 1)
 			for i := range pats {
 				if !sameMatches(got[i], want[i]) {
 					t.Fatalf("set find member %q over %q cuts %v: got %v want %v (members %q)", pats[i], in, cuts, got[i], want[i], pats)

@@ -64,6 +64,28 @@ func cStreamPreamble() string {
 #if RX_STREAM_ALLOC
 #include <stdlib.h>
 #endif
+/* A find stream's push copies the chunk into the input buffer and moves the
+   bytes that stay to its start: libc's memcpy / memmove where libc is there;
+   without it, memory.copy where the build has bulk memory (-mbulk-memory:
+   without it clang turns __builtin_memcpy into a memcpy call, which a build
+   with no libc cannot link); else a byte loop. A move is always to a lower
+   address, so the loop copies upwards. */
+#if RX_STREAM_ALLOC
+#include <string.h>
+#define RX_STREAM_COPY_(d, s, n) memcpy((d), (s), (n))
+#define RX_STREAM_MOVE_(d, s, n) memmove((d), (s), (n))
+#elif defined(__wasm_bulk_memory__)
+#define RX_STREAM_COPY_(d, s, n) __builtin_memcpy((d), (s), (n))
+#define RX_STREAM_MOVE_(d, s, n) __builtin_memmove((d), (s), (n))
+#else
+static inline void rx_stream_copy_(unsigned char *d, const unsigned char *s, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        d[k] = s[k];
+    }
+}
+#define RX_STREAM_COPY_(d, s, n) rx_stream_copy_((d), (s), (n))
+#define RX_STREAM_MOVE_(d, s, n) rx_stream_copy_((d), (s), (n))
+#endif
 #endif
 
 `, abi.StreamComplete, abi.StreamBlockTooSmall, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow,
@@ -247,8 +269,8 @@ func genCMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) (string
 typedef struct {
     unsigned long long a[{W}];
     unsigned int out[{OUTW}];
-    ptrdiff_t answer;
-    int complete, finished;
+    size_t answer;
+    int complete, finished, answered;
     unsigned long long held;
 } {T};
 int {F}_open({T} *s);
@@ -270,7 +292,7 @@ extern int _ffi_{F}_rebase(unsigned long long *a, int y);
 
 `) + cStreamCount(f, mc) + r.Replace(`int {F}_open({T} *s) {
     if (!s) return RX_ERR_NULL_ARG;
-    s->answer = -1;
+    s->answered = 0;
     s->complete = 0;
     s->finished = 0;
     s->held = 0;
@@ -284,7 +306,10 @@ extern int _ffi_{F}_rebase(unsigned long long *a, int y);
 }
 
 static int {F}_answers_({T} *s, long long r) {
-    if ((unsigned int)r > 0) s->answer = (ptrdiff_t)s->out[0];
+    if ((unsigned int)r > 0) {
+        s->answer = (size_t)s->out[0];
+        s->answered = 1;
+    }
     return (int)(r >> 32);
 }
 
@@ -312,10 +337,10 @@ int {F}_rebase({T} *s, size_t y) {
 }
 
 int {F}_step({T} *s, rx_match_t *m) {
-    if (s->answer >= 0) {
+    if (s->answered) {
         m->start = 0;
         m->end = s->answer;
-        s->answer = -1;
+        s->answered = 0;
         return RX_STEP_MATCH;
     }
     if (s->complete || s->finished) return RX_STEP_DONE;
@@ -333,12 +358,12 @@ void {F}_close({T} *s) {
 
 func genCFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool) (string, string) {
 	entry, mtype, what := 2, "rx_match_t", "every match of the whole\n   input (Go's FindAll)"
-	first := "            m->start = (ptrdiff_t)s->b[0];\n            m->end = (ptrdiff_t)s->b[1];"
-	kth := "        m->start = (ptrdiff_t)s->b[2 * s->at];\n        m->end = (ptrdiff_t)s->b[2 * s->at + 1];"
+	first := "            m->start = (size_t)s->b[0];\n            m->end = (size_t)s->b[1];"
+	kth := "        m->start = (size_t)s->b[2 * s->at];\n        m->end = (size_t)s->b[2 * s->at + 1];"
 	if set {
 		entry, mtype, what = 3, "rx_set_match_t", "every member's matches of the\n   whole input (each member's in Go's FindAll order, the order between members\n   unspecified)"
-		first = "            m->pattern_id = (int)s->b[0];\n            m->start = (ptrdiff_t)s->b[1];\n            m->end = (ptrdiff_t)s->b[2];"
-		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (ptrdiff_t)s->b[3 * s->at + 1];\n        m->end = (ptrdiff_t)s->b[3 * s->at + 2];"
+		first = "            m->pattern_id = (int)s->b[0];\n            m->start = (size_t)s->b[1];\n            m->end = (size_t)s->b[2];"
+		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
 	}
 	limit := "0xFFFFFFFFu"
 	if sz.MaxInputBuffer.IsSet() {
@@ -466,7 +491,7 @@ int {F}_push({T} *s, const unsigned char *buf, size_t len) {
         if (s->i_len + len > s->i_cap) {
             /* Does not fit at the end: the bytes that stay move to the start. */
             if (d > s->i_len) d = s->i_len;
-            for (size_t k = d; k < s->i_len; k++) s->i[k - d] = s->i[k];
+            RX_STREAM_MOVE_(s->i, s->i + d, s->i_len - d);
             s->i_len -= d;
             dropped = d;
             if (s->i_len + len > s->i_cap) {
@@ -475,6 +500,8 @@ int {F}_push({T} *s, const unsigned char *buf, size_t len) {
                 if (want > {LIMIT}) want = {LIMIT};
                 if (!{F}_grow_(s, want) && s->i_len == s->i_cap) {
                     _ffi_{F}_push(s->a, (int)dropped, 0);
+                    /* The caller's buffer is the stream's limit: nothing taken. */
+                    if (!s->own_i) return 0;
                     return RX_ERR_OUT_OF_MEMORY;
                 }
             }
@@ -484,7 +511,7 @@ int {F}_push({T} *s, const unsigned char *buf, size_t len) {
     size_t n = cap > s->i_len ? cap - s->i_len : 0;
     if (n > len) n = len;
     if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
-    for (size_t k = 0; k < n; k++) s->i[s->i_len + k] = buf[k];
+    RX_STREAM_COPY_(s->i + s->i_len, buf, n);
     int r = _ffi_{F}_push(s->a, (int)dropped, (int)n);
     if (r < 0) return r == {COMPLETE} ? RX_PUSH_COMPLETE : r;
     s->i_len += n;
@@ -512,7 +539,7 @@ int {F}_step({T} *s, {MT} *m) {
     for (;;) {
         int r = _ffi_{F}_next(s->a, s->i, s->n, (int)s->n_cap, s->b, {RES});
         if (r == 0) {
-            m->start = (ptrdiff_t)s->b[0];
+            m->start = (size_t)s->b[0];
             m->end = 0;
             return RX_STEP_NEED_INPUT;
         }

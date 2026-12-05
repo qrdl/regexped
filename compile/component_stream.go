@@ -374,7 +374,8 @@ func split(w *wbuf, st, n, tmp64 uint32) {
 
 // idsList leaves in local list a list of the n ids whose bits the `_all`
 // answer area B holds, ascending (ctz per word); lw, lId i32 and lv i64
-// scratch.
+// scratch. n = 0 reads no bit: a push or finish on a stream already complete
+// answers 0 and leaves B as the push that completed it wrote it.
 func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // a small area
 	w.get(n)
@@ -387,6 +388,9 @@ func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 	w.i32(0)
 	w.set(lw)
 	brk := w.block()
+	w.get(n)
+	w.op(0x45) // i32.eqz
+	w.brIf(brk)
 	l := w.loop()
 	w.get(lw)
 	w.i32(words)
