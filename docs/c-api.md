@@ -2,7 +2,11 @@
 
 Regexped generates a pair of C stub files (`.h` and `.c`) that declare and implement
 wrapper functions for compiled WASM regexp modules. No libc or sysroot is required;
-the stubs compile cleanly with `--target=wasm32-wasi -nostdlib -DRX_SET_CACHE=0`.
+the stubs compile and link with `--target=wasm32-wasi -nostdlib -DRX_SET_CACHE=0`
+at every optimisation level. clang turns the stubs' zeroing loops into `memset`
+calls (from `-O2`; a stream's `_open` from `-Os`): with `-mbulk-memory` (recommended)
+they become `memory.fill`; without it, and without libc, the `.c` defines a weak
+`memset` of its own (a byte loop), which a `memset` of yours replaces.
 Two optional features use an allocator when one is present — an overlapping
 set's answer cache ([The overlapping answer cache](#the-overlapping-answer-cache))
 and the per-search notes and memo ([Linear scans on any input](#linear-scans-on-any-input))
@@ -520,7 +524,7 @@ unused: the component holds the stream's memory.
 
 A find stream's `_push` copies the chunk into the input buffer, and from time
 to time moves the bytes it keeps to the buffer's start. With libc it does so
-with `memcpy` / `memmove`. Without libc, build with `-mbulk-memory`: the copies
+with libc's `memcpy` / `memmove` (no `<string.h>` is needed). Without libc, build with `-mbulk-memory`: the copies
 are then `memory.copy`, 15-20% faster per push than the byte loop a build
 without it gets (a find stream's whole drive, 64 B to 64 KB chunks).
 

@@ -65,16 +65,13 @@ func cStreamPreamble() string {
 #include <stdlib.h>
 #endif
 /* A find stream's push copies the chunk into the input buffer and moves the
-   bytes that stay to its start: libc's memcpy / memmove where libc is there;
-   without it, memory.copy where the build has bulk memory (-mbulk-memory:
-   without it clang turns __builtin_memcpy into a memcpy call, which a build
-   with no libc cannot link); else a byte loop. A move is always to a lower
-   address, so the loop copies upwards. */
-#if RX_STREAM_ALLOC
-#include <string.h>
-#define RX_STREAM_COPY_(d, s, n) memcpy((d), (s), (n))
-#define RX_STREAM_MOVE_(d, s, n) memmove((d), (s), (n))
-#elif defined(__wasm_bulk_memory__)
+   bytes that stay to its start: __builtin_memcpy / __builtin_memmove where
+   libc is there (they become libc's memcpy / memmove, and no <string.h> is
+   needed) or the build has bulk memory (memory.copy: -mbulk-memory; without
+   it clang turns them into calls a build with no libc cannot link); else a
+   byte loop. A move is always to a lower address, so the loop copies
+   upwards. */
+#if RX_STREAM_ALLOC || defined(__wasm_bulk_memory__)
 #define RX_STREAM_COPY_(d, s, n) __builtin_memcpy((d), (s), (n))
 #define RX_STREAM_MOVE_(d, s, n) __builtin_memmove((d), (s), (n))
 #else
@@ -501,7 +498,7 @@ int {F}_push({T} *s, const unsigned char *buf, size_t len) {
                 if (!{F}_grow_(s, want) && s->i_len == s->i_cap) {
                     _ffi_{F}_push(s->a, (int)dropped, 0);
                     /* The caller's buffer is the stream's limit: nothing taken. */
-                    if (!s->own_i) return 0;
+                    if (s->i && !s->own_i) return 0;
                     return RX_ERR_OUT_OF_MEMORY;
                 }
             }

@@ -9,8 +9,11 @@ package generate
 // block A with the answer area B from heap.alloc at open, a `find` stream's
 // input buffer I and notes N from heap.alloc / heap.realloc as needed; close
 // gives them back. Errors are the module's codes and the stub's
-// RX_ERR_OUT_OF_MEMORY: push returns them below PUSH_COMPLETE, step returns a
-// Step whose kind is the code.
+// RX_ERR_OUT_OF_MEMORY: push returns them below PUSH_COMPLETE, step returns
+// them as its kind. step returns the kind alone; the answer it gives (start,
+// end, id, keep) is read from the stream through getters, so nothing is
+// allocated per step (a Step object per call grew memory without bound under
+// --runtime stub, which never frees).
 
 import (
 	"fmt"
@@ -21,11 +24,11 @@ import (
 	"github.com/qrdl/regexped/internal/abi"
 )
 
-// asStreamShared is the constants and Step every AS stream shares.
+// asStreamShared is the constants every AS stream shares.
 func asStreamShared() string {
-	return fmt.Sprintf(`/** A stream's step: kind STEP_MATCH (id, start, end — a find stream's match,
- *  a set's id, a match_func's end), STEP_NEED_INPUT (keep: a find stream's
- *  keep count), STEP_DONE, or a negative error code. */
+	return fmt.Sprintf(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
+ *  stream's match — id — a set's — or end — a match_func's), STEP_NEED_INPUT
+ *  (keep: a find stream's keep count), STEP_DONE, or a negative error code. */
 export const STEP_DONE: i32 = 0;
 export const STEP_MATCH: i32 = 1;
 export const STEP_NEED_INPUT: i32 = 2;
@@ -37,13 +40,6 @@ export const RX_ERR_POSITION_OVERFLOW: i32 = %d;
 export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = %d;
 export const RX_ERR_REBASE_NOT_NOW: i32 = %d;
 export const RX_ERR_ATTEMPT_TOO_OLD: i32 = %d;
-export class Step {
-  kind: i32 = 0;
-  id: i32 = 0;
-  start: u32 = 0;
-  end: u32 = 0;
-  keep: u32 = 0;
-}
 
 `, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow, abi.StreamUnboundedBufferCap,
 		abi.StreamRebaseNotNow, abi.StreamAttemptTooOld)
@@ -88,10 +84,13 @@ func asCountMethods(mc *memCount) string {
 
 func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool) string {
 	entry := 2
-	first := "s.start = load<u32>(this.b + k * 8); s.end = load<u32>(this.b + k * 8 + 4);"
+	first := "this.sStart = load<u32>(this.b + k * 8); this.sEnd = load<u32>(this.b + k * 8 + 4);"
+	idGet, idWord := "", ""
 	if set {
 		entry = 3
-		first = "s.id = <i32>load<u32>(this.b + k * 12); s.start = load<u32>(this.b + k * 12 + 4); s.end = load<u32>(this.b + k * 12 + 8);"
+		first = "this.sId = <i32>load<u32>(this.b + k * 12); this.sStart = load<u32>(this.b + k * 12 + 4); this.sEnd = load<u32>(this.b + k * 12 + 8);"
+		idGet = "  /** After STEP_MATCH: the member's id. */\n  get id(): i32 { return this.sId; }\n"
+		idWord = ", id"
 	}
 	limit := "0x7FFFFFFF"
 	if sz.MaxInputBuffer.IsSet() {
@@ -105,7 +104,7 @@ func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set boo
 		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.ResultsPerCall*entry*4)),
 		"{TAKEI}", asTake(mc, "want - this.icap"), "{TAKEN}", asTake(mc, "want - this.ncap"),
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
-		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{FIRST}", first)
+		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{FIRST}", first, "{IDGET}", idGet, "{IDWORD}", idWord)
 	return r.Replace(`@external("{IM}", "{F}_open")
 declare function ffi_{F}_open(a: usize, aSize: i32): i32;
 @external("{IM}", "{F}_discardable")
@@ -133,6 +132,10 @@ export class {T} {
   private at: i32 = 0;
   private done: bool = false;
   private dead: i32 = 0;
+  private sId: i32 = 0;
+  private sStart: u32 = 0;
+  private sEnd: u32 = 0;
+  private sKeep: u32 = 0;
 {HELD}
 {COUNTM}  /** @internal */
   open(): i32 {
@@ -199,38 +202,33 @@ export class {T} {
     return ffi_{F}_rebase(this.a, <i32>y);
   }
 
-  /** The next match, STEP_NEED_INPUT (keep set), STEP_DONE, or an error
-   *  (kind < 0): the stream is then dead. */
-  step(): Step {
-    const s = new Step();
+  /** STEP_MATCH (start, end{IDWORD} set), STEP_NEED_INPUT (keep set),
+   *  STEP_DONE, or an error (< 0): the stream is then dead. */
+  step(): i32 {
     if (this.at < this.batch) {
       const k = <usize>this.at;
       this.at++;
       {FIRST}
-      s.kind = STEP_MATCH;
-      return s;
+      return STEP_MATCH;
     }
-    if (this.dead != 0) { s.kind = this.dead; return s; }
-    if (this.done) { s.kind = STEP_DONE; return s; }
+    if (this.dead != 0) return this.dead;
+    if (this.done) return STEP_DONE;
     while (true) {
       const r = ffi_{F}_next(this.a, this.i, this.n, <i32>this.ncap, this.b, {RES});
       if (r == 0) {
-        s.kind = STEP_NEED_INPUT;
-        s.keep = load<u32>(this.b);
-        return s;
+        this.sKeep = load<u32>(this.b);
+        return STEP_NEED_INPUT;
       }
       if (r == {DONE}) {
         this.done = true;
-        s.kind = STEP_DONE;
-        return s;
+        return STEP_DONE;
       }
       if (r == {WANT}) {
         // N at the size asked, its records first (the module clears the rest).
         const want = <usize>load<u32>(this.b);
         if (want <= this.ncap || want > {NOTESMAX} || !({TAKEN})) {
           this.dead = RX_ERR_OUT_OF_MEMORY;
-          s.kind = this.dead;
-          return s;
+          return this.dead;
         }
         this.n = this.n == 0 ? heap.alloc(want) : heap.realloc(this.n, want);
         this.ncap = want;
@@ -241,15 +239,20 @@ export class {T} {
         this.at = 1;
         const k: usize = 0;
         {FIRST}
-        s.kind = STEP_MATCH;
-        return s;
+        return STEP_MATCH;
       }
       this.dead = r;
-      s.kind = r;
-      return s;
+      return r;
     }
-    return s;
+    return this.dead;
   }
+
+  /** After STEP_MATCH: the match's first byte and the byte after it. Valid
+   *  until the next step(). */
+  get start(): u32 { return this.sStart; }
+  get end(): u32 { return this.sEnd; }
+{IDGET}  /** After STEP_NEED_INPUT: the keep count (rebase to it). */
+  get keep(): u32 { return this.sKeep; }
 
   /** Gives the stream's memory back. MANDATORY. */
   close(): void {
@@ -302,14 +305,16 @@ func genASOneShotStream(im, field, f string, sz *compile.StreamSize, mc *memCoun
 	if field == "match_func" {
 		ext = fmt.Sprintf("@external(%q, %q)\ndeclare function ffi_%s_rebase(a: usize, y: i32): i32;\n", im, f+"_rebase", f)
 	}
-	set := "s.id = v;"
+	get := "  /** After STEP_MATCH: the member's id. Valid until the next step(). */\n  get id(): i32 { return this.sV; }\n"
+	what := "id"
 	if field == "match_func" {
-		set = "s.end = <u32>v;"
+		get = "  /** After STEP_MATCH: the match's end. Valid until the next step(). */\n  get end(): u32 { return <u32>this.sV; }\n"
+		what = "end"
 	}
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{OUT}", fmt.Sprint(sz.OutBytes), "{HELD}", heldField, "{GIVE}", give, "{COUNTM}", asCountMethods(mc),
 		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.OutBytes)), "{COMPLETE}", fmt.Sprint(abi.StreamComplete),
-		"{REBASE}", rebase, "{EXT}", ext, "{SET}", set, "{FIELD}", field)
+		"{REBASE}", rebase, "{EXT}", ext, "{GET}", get, "{WHAT}", what, "{FIELD}", field)
 	return r.Replace(strings.Replace(`@external("{IM}", "{F}_open")
 declare function ffi_{F}_open(a: usize, aSize: i32): i32;
 @external("{IM}", "{F}_push")
@@ -326,6 +331,7 @@ export class {T} {
   private found: bool = false;
   private complete: bool = false;
   private finished: bool = false;
+  private sV: i32 = 0;
 {HELD}
 {COUNTM}  /** @internal */
   open(): i32 {
@@ -361,20 +367,17 @@ export class {T} {
     return 0;
   }
 
-{REBASE}  /** The next answer, then STEP_DONE once the stream is complete or
-   *  finished; STEP_NEED_INPUT before. */
-  step(): Step {
-    const s = new Step();
+{REBASE}  /** STEP_MATCH ({WHAT} set) for each answer, then STEP_DONE once the stream
+   *  is complete or finished; STEP_NEED_INPUT before. */
+  step(): i32 {
     if (this.pending.length > 0) {
-      const v = this.pending.shift();
-      {SET}
-      s.kind = STEP_MATCH;
-      return s;
+      this.sV = this.pending.shift();
+      return STEP_MATCH;
     }
-    s.kind = this.complete || this.finished ? STEP_DONE : STEP_NEED_INPUT;
-    return s;
+    return this.complete || this.finished ? STEP_DONE : STEP_NEED_INPUT;
   }
 
+{GET}
   /** Gives the stream's memory back. MANDATORY. */
   close(): void {
     if (this.a != 0) { heap.free(this.a); this.a = 0; }

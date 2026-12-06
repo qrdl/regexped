@@ -31,6 +31,36 @@ const maxSkipExitBytes = 128
 // near 256 B).
 const prefixScanMin = 256
 
+// openIdle opens what a skip runs in: `if state < nIdle`, or a plain block
+// where the caller has tested it (idleKnown).
+func (x *sfNext) openIdle() {
+	w := x.w
+	if x.idleKnown {
+		w.block()
+		return
+	}
+	w.get(x.kSt)
+	w.i32(x.f.nIdle)
+	w.op(0x49) // lt_u
+	w.ifThen()
+}
+
+// skipIfIdle emits skip behind ONE `state < nIdle` test, with then — the
+// caller's end-of-input test after the skip — inside it: a byte in a state
+// that is not idle runs neither (secrets-jwt with a secret −6.7%).
+func (x *sfNext) skipIfIdle(skip, then func()) {
+	w := x.w
+	w.get(x.kSt)
+	w.i32(x.f.nIdle)
+	w.op(0x49) // lt_u
+	w.ifThen()
+	x.idleKnown = true
+	skip()
+	x.idleKnown = false
+	then()
+	w.end()
+}
+
 // prefixOrExitSkip: the prefix scan over at least prefixScanMin bytes, the
 // exit-set skip over fewer.
 func (x *sfNext) prefixOrExitSkip(sk skipLocals) {
@@ -196,10 +226,7 @@ func streamPrefix(p *syntax.Prog) []byte {
 func (x *sfNext) prefixSkip(sk skipLocals) {
 	f, w := x.f, x.w
 	// Idle (the caller has checked that prefixScanMin bytes are pushed).
-	w.get(nxSt)
-	w.i32(f.nIdle)
-	w.op(0x49) // lt_u
-	w.ifThen()
+	x.openIdle()
 	{
 		w.get(nxP)
 		w.set(sk.from)
@@ -303,10 +330,7 @@ func (x *sfNext) idleSkip(sk skipLocals) {
 	if f.pair {
 		need = 17
 	}
-	w.get(x.kSt)
-	w.i32(f.nIdle)
-	w.op(0x49) // lt_u
-	w.ifThen()
+	x.openIdle()
 	{
 		w.get(x.kP)
 		w.set(sk.from)
@@ -323,7 +347,9 @@ func (x *sfNext) idleSkip(sk skipLocals) {
 		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
 		w.op(0x21, sk.v0)
 		w.b = emitShuftiMask(w.b, f.exit, sk.v0, false)
-		if f.pair {
+		if f.pair && lazyPair(f.exit) {
+			emitLazyPair(w, x.kP, sk, f.second)
+		} else if f.pair {
 			w.get(x.kP)
 			w.op(0xFD, 0x00, 0x00, 0x01) // v128.load offset 1
 			w.op(0x21, sk.v1)
@@ -391,4 +417,72 @@ func (x *sfNext) idleSkip(sk skipLocals) {
 		x.idleAfterSkip(sk)
 	}
 	w.end()
+}
+
+// hasTopByte reports whether set holds one of the commonest bytes in text
+// (byteRank ≥ 240: `etaoinshrdlu` and the space).
+func hasTopByte(set []byte) bool {
+	for _, b := range set {
+		if byteRank[b] >= 240 {
+			return true
+		}
+	}
+	return false
+}
+
+// lazyPair reports whether an idle skip probes the PAIR set only when the
+// exit probe has a hit: so unless the exit set holds a top byte, where the
+// exit probe hits in nearly every block and the branch costs more than the
+// pair probe it saves (measured: lazy everywhere comments −38%, sql-inject
+// −20% to −27%, but secrets-combined +6% and shufti-hex +4.5% at 4 KB; with
+// this rule no row worse).
+func lazyPair(exit []byte) bool { return !hasTopByte(exit) }
+
+// emitLazyPair follows the exit probe's mask on the stack: when it has a
+// hit, ANDs it with the pair probe one byte on (the second set); the mask
+// is left on the stack. Uses sk.mask and sk.v1.
+func emitLazyPair(w *wbuf, at uint32, sk skipLocals, second []byte) {
+	w.tee(sk.mask)
+	w.ifThen()
+	w.get(sk.mask)
+	w.get(at)
+	w.op(0xFD, 0x00, 0x00, 0x01) // v128.load offset 1
+	w.op(0x21, sk.v1)
+	w.b = emitShuftiMask(w.b, second, sk.v1, false)
+	w.op(0x71) // and
+	w.set(sk.mask)
+	w.end()
+	w.get(sk.mask)
+}
+
+// productPairSet is a set product's PAIR set — the bytes that, one after an
+// exit byte, keep what the exit byte started — or nil when it is not
+// planned. walk(c1, second) adds those for exit byte c1 and answers false
+// where c1's step reports or ends the product (no pair then). An exit byte
+// is in the set too. Planned only when the exit set holds a top byte or the
+// pair set holds none (decision rule of the pattern streams' lazy pair:
+// otherwise the pair costs more than it saves — ac-20 +11% with a pair
+// everywhere).
+func productPairSet(exit *[256]bool, ex []byte, walk func(c1 int, second *[256]bool) bool) []byte {
+	var second [256]bool
+	for c1 := 0; c1 < 256; c1++ {
+		if !exit[c1] {
+			continue
+		}
+		second[c1] = true
+		if !walk(c1, &second) {
+			return nil
+		}
+	}
+	k := 0
+	for _, in := range second {
+		if in {
+			k++
+		}
+	}
+	sec := setBytes(&second)
+	if k > maxSkipExitBytes || !hasTopByte(ex) && hasTopByte(sec) {
+		return nil
+	}
+	return sec
 }

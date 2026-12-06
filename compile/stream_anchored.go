@@ -143,65 +143,151 @@ func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 }
 
 // minimizeAnchored merges a's indistinguishable states — same accept, same
-// deadness, transitions into the same classes — by Moore refinement over the
-// byte classes. A state carries the previous byte's kind (ctx) whether or not
+// deadness, transitions into the same blocks — by Hopcroft's partition
+// refinement over the byte classes, to the coarsest stable partition at any
+// size: n·log n splitter work against the n passes the round-by-round (Moore)
+// method needs on a chain (`(?:[0-9a-f]{1000}){60}` 269 s that way, 0.26 s
+// this way). A state carries the previous byte's kind (ctx) whether or not
 // the program has an assertion that reads it, so `[^,\n]*` is two or three
 // states that alternate with the kind of byte read, and none of them loops on
 // itself; merged, it is one state that does, which the push's loop skip needs
 // (stream_emit.go). Every dead state merges into one, whose row loops to
-// itself. Past maxMinimizeDFAPasses passes a is returned unchanged:
-// merging over a partition that has not settled would be unsound.
+// itself — the push's one dead test relies on that. The merged states are
+// numbered by their first state, as a Moore pass numbers its classes.
 func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
 	n, nc := len(a.states), len(a.reps)
-	cls := make([]int32, n)
+	// Inverse transitions per class: inv[invOff[c*(n+1)+t] : invOff[c*(n+1)+t+1]]
+	// are the states that move to t on class c.
+	invOff := make([]int32, nc*(n+1)+1)
 	for s := range n {
+		for c := range nc {
+			invOff[c*(n+1)+int(a.trans[s*nc+c])+1]++
+		}
+	}
+	for i := 1; i < len(invOff); i++ {
+		invOff[i] += invOff[i-1]
+	}
+	inv := make([]int32, n*nc)
+	fill := slices.Clone(invOff)
+	for s := range n {
+		for c := range nc {
+			k := c*(n+1) + int(a.trans[s*nc+c])
+			inv[fill[k]] = int32(s) //nolint:gosec // below n
+			fill[k]++
+		}
+	}
+	// The partition: elems grouped by block, block b at [bstart[b], bend[b]);
+	// a block's marked states are moved to its front while a splitter runs.
+	elems := make([]int32, 0, n)
+	pos := make([]int32, n)
+	blk := make([]int32, n)
+	var bstart, bend, marked []int32
+	kind := func(s int) int {
 		switch {
 		case a.dead[s]:
-			cls[s] = 0
+			return 0
 		case a.accept[s]:
-			cls[s] = 1
-		default:
-			cls[s] = 2
+			return 1
 		}
+		return 2
 	}
-	key := make([]byte, 4*(nc+1))
-	// The classes there are: refinement has settled when a pass makes no new
-	// one, so the count must be the real one (a state set with no accepting
-	// state has two, not three).
-	num := 0
-	for _, has := range [3]bool{slices.Contains(cls, 0), slices.Contains(cls, 1), slices.Contains(cls, 2)} {
-		if has {
-			num++
-		}
-	}
-	for pass := 0; ; pass++ {
-		if pass >= maxMinimizeDFAPasses {
-			return a
-		}
-		ids := make(map[string]int32, num)
-		next := make([]int32, n)
+	for k := range 3 {
+		first := int32(len(elems)) //nolint:gosec // below n
 		for s := range n {
-			binary.LittleEndian.PutUint32(key, uint32(cls[s])) //nolint:gosec // a class, below n
-			for c := range nc {
-				binary.LittleEndian.PutUint32(key[4+4*c:], uint32(cls[a.trans[s*nc+c]])) //nolint:gosec // a class
+			if kind(s) == k {
+				pos[s] = int32(len(elems))      //nolint:gosec // below n
+				blk[s] = int32(len(bstart))     //nolint:gosec // at most 3
+				elems = append(elems, int32(s)) //nolint:gosec // below n
 			}
-			id, ok := ids[string(key)]
-			if !ok {
-				id = int32(len(ids)) //nolint:gosec // below n
-				ids[string(key)] = id
-			}
-			next[s] = id
 		}
-		cls = next
-		if len(ids) == num {
-			break
+		if last := int32(len(elems)); last > first { //nolint:gosec // below n
+			bstart, bend, marked = append(bstart, first), append(bend, last), append(marked, 0)
 		}
-		num = len(ids)
 	}
+	// The splitters waiting: (block, class), and which are waiting.
+	type splitter struct{ b, c int32 }
+	var work []splitter
+	waiting := make([]bool, 0, nc*len(bstart))
+	wait := func(b, c int32) {
+		waiting[int(b)*nc+int(c)] = true
+		work = append(work, splitter{b, c})
+	}
+	for b := range bstart {
+		waiting = append(waiting, make([]bool, nc)...)
+		for c := range nc {
+			wait(int32(b), int32(c)) //nolint:gosec // small
+		}
+	}
+	var into, touched []int32
+	for len(work) > 0 {
+		w := work[len(work)-1]
+		work = work[:len(work)-1]
+		waiting[int(w.b)*nc+int(w.c)] = false
+		// The states that move into block w.b on class w.c, gathered before
+		// any block moves.
+		into = into[:0]
+		for i := bstart[w.b]; i < bend[w.b]; i++ {
+			k := int(w.c)*(n+1) + int(elems[i])
+			into = append(into, inv[invOff[k]:invOff[k+1]]...)
+		}
+		touched = touched[:0]
+		for _, s := range into {
+			b := blk[s]
+			if marked[b] == 0 {
+				touched = append(touched, b)
+			}
+			j := bstart[b] + marked[b]
+			o := elems[j]
+			elems[j], elems[pos[s]] = s, o
+			pos[o], pos[s] = pos[s], j
+			marked[b]++
+		}
+		for _, b := range touched {
+			m := marked[b]
+			marked[b] = 0
+			if m == bend[b]-bstart[b] {
+				continue
+			}
+			// The marked front becomes a block of its own.
+			nb := int32(len(bstart)) //nolint:gosec // below n
+			bstart, bend, marked = append(bstart, bstart[b]), append(bend, bstart[b]+m), append(marked, 0)
+			waiting = append(waiting, make([]bool, nc)...)
+			bstart[b] += m
+			for i := bstart[nb]; i < bend[nb]; i++ {
+				blk[elems[i]] = nb
+			}
+			smaller := nb
+			if bend[b]-bstart[b] < m {
+				smaller = b
+			}
+			for c := range nc {
+				if waiting[int(b)*nc+c] {
+					wait(nb, int32(c)) //nolint:gosec // a class
+				} else {
+					wait(smaller, int32(c)) //nolint:gosec // a class
+				}
+			}
+		}
+	}
+	num := len(bstart)
 	if num == n {
 		return a
 	}
-	return mergeAnchored(a, cls, num)
+	// Blocks numbered by their first state.
+	id := make([]int32, num)
+	for i := range id {
+		id[i] = -1
+	}
+	to := make([]int32, n)
+	next := int32(0)
+	for s := range n {
+		if id[blk[s]] < 0 {
+			id[blk[s]] = next
+			next++
+		}
+		to[s] = id[blk[s]]
+	}
+	return mergeAnchored(a, to, num)
 }
 
 // mergeAnchored is a with state s renamed to to[s], over num states; states

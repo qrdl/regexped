@@ -326,8 +326,8 @@ func allocAnchoredBTRegions(regions *btSharedRegions, anchored []*bucket, budget
 //	gated   (type 9): ... , gate_ptr                                       -> i32
 //
 // Returns the number of matches found (0 or 1 — a BT bucket holds one pattern
-// and answers about one position), or a NEGATIVE value when BT exhausted its
-// frame budget, which propagates outward as "result unknown".
+// and answers about one position), or a NEGATIVE value when BT's memory could
+// not grow (max_memory), which propagates outward as "result unknown".
 //
 // Params are positional; the locals follow.
 const (

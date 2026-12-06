@@ -29,7 +29,8 @@ import (
 //
 //	@0  I's address   @4  I's capacity   @8  the bytes I holds
 //	@12 N's address   @16 N's capacity   @20 dead: the error-code + 1, 0 alive
-//	@24 A, then B 8-aligned after it
+//	@24 A, then B 8-aligned after it; a find stream's next result area
+//	    (16 bytes) 8-aligned after B
 //
 // A stream that could not get memory for its notes is DEAD (E11 (b)): every
 // later call answers out-of-memory. A push that cannot grow I answers
@@ -62,7 +63,17 @@ const (
 
 func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // a small block
 func (e *streamExport) repBytes() int32 {
+	if !e.oneShot {
+		return e.nextAreaOff() + streamFindStepAreaB
+	}
 	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // a small area
+}
+
+// nextAreaOff is where a find stream's next writes its result: in the
+// representation, so next allocates nothing per call (the area is reused,
+// and its ok discriminant always written).
+func (e *streamExport) nextAreaOff() int32 {
+	return (e.bOff() + int32(e.size.OutBytes) + 7) &^ 7 //nolint:gosec // a small area
 }
 
 // coreFn is the absolute index of the export's k-th core function.
@@ -744,21 +755,22 @@ func (c *streamComp) findPush() []byte {
 
 // next: (rep) → retptr, result<step, error-code>: @0 the discriminant, @4
 // the step's (results 0, need-input 1, done 2), @8 the list's address or the
-// keep count, @12 the list's length.
+// keep count, @12 the list's length. The result area is the representation's
+// own and the list is B itself (the same layout), valid until the next call
+// on the resource: next allocates nothing unless the notes grow.
 func (c *streamComp) next() []byte {
 	const (
 		pRep                        = 0
 		lArea, lR, lT, lNew, lChain = 1, 2, 3, 4, 5
-		lSz, lList                  = 6, 7
-		lSz64, lNeed64              = 8, 9
+		lSz                         = 6
+		lSz64, lNeed64              = 7, 8
 	)
 	e := c.e
-	entry := int32(abi.StreamFindEntryBytes)
-	if e.size.Answer == StreamAnswerSetFind {
-		entry = abi.StreamSetFindEntryBytes
-	}
-	w := &wbuf{b: []byte{0x02, 7, 0x7F, 0x02, 0x7E}}
-	c.area(w, 4, streamFindStepAreaB, lArea)
+	w := &wbuf{b: []byte{0x02, 6, 0x7F, 0x02, 0x7E}}
+	w.get(pRep)
+	w.i32(e.nextAreaOff())
+	w.op(0x6A)
+	w.set(lArea)
 	okDisc(w, lArea)
 	c.deadCheck(w, lArea, 4, lT)
 	release := func() {
@@ -860,21 +872,12 @@ func (c *streamComp) next() []byte {
 	w.get(lSz)
 	errOut(w, lArea, 4, lT)
 	w.end()
-	// Results: their list, a copy of B's entries (the same layout).
-	w.get(lR)
-	w.i32(entry)
-	w.op(0x6C)
-	w.set(lSz)
-	w.b = callReallocDyn(w.b, int(c.realloc), 4, lSz)
-	w.tee(lList)
-	b()
-	w.get(lSz)
-	w.op(0xFC, 0x0A, 0x00, 0x00)
+	// Results: their list is B's entries where they are (the same layout).
 	w.get(lArea)
 	w.i32(0)
 	w.op(0x3A, 0x00, 0x04)
 	w.get(lArea)
-	w.get(lList)
+	b()
 	w.b = smStore(w.b, 8)
 	w.get(lArea)
 	w.get(lR)

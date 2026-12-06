@@ -64,10 +64,13 @@ const (
 
 // sfProductEmit is a find product's tables, laid out.
 type sfProductEmit struct {
-	p        *streamProduct
-	ids      []uint32 // product member → global id
-	actions  []spAction
-	eofAct   []int32 // state → action, 0 none
+	p       *streamProduct
+	ids     []uint32 // product member → global id
+	actions []spAction
+	eofAct  []int32 // state → action, 0 none
+	// cm4: the class map holds class × 4 (≤ 64 classes), so the step
+	// multiplies the state by 4 × classes and shifts nothing.
+	cm4      bool
 	cmapOff  int32
 	transOff int32
 	eofOff   int32 // state → action, u32
@@ -154,6 +157,12 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 		}
 	}
 	copy(data, p.classOf[:])
+	if nc <= 64 {
+		e.cm4 = true
+		for c := 0; c < 256; c++ {
+			data[c] = p.classOf[c] * 4
+		}
+	}
 	for s := 0; s < n; s++ {
 		for c := 0; c < nc; c++ {
 			i := s*nc + c
@@ -181,8 +190,12 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 // at its idle state of one kind of byte before — are the first nIdle; exit
 // the bytes that leave them; idleOf the idle state after each byte.
 type productSkip struct {
-	nIdle  int32
-	exit   []byte
+	nIdle int32
+	exit  []byte
+	// pair: the skip also probes second one byte after an exit byte (the
+	// bytes that keep what the exit byte started), as a pattern's does.
+	pair   bool
+	second []byte
 	idleOf [256]int32
 	// idleNext: per idle state, its idle successor by kind (existence
 	// products, whose idle states fall in groups).
@@ -240,7 +253,27 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 		}
 	}
 	ex := setBytes(&exit)
-	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) {
+	var sec []byte
+	if nExit <= maxSkipExitBytes {
+		sec = productPairSet(&exit, ex, func(c1 int, second *[256]bool) bool {
+			for _, s := range idle {
+				i := int(s)*nc + int(p.classOf[c1])
+				s1 := p.trans[i]
+				if len(p.actions[p.act[i]].emit) > 0 || p.dead[s1] {
+					return false
+				}
+				for c2 := 0; c2 < 256; c2++ {
+					t := idleOfKind[streamKind(c2)]
+					j := int(s1)*nc + int(p.classOf[c2])
+					if t < 0 || p.trans[j] != t || p.act[j] != 0 {
+						second[c2] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if nExit > maxSkipExitBytes || !(shuftiBeatsScalar(ex) || sec != nil && shuftiBeatsScalar(sec)) {
 		return p, nil
 	}
 	perm := make([]int32, n)
@@ -272,7 +305,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 			q.act[int(ns)*nc+c] = p.act[s*nc+c]
 		}
 	}
-	sk := &productSkip{nIdle: int32(len(idle)), exit: ex} //nolint:gosec // ≤ 4
+	sk := &productSkip{nIdle: int32(len(idle)), exit: ex, pair: sec != nil, second: sec} //nolint:gosec // ≤ 4
 	for c := 0; c < 256; c++ {
 		if t := idleOfKind[streamKind(c)]; t >= 0 {
 			sk.idleOf[c] = perm[t]
@@ -1077,17 +1110,18 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 	p := e.p
 	R := uint32(p.maxRegs) //nolint:gosec // a register count
 	w := &wbuf{}
-	// The skip's locals after the walk's: from, mask, and one v128 — byte
+	// The skip's locals after the walk's: from, mask, and two v128s — byte
 	// indices, so a product whose locals would pass 127 goes without.
 	var x *sfNext
 	var sk skipLocals
-	if e.skip != nil && 6+14+R+2 < 128 {
-		x = newSFNext(&streamFindEmit{nIdle: e.skip.nIdle, exit: e.skip.exit, idleOff: e.idleOff, auto: &streamAuto{}}, memIdx)
+	if e.skip != nil && 6+14+R+3 < 128 {
+		x = newSFNext(&streamFindEmit{nIdle: e.skip.nIdle, exit: e.skip.exit, pair: e.skip.pair, second: e.skip.second,
+			idleOff: e.idleOff, auto: &streamAuto{}}, memIdx)
 		x.w = w
-		sk = skipLocals{from: 6 + 14 + R, mask: 6 + 14 + R + 1, v0: byte(6 + 14 + R + 2)} //nolint:gosec // < 128
+		sk = skipLocals{from: 6 + 14 + R, mask: 6 + 14 + R + 1, v0: byte(6 + 14 + R + 2), v1: byte(6 + 14 + R + 3)} //nolint:gosec // < 128
 		w.b = append(w.b, 0x02)
 		w.b = utils.AppendULEB128(w.b, 14+R+2)
-		w.b = append(w.b, 0x7F, 0x01, 0x7B)
+		w.b = append(w.b, 0x7F, 0x02, 0x7B)
 	} else {
 		w.b = append(w.b, 0x01)
 		w.b = utils.AppendULEB128(w.b, 14+R)
@@ -1290,22 +1324,29 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		}
 		w.end()
 		if x != nil {
-			x.idleSkip(sk)
-			// The skip may have reached the end of what may be read.
-			w.get(pnP)
-			w.get(pnPE)
-			w.op(0x46)
-			w.brIf(l)
+			x.skipIfIdle(func() { x.idleSkip(sk) }, func() {
+				// The skip may have reached the end of what may be read.
+				w.get(pnP)
+				w.get(pnPE)
+				w.op(0x46)
+				w.brIf(l)
+			})
 		}
 		w.get(pnSt)
-		w.i32(int32(len(p.reps))) //nolint:gosec // ≤ 256
+		if e.cm4 {
+			w.i32(4 * int32(len(p.reps))) //nolint:gosec // ≤ 64
+		} else {
+			w.i32(int32(len(p.reps))) //nolint:gosec // ≤ 256
+		}
 		w.op(0x6C)
 		w.get(pnP)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(memIdx, e.cmapOff)
 		w.op(0x6A)
-		w.i32(2)
-		w.op(0x74)
+		if !e.cm4 {
+			w.i32(2)
+			w.op(0x74)
+		}
 		w.tLoad32(memIdx, e.transOff)
 		w.tee(pnE)
 		w.i32(0x10000)

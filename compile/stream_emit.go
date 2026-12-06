@@ -78,9 +78,12 @@ type patternStream struct {
 // streamMatchEmit is a streaming match_func: its tables, laid out, and what
 // its bodies need.
 type streamMatchEmit struct {
-	export    string
-	auto      *anchoredAuto
-	cmapOff   int32 // byte → class, 256 bytes
+	export  string
+	auto    *anchoredAuto
+	cmapOff int32 // byte → class, 256 bytes
+	// cm4: the class map holds class × 4, a byte offset into a row (≤ 64
+	// classes), so a step shifts nothing.
+	cm4       bool
 	acceptOff int32 // state → 1 when the input may end there, a byte each
 	transOff  int32 // state × class → entry (the next row), 4 bytes each
 	rowBytes  int32 // a row's bytes: classes × 4
@@ -168,6 +171,12 @@ func buildStreamMatchEmit(re config.PatternEntry, rp resolvedProg, tableBase int
 	m.transOff = (m.acceptOff + int32(n) + 3) &^ 3 //nolint:gosec // a state count
 	data := make([]byte, int(m.transOff-m.cmapOff)+4*n*nc)
 	copy(data, a.classOf[:])
+	if nc <= 64 {
+		m.cm4 = true
+		for c := range 256 {
+			data[c] = a.classOf[c] * 4
+		}
+	}
 	for s, acc := range a.accept {
 		if acc {
 			data[256+s] = 1
@@ -426,14 +435,18 @@ func (m *streamMatchEmit) pushBody(tableMemIdx int) []byte {
 	b = append(b, 0x21, lst)
 	b = append(b, 0x20, lptr, 0x21, lp)
 	b = append(b, 0x20, lptr, 0x20, llen, 0x6A, 0x21, lend)
-	// st = trans[st + cmap[p[k]] * 4]: the next row.
+	// st = trans[st + cmap[p[k]] * 4]: the next row (the class map holds
+	// the × 4 already where cm4).
 	step := func(b []byte, k uint32) []byte {
 		b = append(b, 0x20, lst)
 		b = append(b, 0x20, lp, 0x2D, 0x00) // i32.load8_u (memory 0) offset k
 		b = utils.AppendULEB128(b, k)
 		b = appendTableLoad8uAt(b, m.cmapOff, tableMemIdx)
-		b = i32Const(b, 2)
-		b = append(b, 0x74, 0x6A)                                    // i32.shl; i32.add
+		if !m.cm4 {
+			b = i32Const(b, 2)
+			b = append(b, 0x74) // i32.shl
+		}
+		b = append(b, 0x6A)                                          // i32.add
 		return appendTableLoad32(b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
 	}
 	// dead → COMPLETE: no continuation can match.

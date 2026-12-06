@@ -243,10 +243,13 @@ regexped/
 │   │                          #   regression on ordinary finds, and only re-read bytes are waste
 │   ├── stream_emit.go         # STREAMING in WASM: a streaming match_func's ONE-SHOT exports
 │   │                          #   <f>_open/_push/_finish/_rebase (whole-input match, as the plain export:
-│   │                          #   the anchored automaton of stream_anchored.go, MINIMIZED (minimizeAnchored:
-│   │                          #   a state carries the previous byte's kind even with no assertion, so
-│   │                          #   `[^,\n]*` never looped on itself); 4-byte entries holding the next ROW's
-│   │                          #   byte offset (no multiply per byte); push scans the chunk in place 8 bytes
+│   │                          #   the anchored automaton of stream_anchored.go, MINIMIZED (minimizeAnchored,
+│   │                          #   Hopcroft to its fixpoint, no pass limit — a capped Moore left a long
+│   │                          #   chain with several dead rows and no COMPLETE: a state carries the
+│   │                          #   previous byte's kind even with no assertion, so `[^,\n]*` never looped
+│   │                          #   on itself); 4-byte entries holding the next ROW's byte offset (no
+│   │                          #   multiply per byte; the class map × 4 at ≤ 64 classes, no shift either,
+│   │                          #   as in both set stream loops); push scans the chunk in place 8 bytes
 │   │                          #   a turn with one dead test (the dead row loops to itself), and in a LOOP
 │   │                          #   SKIP state — numbered first, `state < skipLimit` once per turn — probes 16
 │   │                          #   bytes at a time to its exit set, a masked probe for the last 1-15 (address
@@ -275,9 +278,13 @@ regexped/
 │   │                          #   (Unicode mode: an empty match decided up to 3 bytes later), else the
 │   │                          #   read position. stream_skip.go: the IDLE SKIP — the four start states
 │   │                          #   numbered first (`state < nIdle`), a SIMD probe for the EXIT set (bytes
-│   │                          #   that leave idleness, ≤ 128) and the PAIR set beside it, a masked last
-│   │                          #   probe; the walk without notes only; only where a set is sparse in text
-│   │                          #   (shuftiBeatsScalar: over letters it cost url-find +2,369% → +3,525%).
+│   │                          #   that leave idleness, ≤ 128) and the PAIR set beside it — probed only
+│   │                          #   on an exit hit unless the exit set holds a top byte (lazyPair) — a masked
+│   │                          #   last probe; the walk without notes only; only where a set is sparse in
+│   │                          #   text (shuftiBeatsScalar: over letters it cost url-find +2,369% →
+│   │                          #   +3,525%). The walk tests `state < nIdle` ONCE around the skip
+│   │                          #   (skipIfIdle). Set products get the pair too (productPairSet: only where
+│   │                          #   the exit set holds a top byte or the pair set holds none).
 │   │                          #   A prefix literal (2+ bytes): emitPrefixScan over I from 256 bytes pushed,
 │   │                          #   stopping len − 1 before the end, the exit-set probe below 256 B (they
 │   │                          #   cross there). stream_oracle.go is the automaton's
@@ -318,8 +325,10 @@ regexped/
 │   │                          #   (constructor, push, next for find, finish, rebase for find and
 │   │                          #   match_func, dtor) over the SAME core exports; the component holds A, B,
 │   │                          #   I and N (rep: @0 I, @4 I cap, @8 ilen, @12 N, @16 N cap, @20 dead,
-│   │                          #   @24 A then B), WANT NOTES answered inside, I and N freed at DONE or an
-│   │                          #   error. Every result area's ok discriminant is WRITTEN (areas are reused)
+│   │                          #   @24 A then B, then next's result area), WANT NOTES answered inside, I
+│   │                          #   and N freed at DONE or an error. next allocates nothing: its area is the
+│   │                          #   rep's and its list is B itself. Every result area's ok discriminant is
+│   │                          #   WRITTEN (areas are reused)
 │   ├── default_search.go      # The module's OWN search state, for a caller that hands none over:
 │   │                          #   a STANDALONE module (not embedded, not component) keeps, per export
 │   │                          #   that uses state, a default block, notes, memo and — for a set —
@@ -806,11 +815,17 @@ regexped/
 │   ├── c_stream.go            # STREAM stubs (C): the same over a caller-owned struct; I and N from
 │   │                          #   malloc/realloc where libc is there (RX_STREAM_ALLOC, from
 │   │                          #   RX_SET_CACHE), else the caller's (<f>_set_input, <f>_set_notes —
-│   │                          #   any contents: the module clears the notes it uses), which never grow
+│   │                          #   any contents: the module clears the notes it uses), which never grow.
+│   │                          #   No <string.h>: __builtin_memcpy/memmove. Every C .c (c_stub.go
+│   │                          #   cWeakMemset) defines a WEAK memset where neither libc nor bulk memory is
+│   │                          #   there: clang turns zeroing loops into memset calls from -O2 / -Os
 │   ├── go_stream.go           # STREAM stubs (Go), js_stream.go (JS and TS: regions on the stub's
 │   │                          #   stack, a string push takes UTF-16 units and never half a surrogate
 │   │                          #   pair, only the stream classes the config uses — tsc refuses an unused
-│   │                          #   one), as_stream.go (AssemblyScript, heap.alloc), and the COMPONENT
+│   │                          #   one; exports looked up once, `_mem` renewed at each find push — a call
+│   │                          #   into the module may have grown memory), as_stream.go (AssemblyScript,
+│   │                          #   heap.alloc; step() returns the kind, start/end/id/keep are getters:
+│   │                          #   nothing allocated per step), and the COMPONENT
 │   │                          #   stubs rust_component_stream.go / c_component_stream.go: the module
 │   │                          #   stubs' API over the stream resources (the C header unchanged, the
 │   │                          #   handle in a[0]; a find push hands over at most max_input_buffer).

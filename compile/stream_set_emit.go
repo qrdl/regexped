@@ -69,6 +69,7 @@ type ssProduct struct {
 	nc                   int32
 	start                int32
 	startDone            bool
+	cm4                  bool  // the class map holds class × 4 (≤ 64 classes)
 	cmapOff              int32 // byte → class, 256 bytes
 	doneOff              int32 // state → 1 when done, a byte each
 	endOff               int32 // state → the list found / accepted at the end of the input, a u32 each
@@ -246,7 +247,28 @@ func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
 		}
 	}
 	ex := setBytes(&exit)
-	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) {
+	var sec []byte
+	if nExit <= maxSkipExitBytes {
+		sec = productPairSet(&exit, ex, func(c1 int, second *[256]bool) bool {
+			cl1 := int(src.classOf[c1])
+			for _, s := range src.idle {
+				t1 := src.next(int(s), cl1)
+				if t1 < 0 || len(src.found(int(s), cl1)) > 0 || src.done != nil && src.done[t1] {
+					return false
+				}
+				g := src.groups[src.idleGroup[s]]
+				for c2 := 0; c2 < 256; c2++ {
+					cl2 := int(src.classOf[c2])
+					t := g[streamKind(c2)]
+					if t < 0 || src.next(int(t1), cl2) != t || len(src.found(int(t1), cl2)) > 0 {
+						second[c2] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if nExit > maxSkipExitBytes || !(shuftiBeatsScalar(ex) || sec != nil && shuftiBeatsScalar(sec)) {
 		return perm, nil
 	}
 	for i := range perm {
@@ -263,7 +285,7 @@ func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
 			next++
 		}
 	}
-	sk := &productSkip{nIdle: int32(len(src.idle)), exit: ex} //nolint:gosec // under 2^16
+	sk := &productSkip{nIdle: int32(len(src.idle)), exit: ex, pair: sec != nil, second: sec} //nolint:gosec // under 2^16
 	for _, s := range src.idle {
 		g := src.groups[src.idleGroup[s]]
 		var row [4]int32
@@ -310,6 +332,12 @@ func buildSetOneShot(field, export string, kind ssKind, srcs []ssProductSrc, ids
 		}
 		part := make([]byte, end-p.cmapOff)
 		copy(part, src.classOf[:])
+		if src.nc <= 64 {
+			p.cm4 = true
+			for c := 0; c < 256; c++ {
+				part[c] = src.classOf[c] * 4
+			}
+		}
 		if sk != nil {
 			for c := 0; c < 256; c++ {
 				part[p.kindOff-p.cmapOff+int32(c)] = byte(streamKind(c))
@@ -488,7 +516,7 @@ func ret(w *wbuf, status int32, cnt uint32) {
 
 // pushBody: (a, ptr, len, out) → i64.
 func (e *setOneShotEmit) pushBody(memIdx int) []byte {
-	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x01, 0x7B}} // i32 locals 4..15, a v128 16
+	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x02, 0x7B}} // i32 locals 4..15, v128s 16 and 17
 	w.aLoad(ssA, ssFlags)
 	w.ifThen()
 	{
@@ -526,24 +554,32 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.op(0x46)
 		w.brIf(stop)
 		if p.skip != nil {
-			x := newSFNext(&streamFindEmit{nIdle: p.skip.nIdle, exit: p.skip.exit, kindOff: p.kindOff, idleNextOff: p.idleNextOff, auto: &streamAuto{}}, memIdx)
+			x := newSFNext(&streamFindEmit{nIdle: p.skip.nIdle, exit: p.skip.exit, pair: p.skip.pair, second: p.skip.second,
+				kindOff: p.kindOff, idleNextOff: p.idleNextOff, auto: &streamAuto{}}, memIdx)
 			x.w = w
 			x.kSt, x.kP, x.kPE, x.kI = ssSt, ssP, ssEnd, ssPtr
-			x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16})
-			w.get(ssP)
-			w.get(ssEnd)
-			w.op(0x46)
-			w.brIf(stop)
+			x.skipIfIdle(func() { x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17}) }, func() {
+				w.get(ssP)
+				w.get(ssEnd)
+				w.op(0x46)
+				w.brIf(stop)
+			})
 		}
 		w.get(ssSt)
-		w.i32(p.nc)
+		if p.cm4 {
+			w.i32(4 * p.nc)
+		} else {
+			w.i32(p.nc)
+		}
 		w.op(0x6C)
 		w.get(ssP)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(memIdx, p.cmapOff)
 		w.op(0x6A)
-		w.i32(2)
-		w.op(0x74)
+		if !p.cm4 {
+			w.i32(2)
+			w.op(0x74)
+		}
 		w.tLoad32(memIdx, p.transOff)
 		w.tee(ssE)
 		w.i32(ssNextMask)

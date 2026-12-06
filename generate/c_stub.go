@@ -210,6 +210,7 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 	// .c file
 	cb.WriteString(blockCommentHeader)
 	fmt.Fprintf(&cb, "#include \"%s\"\n\n", hBasename)
+	cb.WriteString(cWeakMemset)
 	cb.WriteString(cCountPreamble(mc))
 	if anySearchBlock(sizes) {
 		cb.WriteString(cCountHelpers(cSearchCPreamble(importModule), mc))
@@ -222,6 +223,45 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 
 	return hb.String(), cb.String(), nil
 }
+
+// cWeakMemset is the .c's memset for a build with neither libc nor bulk
+// memory. clang turns the stub's zeroing and filling loops into memset calls
+// (measured with clang 19: a find or groups <f>_init and <f>_set_notes from
+// -O2, a stream's <f>_open from -Os), which such a build has nothing to link
+// to; with -mbulk-memory they become memory.fill and no call is made. WEAK,
+// so a guest's own memset wins, and no_builtin, so its loop is not turned
+// into a call to itself. Where libc is there (detected as RX_SET_CACHE and
+// RX_STREAM_ALLOC are, and switched off with them) it is not defined, and
+// libc's is linked.
+const cWeakMemset = `/* memset for a build with neither libc nor bulk memory: clang turns zeroing
+   loops into memset calls. Weak: a memset of the guest's own wins. */
+#if !defined(__wasm_bulk_memory__)
+#  if defined(RX_STREAM_ALLOC)
+#    define RX_LIBC_ RX_STREAM_ALLOC
+#  elif defined(RX_SET_CACHE)
+#    define RX_LIBC_ RX_SET_CACHE
+#  elif defined(__has_include)
+#    if __has_include(<stdlib.h>)
+#      define RX_LIBC_ 1
+#    else
+#      define RX_LIBC_ 0
+#    endif
+#  else
+#    define RX_LIBC_ 0
+#  endif
+#  if !RX_LIBC_
+__attribute__((weak, no_builtin("memset")))
+void *memset(void *d, int c, size_t n) {
+    unsigned char *p = (unsigned char *)d;
+    for (size_t k = 0; k < n; k++) {
+        p[k] = (unsigned char)c;
+    }
+    return d;
+}
+#  endif
+#endif
+
+`
 
 // cStubWithSets updates genCStubFiles to also handle sets.
 func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, cContent string, err error) {

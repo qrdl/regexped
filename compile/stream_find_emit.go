@@ -778,6 +778,9 @@ type sfNext struct {
 	// position, the end of what may be read, and the start of the readable
 	// bytes (next's own, or a one-shot push's; newSFNext sets next's).
 	kSt, kP, kPE, kI uint32
+	// idleKnown: the caller has tested `state < nIdle` (skipIfIdle), so the
+	// skips do not test it again.
+	idleKnown bool
 }
 
 // newSFNext is next's emitter for f.
@@ -1101,16 +1104,19 @@ func (x *sfNext) walk(marked bool, out int) {
 		}
 		x.notesAtByte(dec)
 	} else if x.sk != nil {
-		if f.prefix != nil {
-			x.prefixOrExitSkip(*x.sk)
-		} else {
-			x.idleSkip(*x.sk)
-		}
-		// The skip may have reached the end of what was pushed.
-		w.get(nxP)
-		w.get(nxPE)
-		w.op(0x46)
-		w.brIf(loop)
+		x.skipIfIdle(func() {
+			if f.prefix != nil {
+				x.prefixOrExitSkip(*x.sk)
+			} else {
+				x.idleSkip(*x.sk)
+			}
+		}, func() {
+			// The skip may have reached the end of what was pushed.
+			w.get(nxP)
+			w.get(nxPE)
+			w.op(0x46)
+			w.brIf(loop)
+		})
 	}
 	// One byte: its transition and action.
 	w.get(nxSt)

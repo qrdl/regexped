@@ -111,7 +111,9 @@ function _units(s/*: string */)/*: number */ {
     return c >= 0xD800 && c <= 0xDBFF ? n - 1 : n;
 }
 
-// A find stream: I and N are regions it grows.
+// A find stream: I and N are regions it grows. Its exports are looked up
+// once, and u is a view of the module's memory, renewed when a grow replaced
+// the buffer.
 class _RxFindStream {
     /*private*/ o/*: any */;
     /*private*/ ab/*: { at: number; top: number; free: boolean } | null */;
@@ -119,35 +121,61 @@ class _RxFindStream {
     /*private*/ nr/*: { at: number; top: number; free: boolean } | null */ = null;
     /*private*/ ilen = 0;
     /*private*/ batch/*: any[] */ = [];
+    /*private*/ bi = 0;
+    /*private*/ pu = 0;
     /*private*/ done = false;
     /*private*/ dead/*: Error | null */ = null;
+    /*private*/ m/*: any */;
+    /*private*/ u/*: Uint32Array */;
+    /*private*/ xPush/*: any */;
+    /*private*/ xNext/*: any */;
+    /*private*/ xDisc/*: any */;
+    /*private*/ xFinish/*: any */;
+    /*private*/ xRebase/*: any */;
     constructor(o/*: any */) {
+        const x = _ex();
         this.o = o;
+        this.m = x.memory;
+        this.xPush = x[o.f + '_push'];
+        this.xNext = x[o.f + '_next'];
+        this.xDisc = x[o.f + '_discardable'];
+        this.xFinish = x[o.f + '_finish'];
+        this.xRebase = x[o.f + '_rebase'];
         this.ab = _region(o.a + o.res * o.entry * 4);
-        const r = _ex()[o.f + '_open'](this.ab.at, o.asize);
+        this.u = new Uint32Array(this.m.buffer);
+        const r = x[o.f + '_open'](this.ab.at, o.asize);
         if (r !== 0) {
             _drop(this.ab);
             throw _streamError(r);
         }
     }
     /*private*/ get a()/*: number */ { return this.ab/*!*/.at; }
-    // The bytes and UTF-16 units of chunk that fit in room bytes at at.
-    /*private*/ put(chunk/*: string | Uint8Array */, at/*: number */, room/*: number */)/*: [number, number] */ {
+    // Writes what of chunk fits in room bytes at at: answers the bytes, and
+    // leaves the units (UTF-16 units of a string, bytes of a Uint8Array) in pu.
+    /*private*/ put(chunk/*: string | Uint8Array */, at/*: number */, room/*: number */)/*: number */ {
         if (typeof chunk !== 'string') {
             const k = Math.min(chunk.length, room);
-            _mem.set(chunk.subarray(0, k), at);
-            return [k, k];
+            _mem.set(k === chunk.length ? chunk : chunk.subarray(0, k), at);
+            this.pu = k;
+            return k;
         }
         const r = _enc.encodeInto(chunk, _mem.subarray(at, at + room));
-        return [r.written/*!*/, r.read/*!*/];
+        this.pu = r.read/*!*/;
+        return r.written/*!*/;
     }
     push(chunk/*: string | Uint8Array */)/*: number */ {
         if (this.dead) throw this.dead;
-        if (typeof chunk === 'string') chunk = chunk.slice(0, _units(chunk));
+        if (typeof chunk === 'string') {
+            const n = _units(chunk);
+            if (n < chunk.length) chunk = chunk.slice(0, n);
+        }
+        // A call into the module (a Backtracking search, the default search
+        // state) may have grown memory since: that detaches the old view.
+        if (_mem.buffer !== this.m.buffer) _mem = new Uint8Array(this.m.buffer);
         const o = this.o;
         let dropped = 0;
         if (this.ir) {
-            const d = _ex()[o.f + '_discardable'](this.a);
+            const d = this.xDisc(this.a);
             const cap = this.ir.top - this.ir.at;
             if (this.ilen + chunk.length > cap) {
                 // Does not fit at the end: the bytes that stay move to the start.
@@ -166,24 +194,25 @@ class _RxFindStream {
                 this.ir = this.ir ? _resize(this.ir, want) : _region(want);
             }
             let room = Math.min(this.ir/*!*/.top - this.ir/*!*/.at, o.limit) - this.ilen;
-            [bytes, units] = this.put(chunk, this.ir/*!*/.at + this.ilen, Math.max(room, 0));
+            bytes = this.put(chunk, this.ir/*!*/.at + this.ilen, Math.max(room, 0));
+            units = this.pu;
             // A string with characters over one byte: grow for three a unit left.
             while (typeof chunk === 'string' && units < chunk.length && this.ilen + bytes < o.limit) {
                 const want = Math.min(this.ilen + bytes + 3 * (chunk.length - units), o.limit);
                 if (want <= this.ir/*!*/.top - this.ir/*!*/.at) break;
                 this.ir = _resize(this.ir/*!*/, want);
                 room = want - this.ilen - bytes;
-                const [b2, u2] = this.put(chunk.slice(units), this.ir/*!*/.at + this.ilen + bytes, room);
+                const b2 = this.put(chunk.slice(units), this.ir/*!*/.at + this.ilen + bytes, room), u2 = this.pu;
                 if (u2 === 0) break;
                 bytes += b2;
                 units += u2;
             }
         } catch (e) {
             // A refused growth: the module still learns of the bytes moved out.
-            _ex()[o.f + '_push'](this.a, dropped, 0);
+            this.xPush(this.a, dropped, 0);
             throw e;
         }
-        const r = _ex()[o.f + '_push'](this.a, dropped, bytes);
+        const r = this.xPush(this.a, dropped, bytes);
         if (r < 0) {
             if (r === {COMPLETE}) return PUSH_COMPLETE;
             throw _streamError(r);
@@ -193,31 +222,32 @@ class _RxFindStream {
     }
     finish()/*: void */ {
         if (this.dead) throw this.dead;
-        const r = _ex()[this.o.f + '_finish'](this.a);
+        const r = this.xFinish(this.a);
         if (r !== 0) throw _streamError(r);
     }
     rebase(y/*: number */)/*: void */ {
         if (y > 0xFFFFFFFF) throw _streamError(-14);
-        const r = _ex()[this.o.f + '_rebase'](this.a, y | 0);
+        const r = this.xRebase(this.a, y | 0);
         if (r !== 0) throw _streamError(r);
     }
     step()/*: any */ {
-        if (this.batch.length > 0) return this.batch.shift();
+        if (this.bi < this.batch.length) return this.batch[this.bi++];
         if (this.dead) throw this.dead;
         if (this.done) return { kind: STEP_DONE };
-        const o = this.o, b = this.a + o.a;
+        const o = this.o, b = this.a + o.a, e0 = b >>> 2;
         for (;;) {
             const n = this.nr ? this.nr.top - this.nr.at : 0;
-            const r = _ex()[o.f + '_next'](this.a, this.ir ? this.ir.at : 0, this.nr ? this.nr.at : 0, n, b, o.res);
-            const u = new Uint32Array(_ex().memory.buffer, b, o.res * o.entry);
-            if (r === 0) return { kind: STEP_NEED_INPUT, keep: u[0] };
+            const r = this.xNext(this.a, this.ir ? this.ir.at : 0, this.nr ? this.nr.at : 0, n, b, o.res);
+            let u = this.u;
+            if (u.buffer !== this.m.buffer) u = this.u = new Uint32Array(this.m.buffer);
+            if (r === 0) return { kind: STEP_NEED_INPUT, keep: u[e0] };
             if (r === {DONE}) {
                 this.done = true;
                 return { kind: STEP_DONE };
             }
             if (r === {WANT}) {
                 // N at the size asked, its records first (the module clears the rest).
-                const want = u[0]/*!*/;
+                const want = u[e0]/*!*/;
                 try {
                     if (want <= n || want > o.notesMax) throw new RangeError('notes');
                     this.nr = this.nr ? _resize(this.nr, want) : _region(want);
@@ -229,12 +259,20 @@ class _RxFindStream {
                 continue;
             }
             if (r > 0) {
-                for (let k = 0; k < r; k++) {
-                    const e = k * o.entry;
-                    this.batch.push(o.entry === 3 ? { kind: STEP_MATCH, id: u[e], start: u[e + 1], end: u[e + 2] }
-                        : { kind: STEP_MATCH, start: u[e], end: u[e + 1] });
+                // One result is returned as it is; more are read by index.
+                if (r === 1) {
+                    return o.entry === 3 ? { kind: STEP_MATCH, id: u[e0], start: u[e0 + 1], end: u[e0 + 2] }
+                        : { kind: STEP_MATCH, start: u[e0], end: u[e0 + 1] };
                 }
-                return this.batch.shift();
+                const q = this.batch;
+                q.length = r;
+                for (let k = 0; k < r; k++) {
+                    const e = e0 + k * o.entry;
+                    q[k] = o.entry === 3 ? { kind: STEP_MATCH, id: u[e], start: u[e + 1], end: u[e + 2] }
+                        : { kind: STEP_MATCH, start: u[e], end: u[e + 1] };
+                }
+                this.bi = 1;
+                return q[0];
             }
             this.dead = _streamError(r);
             throw this.dead;
@@ -258,17 +296,25 @@ class _RxOneShotStream {
     /*private*/ found = false;
     /*private*/ complete = false;
     /*private*/ finished = false;
+    /*private*/ xPush/*: any */;
+    /*private*/ xFinish/*: any */;
     constructor(o/*: any */) {
+        const x = _ex();
         this.o = o;
+        this.xPush = x[o.f + '_push'];
+        this.xFinish = x[o.f + '_finish'];
         this.ab = _region(o.a + o.out);
-        const r = _ex()[o.f + '_open'](this.ab.at, o.asize);
+        const r = x[o.f + '_open'](this.ab.at, o.asize);
         if (r !== 0) {
             _drop(this.ab);
             throw _streamError(r);
         }
     }
+    // r is the status in its high word, the answers' count in its low one:
+    // read as one Number (exact, the status is small), with no BigInt arithmetic.
     /*private*/ answers(r/*: bigint */)/*: number */ {
-        const n = Number(BigInt.asUintN(32, r)), o = this.o, out = this.ab/*!*/.at + o.a;
+        const x = Number(r), st = Math.floor(x / 4294967296), n = x - st * 4294967296;
+        const o = this.o, out = this.ab/*!*/.at + o.a;
         if (n > 0) {
             const u = new Uint32Array(_ex().memory.buffer, out, o.out / 4);
             if (o.kind === 'ids') {
@@ -282,14 +328,14 @@ class _RxOneShotStream {
                 this.pending.push(u[0]/*!*/);
             }
         }
-        return Number(BigInt.asIntN(32, r >> 32n));
+        return st;
     }
     push(chunk/*: string | Uint8Array */)/*: number */ {
         const units = typeof chunk === 'string' ? _units(chunk) : chunk.length;
-        if (typeof chunk === 'string') chunk = chunk.slice(0, units);
+        if (typeof chunk === 'string' && units < chunk.length) chunk = chunk.slice(0, units);
         // The free space above the regions: nothing can take it before this returns.
         const at = _align(_bump), len = _write(chunk, at);
-        const st = this.answers(_ex()[this.o.f + '_push'](this.ab/*!*/.at, at, len, this.ab/*!*/.at + this.o.a));
+        const st = this.answers(this.xPush(this.ab/*!*/.at, at, len, this.ab/*!*/.at + this.o.a));
         if (st === {COMPLETE}) {
             this.complete = true;
             return PUSH_COMPLETE;
@@ -298,7 +344,7 @@ class _RxOneShotStream {
         return units;
     }
     finish()/*: void */ {
-        const st = this.answers(_ex()[this.o.f + '_finish'](this.ab/*!*/.at, this.ab/*!*/.at + this.o.a));
+        const st = this.answers(this.xFinish(this.ab/*!*/.at, this.ab/*!*/.at + this.o.a));
         if (st < 0) throw _streamError(st);
         this.finished = true;
     }

@@ -26,15 +26,16 @@ func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSiz
 		if sz != nil && sz.MaxInputBuffer.IsSet() {
 			limit = fmt.Sprint(sz.MaxInputBuffer.Bytes())
 		}
-		item, step, conv := "(usize, usize)", "FindStep", "(x.0 as usize, x.1 as usize)"
+		item, raw, step, conv := "(usize, usize)", "(u32, u32)", "FindStep", "(x.0 as usize, x.1 as usize)"
 		if field == "find" {
-			item, step, conv = "SetMatch", "SetStep", "SetMatch { pattern_id: x.id as i32, start: x.start as usize, end: x.end as usize }"
+			item, raw, step, conv = "SetMatch", iface+"::SetMatch", "SetStep", "SetMatch { pattern_id: x.id as i32, start: x.start as usize, end: x.end as usize }"
 		}
-		return strings.NewReplacer("{ITEM}", item, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
+		return strings.NewReplacer("{ITEM}", item, "{RAW}", raw, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
 /// time, in stream positions. The stream lives in the regexp component.
 pub struct {T} {
     inner: {I}::{R},
-    batch: std::collections::VecDeque<{ITEM}>,
+    // The last next's results, as the bindings returned them.
+    batch: std::vec::IntoIter<{RAW}>,
 }
 
 /// Opens a stream of {F}.
@@ -42,7 +43,7 @@ pub struct {T} {
 /// # Errors
 /// None here: the component traps when it cannot hold a new stream.
 pub fn {F}() -> Result<{T}> {
-    Ok({T} { inner: {I}::{R}::new(), batch: std::collections::VecDeque::new() })
+    Ok({T} { inner: {I}::{R}::new(), batch: Vec::new().into_iter() })
 }
 
 impl {T} {
@@ -89,16 +90,14 @@ impl {T} {
     /// Err(Error::OutOfMemory), Err(Error::UnboundedBufferCap), Err(Error::AttemptTooOld):
     /// the stream is dead, every later call answers the same.
     pub fn step(&mut self) -> Result<Step<{ITEM}>> {
-        if let Some(m) = self.batch.pop_front() {
-            return Ok(Step::Match(m));
+        if let Some(x) = self.batch.next() {
+            return Ok(Step::Match({CONV}));
         }
         match self.inner.next().map_err(Error::from)? {
             {I}::{STEP}::Results(v) => {
-                for x in v {
-                    self.batch.push_back({CONV});
-                }
-                match self.batch.pop_front() {
-                    Some(m) => Ok(Step::Match(m)),
+                self.batch = v.into_iter();
+                match self.batch.next() {
+                    Some(x) => Ok(Step::Match({CONV})),
                     None => Ok(Step::NeedInput(0)),
                 }
             }

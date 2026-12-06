@@ -592,9 +592,11 @@ themselves. `push` then copies what it takes once more, into the stream's own
 buffer: the canonical ABI tells the allocator only a size, not which stream
 the bytes are for, so the lowered block cannot be the buffer.
 
-A find stream's `next` returns a LIST of results, one crossing and one list
-allocation per call: at the default `results_per_call: 1`, one per match.
-Raise `results_per_call` for match-dense input.
+A find stream's `next` returns a LIST of results, one crossing per call: at
+the default `results_per_call: 1`, one per match. It allocates nothing — the
+list is the stream's own results buffer, valid until the next call on the
+stream (a WIT consumer's bindings copy it out on return). Raise
+`results_per_call` for match-dense input.
 
 ## Costs
 

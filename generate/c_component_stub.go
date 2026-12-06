@@ -244,6 +244,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 
 	cb.WriteString(blockCommentHeader)
 	fmt.Fprintf(&cb, "#include \"%s\"\n\n", hBasename)
+	cb.WriteString(cWeakMemset)
 	cb.WriteString(cComponentU32Reader)
 	if needAlloc {
 		cb.WriteString(cComponentAllocator())

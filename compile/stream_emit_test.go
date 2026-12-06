@@ -3,6 +3,7 @@ package compile
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -203,10 +204,11 @@ func chainAnchored(n int) *anchoredAuto {
 	return a
 }
 
-// minimizeAnchored returns its automaton unchanged when nothing merges, and
-// when refinement would need more than maxMinimizeDFAPasses passes.
+// minimizeAnchored returns its automaton unchanged when nothing merges — at
+// every length (a chain is told apart one state per Moore pass; Hopcroft has
+// no pass limit) — and merges what behaves alike.
 func TestMinimizeAnchoredUnchanged(t *testing.T) {
-	for _, n := range []int{3, 4, maxMinimizeDFAPasses + 8} {
+	for _, n := range []int{3, 4, 300, 5000} {
 		a := chainAnchored(n)
 		if b := minimizeAnchored(a); b != a {
 			t.Errorf("chain of %d: %d states, want the automaton unchanged", n, len(b.states))
@@ -220,13 +222,160 @@ func TestMinimizeAnchoredUnchanged(t *testing.T) {
 	}
 }
 
+// mooreAnchored is the round-by-round (Moore) refinement minimizeAnchored
+// replaced, run to its fixpoint with no pass limit: the reference partition,
+// classes numbered by first state.
+func mooreAnchored(a *anchoredAuto) *anchoredAuto {
+	n, nc := len(a.states), len(a.reps)
+	cls := make([]int32, n)
+	for s := range n {
+		switch {
+		case a.dead[s]:
+			cls[s] = 0
+		case a.accept[s]:
+			cls[s] = 1
+		default:
+			cls[s] = 2
+		}
+	}
+	num := 0
+	for _, k := range []int32{0, 1, 2} {
+		if slices.Contains(cls, k) {
+			num++
+		}
+	}
+	key := make([]byte, 4*(nc+1))
+	for {
+		ids := map[string]int32{}
+		next := make([]int32, n)
+		for s := range n {
+			binary.LittleEndian.PutUint32(key, uint32(cls[s])) //nolint:gosec // a class
+			for c := range nc {
+				binary.LittleEndian.PutUint32(key[4+4*c:], uint32(cls[a.trans[s*nc+c]])) //nolint:gosec // a class
+			}
+			id, ok := ids[string(key)]
+			if !ok {
+				id = int32(len(ids)) //nolint:gosec // below n
+				ids[string(key)] = id
+			}
+			next[s] = id
+		}
+		cls = next
+		if len(ids) == num {
+			break
+		}
+		num = len(ids)
+	}
+	if num == n {
+		return a
+	}
+	return mergeAnchored(a, cls, num)
+}
+
+func sameAnchored(x, y *anchoredAuto) bool {
+	return len(x.states) == len(y.states) && x.start == y.start && slices.Equal(x.trans, y.trans) &&
+		slices.Equal(x.accept, y.accept) && slices.Equal(x.dead, y.dead)
+}
+
+// Hopcroft's partition is Moore's at its fixpoint, numbered the same: on
+// pattern automata in both modes (long chains past the old 256-pass limit
+// among them) and on random automata of up to 5 classes.
+func TestMinimizeAnchoredIsMoore(t *testing.T) {
+	pats := []string{`[^,\n]*`, `a{300}`, `(?:[^,\n]*(?:,[^,\n]*)*\n)*`, `(?:\d{4}-\d\d-\d\d [^\n]*\n)*`,
+		`[^\x00-\x08\x0e-\x1f]*`, `"(?:[^"\\]|\\.)*"`, `\bfoo\b.*`, `(?m)^a$\n^b$`, `a{0,2}`, `x*`,
+		`(a|ab)(c|bcd)(d*)`, `[a-z]+@[a-z]+\.com`, `(?:ab){200}`, `[a-c]{260}x`, `[^,\n]*,[0-9a-f]{300}`,
+		`\B\w+\b`, `$`, `^`, `(?:\w+\s)+\W*`, `(?:(?:a{1}){0,2})`, `(?:a{0,1}){3,4}`}
+	for _, uni := range []bool{false, true} {
+		for _, p := range pats {
+			a, err := buildAnchoredAuto(sfProgTest(t, p, uni), 65536)
+			if err != nil {
+				t.Fatalf("%s: %v", p, err)
+			}
+			if m, h := mooreAnchored(a), minimizeAnchored(a); !sameAnchored(m, h) {
+				t.Errorf("%q (unicode %v): Moore %d states, Hopcroft %d", p, uni, len(m.states), len(h.states))
+			}
+		}
+	}
+	rng := rand.New(rand.NewPCG(7, 7)) //nolint:gosec // a test's random automata
+	for it := range 20000 {
+		ns, nc := 1+rng.IntN(40), 1+rng.IntN(5)
+		a := &anchoredAuto{reps: make([]int, nc), states: make([]*anState, ns), trans: make([]int32, ns*nc),
+			accept: make([]bool, ns), dead: make([]bool, ns), start: int32(rng.IntN(ns))} //nolint:gosec // below ns
+		k := 1 + rng.IntN(ns)
+		for s := range ns {
+			for c := range nc {
+				a.trans[s*nc+c] = int32(rng.IntN(k + rng.IntN(ns-k+1))) //nolint:gosec // below ns
+			}
+			switch rng.IntN(4) {
+			case 0:
+				a.dead[s] = true
+			case 1:
+				a.accept[s] = true
+			}
+		}
+		if m, h := mooreAnchored(a), minimizeAnchored(a); !sameAnchored(m, h) {
+			t.Fatalf("random automaton %d (%d states, %d classes): Moore %d, Hopcroft %d", it, ns, nc, len(m.states), len(h.states))
+		}
+	}
+}
+
+// Past 256 refinement passes (Review 2, item 3.1): a long chain still has ONE
+// dead state, looping, so a stream that died on a byte of any kind answers
+// COMPLETE; and a looping state inside such a pattern still gets the skip.
+func TestStreamMatchLongChain(t *testing.T) {
+	for _, pat := range []string{`a{300}`, `(?:ab){200}`, `[a-c]{260}x`, `[0-9a-f]{300}`, strings.Repeat("q", 400)} {
+		rp := sfProgTest(t, pat, false)
+		re := config.PatternEntry{Regexp: pat, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}
+		m, seg, _, err := buildStreamMatchEmit(re, rp, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dead := 0
+		for _, d := range m.auto.dead {
+			if d {
+				dead++
+			}
+		}
+		if dead != 1 || m.deadRow < 0 {
+			t.Fatalf("%.20s: %d dead states (row %d), want one", pat, dead, m.deadRow)
+		}
+		data := parseDataSegments(seg)[0].data
+		for _, in := range []string{"z", "\n", " ", "#", "\xff"} {
+			// One byte that no match starts with: the next row is the dead
+			// row, which push tests for COMPLETE.
+			st := int32(binary.LittleEndian.Uint32(data[m.transOff-m.cmapOff+m.start+m.classOff(data, in[0]):])) //nolint:gosec // a row
+			if st != m.deadRow {
+				t.Errorf("%.20s over %q: row %d, want the dead row %d", pat, in, st, m.deadRow)
+			}
+		}
+	}
+	rp := sfProgTest(t, `[^,\n]*,[0-9a-f]{300}`, false)
+	re := config.PatternEntry{Regexp: `[^,\n]*,[0-9a-f]{300}`, MatchFunc: "m", Streaming: config.StreamingConfig{On: true}}
+	m, _, _, err := buildStreamMatchEmit(re, rp, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.skips) != 1 {
+		t.Errorf("[^,\\n]*,[0-9a-f]{300}: %d skip states, want 1", len(m.skips))
+	}
+}
+
+// classOff is byte c's offset into a row, read from the class map in data as
+// the step reads it.
+func (m *streamMatchEmit) classOff(data []byte, c byte) int32 {
+	if m.cm4 {
+		return int32(data[c])
+	}
+	return 4 * int32(data[c])
+}
+
 // walkMatchTables runs the emitted tables over in, as push and finish do: the
 // end of the input when it matches, -1 otherwise.
 func walkMatchTables(m *streamMatchEmit, data []byte, in []byte) int {
 	base := m.cmapOff
 	st := m.start // a row
 	for _, c := range in {
-		st = int32(binary.LittleEndian.Uint32(data[m.transOff-base+st+4*int32(data[c]):]))
+		st = int32(binary.LittleEndian.Uint32(data[m.transOff-base+st+m.classOff(data, c):]))
 		if st == m.deadRow {
 			return -1
 		}

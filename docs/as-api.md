@@ -271,18 +271,29 @@ export function error_lines(): error_linesStream | null   // null: out of memory
 
 class error_linesStream {
   push(chunk: ArrayBuffer): i32     // bytes taken, PUSH_COMPLETE, or a negative error
-  step(): Step                      // kind: STEP_MATCH | STEP_NEED_INPUT | STEP_DONE | an error
+  step(): i32                       // STEP_MATCH | STEP_NEED_INPUT | STEP_DONE | an error
+  get start(): u32                  // the answer of the last step(), read from the stream
+  get end(): u32
+  get keep(): u32
   finish(): i32
   rebase(y: u32): i32
   close(): void                     // MANDATORY
 }
-class Step { kind: i32; id: i32; start: u32; end: u32; keep: u32 }
 ```
 
-`step().kind` is `STEP_MATCH` (`start`/`end` for a find stream, plus `id` for a
-set's; `end` for `match_func`; `id` for `scan_*` / `match_*`),
-`STEP_NEED_INPUT` (`keep`: a find stream's keep count), `STEP_DONE`, or a
-negative error. `push` returns the bytes taken — fewer than the chunk when the
+`step()` returns `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, or a negative
+error, and allocates nothing: what it found is read from the stream until the
+next `step()` — after `STEP_MATCH`, `start` / `end` for a find stream (plus
+`id` for a set's), `end` for `match_func`, `id` for `scan_*` / `match_*`;
+after `STEP_NEED_INPUT`, `keep`, a find stream's keep count:
+
+```ts
+for (let k = s.step(); k == STEP_MATCH; k = s.step()) {
+  record(s.start, s.end);
+}
+```
+
+`push` returns the bytes taken — fewer than the chunk when the
 input buffer is at `max_input_buffer`: step, then push the rest — or
 `PUSH_COMPLETE` (negative and NOT an error: test it first). The errors are
 `RX_ERR_OUT_OF_MEMORY`, `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`,

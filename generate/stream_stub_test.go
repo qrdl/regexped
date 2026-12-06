@@ -374,8 +374,10 @@ void *memset(void *d, int c, size_t n) {
 }
 static unsigned char arena[8 << 20];
 static size_t top;
+static int fail_alloc;
 /* Every block handed out scribbled over: the module clears the notes it uses. */
 void *malloc(size_t n) {
+    if (fail_alloc) return 0;
     n = (n + 15) & ~(size_t)15;
     if (top + n + 16 > sizeof arena) return 0;
     size_t *h = (size_t *)(arena + top);
@@ -423,6 +425,33 @@ void *realloc(void *p, size_t n) {
     return q;
 }
 #define GIVE(f, s)
+
+/* malloc failing: every push answers out of memory, the first (no input
+   buffer yet) and every later one; once malloc works again a push takes
+   its bytes. */
+__attribute__((export_name("oom")))
+unsigned oom(void) {
+    rx_mail_find_stream_t s;
+    unsigned char text[4];
+    unsigned ok = 1;
+    volatile unsigned char *t = text;
+    for (size_t k = 0; k < sizeof text; k++) {
+        t[k] = 'x';
+    }
+    if (mail_find_open(&s) != 0) return 0;
+    fail_alloc = 1;
+    for (int k = 0; k < 3; k++) {
+        if (mail_find_push(&s, text, sizeof text) != RX_ERR_OUT_OF_MEMORY) {
+            ok = 0;
+        }
+    }
+    fail_alloc = 0;
+    if (mail_find_push(&s, text, sizeof text) != (int)sizeof text) {
+        ok = 0;
+    }
+    mail_find_close(&s);
+    return ok;
+}
 `)
 	} else {
 		b.WriteString(`#include "stubs.h"
@@ -866,6 +895,53 @@ func TestStreamStubs(t *testing.T) {
 			compare(t, parseLines(t, out))
 		})
 	}
+	// A call into the module that grows memory (a Backtracking groups search
+	// over a long line) between two pushes: the grow replaces the buffer, and
+	// a push that kept writing through the old view threw a TypeError.
+	t.Run("js push after the module grew memory", func(t *testing.T) {
+		if _, err := exec.LookPath("node"); err != nil {
+			t.Skip("node not on PATH")
+		}
+		dir := t.TempDir()
+		files := map[string]string{
+			"regexped.yaml": "import_module: rx\nwasm_file: rx.wasm\nstub_file: stubs.js\npatterns:\n" +
+				"  - regexp: 'a\\w*z|a'\n    find_func: unb_find\n    streaming: {unbounded_buffer: 64KiB}\n" +
+				"  - regexp: '^(aa|a)*b'\n    groups_func: bt_groups\n",
+			"drive.mjs": `import { readFileSync } from 'node:fs';
+import * as rx from './stubs.js';
+await rx.init(readFileSync('rx.wasm'));
+const s = rx.unb_find();
+const got = [];
+const drain = () => { for (let st = s.step(); st.kind === rx.STEP_MATCH; st = s.step()) got.push(st.start + ':' + st.end); };
+s.push('x az a');
+drain();
+for (const g of rx.bt_groups('a'.repeat(300000))) { void g; }
+s.push(' q aaz');
+s.finish();
+drain();
+s.close();
+console.log(got.join(' '));
+`,
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		writeESMPackageJSON(t, dir)
+		cmd := exec.Command("node", "drive.mjs")
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node: %v\n%s", err, out)
+		}
+		want := "2:4 5:6 9:12"
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Errorf("matches %q, want %q", got, want)
+		}
+	})
 	t.Run("as", func(t *testing.T) {
 		asc, err := exec.LookPath("asc")
 		if err != nil {
@@ -989,7 +1065,6 @@ func TestStreamStubs(t *testing.T) {
 			flags := []string{"-DRX_SET_CACHE=0"}
 			if alloc {
 				files["inc/stdlib.h"] = "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"
-				files["inc/string.h"] = "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
 				flags = []string{"-DRX_SET_CACHE=1"}
 			}
 			if v.bulk {
@@ -1011,6 +1086,7 @@ func TestStreamStubs(t *testing.T) {
 				on       bool
 			}{
 				{"full", "a full caller's buffer", !alloc},
+				{"oom", "push answers out of memory every time malloc fails", alloc},
 				{"moved", "a match moved to the start of a caller's buffer", !alloc},
 				{"far", "a match_func stream's end past 2 GiB", true},
 			} {
@@ -1440,16 +1516,16 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
   if (s == null) return mix(BASIS, ERRV);
   let h = BASIS, sum: u32 = 0, cnt: u32 = 0, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
   while (true) {
-    const st = s.step();
-    if (st.kind == STEP_MATCH) {
-      if (%[2]v) sum += mix(mix(mix(BASIS, <u32>st.id), st.start + base), st.end + base);
-      else h = mix(mix(h, st.start + base), st.end + base);
+    const k = s.step();
+    if (k == STEP_MATCH) {
+      if (%[2]v) sum += mix(mix(mix(BASIS, <u32>%[3]s), s.start + base), s.end + base);
+      else h = mix(mix(h, s.start + base), s.end + base);
       cnt++;
       continue;
     }
-    if (st.kind == STEP_DONE) break;
-    if (st.kind != STEP_NEED_INPUT || fin || s.rebase(st.keep) != 0) { bad = true; break; }
-    base = pushed - st.keep;
+    if (k == STEP_DONE) break;
+    if (k != STEP_NEED_INPUT || fin || s.rebase(s.keep) != 0) { bad = true; break; }
+    base = pushed - s.keep;
     if (sent == x.byteLength) {
       if (s.finish() != 0) { bad = true; break; }
       fin = true;
@@ -1467,7 +1543,7 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
   return %[2]v ? mix(sum, cnt) : mix(h, cnt);
 }
 
-`, f, set)
+`, f, set, map[bool]string{true: "s.id", false: "0"}[set])
 		}
 		for _, x := range [][2]string{{"abc_match", "true"}, {"sx_any", "true"}, {"sx_all", "false"}, {"sx_many", "true"}, {"sx_mall", "false"}} {
 			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
@@ -1477,13 +1553,13 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
   let bad = false;
   for (let sent = 0; sent < x.byteLength;) {
     const n = s.push(slice(x, sent, min(sent + c, x.byteLength)));
-    for (let st = s.step(); st.kind == STEP_MATCH; st = s.step()) ids.push(%[3]s);
+    while (s.step() == STEP_MATCH) ids.push(%[3]s);
     if (n == PUSH_COMPLETE) break;
     if (n < 0) { bad = true; break; }
     sent += n;
   }
   if (!bad && s.finish() != 0) bad = true;
-  for (let st = s.step(); st.kind == STEP_MATCH; st = s.step()) ids.push(%[3]s);
+  while (s.step() == STEP_MATCH) ids.push(%[3]s);
   s.close();
   if (bad) return ERRV;
   if (%[2]s) return ids.length == 0 ? NONE : ids.length == 1 ? ids[0] : ERRV;
@@ -1492,7 +1568,7 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
   return mix(sum, <u32>ids.length);
 }
 
-`, x[0], x[1], map[bool]string{true: "st.end", false: "<u32>st.id"}[x[0] == "abc_match"])
+`, x[0], x[1], map[bool]string{true: "s.end", false: "<u32>s.id"}[x[0] == "abc_match"])
 		}
 		return b.String()
 	}() + `export function line(k: i32): u32 {
@@ -2117,11 +2193,11 @@ class Drive {
 
 function round(s: unb_findStream, d: Drive): void {
   while (!d.done && !d.bad) {
-    const st = s.step();
-    if (st.kind == STEP_MATCH) { d.h = mix(mix(d.h, st.start + d.base), st.end + d.base); d.cnt++; continue; }
-    if (st.kind == STEP_DONE) { d.done = true; return; }
-    if (st.kind != STEP_NEED_INPUT || d.fin || s.rebase(st.keep) != 0) { d.bad = true; return; }
-    d.base = d.pushed - st.keep;
+    const k = s.step();
+    if (k == STEP_MATCH) { d.h = mix(mix(d.h, s.start + d.base), s.end + d.base); d.cnt++; continue; }
+    if (k == STEP_DONE) { d.done = true; return; }
+    if (k != STEP_NEED_INPUT || d.fin || s.rebase(s.keep) != 0) { d.bad = true; return; }
+    d.base = d.pushed - s.keep;
     if (d.sent == d.x.byteLength) { if (s.finish() != 0) d.bad = true; d.fin = true; continue; }
     const n = s.push(d.x.slice(d.sent, min(d.sent + 7, d.x.byteLength)));
     if (n == PUSH_COMPLETE) return;
@@ -2159,14 +2235,14 @@ export function line(k: i32): u32 {
     let at: u32 = 0, after: u32 = 0;
     for (let r = 0; r < 2000 && at == 0; r++) {
       const n = s.push(chunk);
-      if (n == RX_ERR_OUT_OF_MEMORY) { at = 1; after = s.step().kind == STEP_NEED_INPUT ? 1 : 0; break; }
+      if (n == RX_ERR_OUT_OF_MEMORY) { at = 1; after = s.step() == STEP_NEED_INPUT ? 1 : 0; break; }
       if (n < 0) break;
       let stop = false;
       while (true) {
         const st = s.step();
-        if (st.kind == STEP_MATCH) continue;
-        if (st.kind == RX_ERR_OUT_OF_MEMORY) { at = 2; after = s.step().kind == RX_ERR_OUT_OF_MEMORY ? 1 : 0; }
-        if (st.kind < 0) stop = true;
+        if (st == STEP_MATCH) continue;
+        if (st == RX_ERR_OUT_OF_MEMORY) { at = 2; after = s.step() == RX_ERR_OUT_OF_MEMORY ? 1 : 0; }
+        if (st < 0) stop = true;
         break;
       }
       if (stop) break;
@@ -2307,8 +2383,7 @@ func TestStreamStubMemory(t *testing.T) {
 			t.Skip("no clang that targets wasm32-wasi")
 		}
 		dir := setup(t, "stubs.h", map[string]string{"guest.c": streamMemCDriver(),
-			"stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n",
-			"string.h": "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"}, false)
+			"stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"}, false)
 		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
 			"-DRX_SET_CACHE=1", "-isystem", ".", "-o", "guest.wasm", "guest.c", "stubs.c")
 		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")

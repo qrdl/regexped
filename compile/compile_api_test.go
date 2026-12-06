@@ -2972,6 +2972,12 @@ func TestWarnUnboundedMemory(t *testing.T) {
 		{"bounded streaming find", config.BuildConfig{Patterns: []config.PatternEntry{
 			{Name: "b", Regexp: `abc`, FindFunc: "b_find", Streaming: config.StreamingConfig{On: true}}}}, 0},
 		{"a set's find with unbounded_buffer", config.BuildConfig{Patterns: []config.PatternEntry{dfa}, Sets: ubufSet}, 1},
+		// The key set where the read-past is bounded: the stream never keeps
+		// more than K bytes, so there is nothing to warn about.
+		{"unbounded_buffer on a bounded find", config.BuildConfig{Patterns: []config.PatternEntry{
+			{Name: "b", Regexp: `abc`, FindFunc: "b_find", Streaming: unb}}}, 0},
+		{"unbounded_buffer on a bounded set find", config.BuildConfig{Patterns: []config.PatternEntry{dfa},
+			Sets: []config.SetConfig{{Name: "bs", Find: "bs_find", Regexps: []string{`abc`}, Streaming: unb}}}, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
