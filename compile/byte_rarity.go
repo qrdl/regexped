@@ -75,6 +75,30 @@ var byteRarity = func() [256]int8 {
 	return t
 }()
 
+// byteFreq is a byte's weight in ordinary text, about its share per mille: the
+// standard English letter frequencies for a-z (per mille of the LETTERS, so
+// the table as a whole sums past 1,000), the space, the newline, `.` and `,`;
+// 3 for every other printable ASCII byte; 0 for control bytes and bytes over
+// 0x7F.
+// It is the third hand-maintained byte model here, finer than byteRarity's
+// four classes and byteRank's few levels, which both give `e` and `s` one
+// grade: a streaming idle skip's lazy pair probe is decided on the SUM over
+// its exit set (lazyPair, stream_skip.go), where `Aeg` (150) and `Ags` (86)
+// fall on opposite sides (measured). A heuristic: a wrong value costs speed,
+// never an answer.
+var byteFreq = func() [256]uint8 {
+	var t [256]uint8
+	for c := 0x21; c <= 0x7E; c++ {
+		t[c] = 3
+	}
+	for c, f := range map[byte]uint8{'e': 127, 't': 91, 'a': 82, 'o': 75, 'i': 70, 'n': 67, 's': 63, 'h': 61, 'r': 60,
+		'd': 43, 'l': 40, 'c': 28, 'u': 28, 'm': 24, 'w': 24, 'f': 22, 'g': 20, 'y': 20, 'p': 19, 'b': 15, 'v': 10,
+		'k': 8, 'j': 2, 'x': 2, 'q': 1, 'z': 1, ' ': 170, '\n': 15, '.': 10, ',': 10} {
+		t[c] = f
+	}
+	return t
+}()
+
 // firstByteSetRaritySum returns the sum of byte-rarity classes across
 // the first-byte set. Higher = more likely a chunk has at least one
 // candidate (scalar wins via early-exit); lower = chunks tend to have

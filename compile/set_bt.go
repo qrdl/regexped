@@ -401,7 +401,7 @@ func buildSetBTSuffixBody(regions *btSharedRegions,
 	// end = bt(ptr, len, 0): a member's body is slotless and writes no slots
 	b = call.emitCall(b, regions, btSufPtr, btSufLen, btSufEnd)
 
-	// Frame budget exhausted: the engine abandoned part of the search space and
+	// Memory could not grow: the engine abandoned part of the search space and
 	// does NOT know whether this pattern matched. Propagate it as a negative
 	// count — the convention `find` already uses for the same condition on the
 	// single-pattern batch path — rather than reporting a non-match, which

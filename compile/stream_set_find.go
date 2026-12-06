@@ -29,6 +29,9 @@ import (
 //     every automaton not yet done (rebase checks every one before shifting
 //     any).
 //
+// A product's states that an attempt loops in take LOOP SKIPS, as a
+// pattern's do (stream_loop_skip.go; planLoops here).
+//
 // Within one member the matches come in FindAll order; between members the
 // order is unspecified (A1). A member that keeps notes has its column of the
 // ONE notes buffer: a record holds every such member's bytes.
@@ -81,6 +84,125 @@ type sfProductEmit struct {
 	skip    *productSkip
 	idleOff int32
 	deadOff int32 // state → 1 dead, a byte each
+	// loops: the loop skips (stream_loop_skip.go), quiet ones only — a
+	// product keeps no match end; loopAt the skip a state takes (0 none), and
+	// actSkip the skip an action enters after its work (0 none): a
+	// transition that arrives in a state with a skip has an action of its
+	// own, its base action's work and the skip.
+	loops   []*loopSkip
+	loopAt  []int32
+	actSkip []int32
+}
+
+// skipOf is the loop skip action k enters, 0 none.
+func (e *sfProductEmit) skipOf(k int) int32 {
+	if k < len(e.actSkip) {
+		return e.actSkip[k]
+	}
+	return 0
+}
+
+// productSkipLocalsFit: the skips' locals are byte indices.
+func productSkipLocalsFit(p *streamProduct) bool { return 6+14+p.maxRegs+3 < 128 }
+
+// planLoops plans the product's loop skips: over its transition table, a
+// step quiet when it has no action and does not lead to a dead state.
+func (e *sfProductEmit) planLoops() {
+	p := e.p
+	if !productSkipLocalsFit(p) {
+		return // no room for the skip's locals
+	}
+	nc := len(p.reps)
+	v := &loopView{n: len(p.tuples), nc: nc, classOf: &p.classOf, unicode: p.autos[0].unicode,
+		kinds: []int{stepQuiet},
+		stepKind: func(s int32, cl int) (int32, int) {
+			i := int(s)*nc + cl
+			to := p.trans[i]
+			if p.act[i] != 0 || p.dead[to] {
+				return to, stepOther
+			}
+			return to, stepQuiet
+		},
+		// An idle state has the idle skip.
+		skip: func(s int32) bool { return p.dead[s] || e.skip != nil && s < e.skip.nIdle }}
+	all := v.plan()
+	if len(all) == 0 {
+		return
+	}
+	e.loops = all
+	e.loopAt = make([]int32, v.n)
+	for i, l := range all {
+		for _, s := range l.states {
+			e.loopAt[s] = int32(i + 1) //nolint:gosec // ≤ maxLoopSkips
+		}
+	}
+}
+
+// checkLoops checks every planned skip against the EMITTED table (trans: the
+// entries, state × class), as checkLoopSkips does for a pattern.
+func (e *sfProductEmit) checkLoops(trans []uint32) error {
+	p := e.p
+	nc := len(p.reps)
+	at := func(s int32, c int) uint32 { return trans[int(s)*nc+int(p.classOf[c])] }
+	// A step with no effect but, perhaps, entering a loop.
+	quiet := func(v uint32) bool {
+		k := int(v >> ppActShift & ppActMask)
+		return v>>31 == 0 && (k == 0 || e.skipOf(k) != 0 && e.actions[k].empty())
+	}
+	bad := func(what string, s int32, c int) error {
+		return fmt.Errorf("internal error: a streaming find product's loop skip is not borne out by its table: %s at state %d, byte %#x", what, s, c)
+	}
+	for s := 0; s < len(p.tuples); s++ {
+		for cl := 0; cl < nc; cl++ {
+			v := trans[s*nc+cl]
+			want := int32(0)
+			if v>>31 == 0 {
+				want = e.loopAt[v&0xFFFF]
+			}
+			if e.skipOf(int(v>>ppActShift&ppActMask)) != want {
+				return bad("the skip a step enters", int32(s), p.reps[cl]) //nolint:gosec // under 2^16
+			}
+		}
+	}
+	for _, l := range e.loops {
+		for _, s := range l.loopStates() {
+			for c := 0; c < 256; c++ {
+				if !l.loop[c] {
+					continue
+				}
+				v := at(s, c)
+				switch {
+				case int32(v&0xFFFF) != l.after[c]: //nolint:gosec // 16 bits
+					return bad("the next state", s, c)
+				case !quiet(v):
+					return bad("an action", s, c)
+				}
+			}
+			if !l.pair() {
+				continue
+			}
+			var sec [256]bool
+			for _, b := range l.second {
+				sec[b] = true
+			}
+			for _, x := range l.soft {
+				v := at(s, int(x))
+				if !quiet(v) {
+					return bad("an action on a soft exit byte", s, int(x))
+				}
+				for c2 := 0; c2 < 256; c2++ {
+					if sec[c2] {
+						continue
+					}
+					v2 := at(int32(v&0xFFFF), c2)                                     //nolint:gosec // 16 bits
+					if !l.loop[c2] || !quiet(v2) || int32(v2&0xFFFF) != l.after[c2] { //nolint:gosec // 16 bits
+						return bad("the byte after a soft exit byte", s, c2)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (e *sfProductEmit) blockBytes() int { return ppRegs + 4*e.p.maxRegs }
@@ -113,6 +235,29 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 	}
 	for s := 0; s < n; s++ {
 		e.eofAct = append(e.eofAct, addAct(spAction{emit: p.eof[s]}))
+	}
+	// A step that arrives in a state with a loop skip: its action, and the
+	// skip.
+	e.planLoops()
+	act := append([]int32(nil), p.act...)
+	if e.loops != nil {
+		e.actSkip = make([]int32, len(e.actions))
+		entering := map[[2]int32]int32{}
+		for i, to := range p.trans {
+			sk := e.loopAt[to]
+			if sk == 0 || p.dead[to] {
+				continue
+			}
+			k := [2]int32{p.act[i], sk}
+			a, ok := entering[k]
+			if !ok {
+				a = int32(len(e.actions)) //nolint:gosec // checked below
+				entering[k] = a
+				e.actions = append(e.actions, p.actions[p.act[i]])
+				e.actSkip = append(e.actSkip, sk)
+			}
+			act[i] = a
+		}
 	}
 	if len(e.actions) > ppActMask+1 {
 		return nil, nil, 0, fmt.Errorf("a streaming find product of it has %d actions, over %d", len(e.actions)-1, ppActMask)
@@ -150,7 +295,19 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 		e.idleOff = (end + 1) &^ 1
 		end = e.idleOff + 512
 	}
+	for _, l := range e.loops {
+		l.tabOff = (end + 1) &^ 1
+		end = l.tabOff + 512
+	}
 	data := make([]byte, end-at)
+	for _, l := range e.loops {
+		for c := 0; c < 256; c++ {
+			if l.loop[c] {
+				binary.LittleEndian.PutUint16(data[l.tabOff-at+int32(2*c):], uint16(l.after[c])) //nolint:gosec // under 2^16
+			}
+		}
+	}
+	entries := make([]uint32, n*nc)
 	if sk != nil {
 		for c := 0; c < 256; c++ {
 			binary.LittleEndian.PutUint16(data[e.idleOff-at+int32(2*c):], uint16(sk.idleOf[c])) //nolint:gosec // under 2^16
@@ -167,10 +324,11 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 		for c := 0; c < nc; c++ {
 			i := s*nc + c
 			to := p.trans[i]
-			v := uint32(to) | uint32(p.act[i])<<ppActShift //nolint:gosec // checked
+			v := uint32(to) | uint32(act[i])<<ppActShift //nolint:gosec // checked
 			if p.dead[to] {
 				v |= 1 << 31
 			}
+			entries[i] = v
 			binary.LittleEndian.PutUint32(data[e.transOff-at+int32(4*i):], v) //nolint:gosec // a table index
 		}
 		binary.LittleEndian.PutUint32(data[e.eofOff-at+int32(4*s):], uint32(e.eofAct[s])) //nolint:gosec // an action
@@ -182,6 +340,11 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 	}
 	for i, r := range keepRegs {
 		binary.LittleEndian.PutUint32(data[e.regsOff-at+int32(4*i):], r) //nolint:gosec // a table index
+	}
+	if e.loops != nil {
+		if err := e.checkLoops(entries); err != nil {
+			return nil, nil, 0, err
+		}
 	}
 	return e, data, end, nil
 }
@@ -1114,9 +1277,13 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 	// indices, so a product whose locals would pass 127 goes without.
 	var x *sfNext
 	var sk skipLocals
-	if e.skip != nil && 6+14+R+3 < 128 {
-		x = newSFNext(&streamFindEmit{nIdle: e.skip.nIdle, exit: e.skip.exit, pair: e.skip.pair, second: e.skip.second,
-			idleOff: e.idleOff, auto: &streamAuto{}}, memIdx)
+	if (e.skip != nil || e.loops != nil) && productSkipLocalsFit(p) {
+		fe := &streamFindEmit{auto: &streamAuto{}}
+		if e.skip != nil {
+			fe = &streamFindEmit{nIdle: e.skip.nIdle, exit: e.skip.exit, pair: e.skip.pair, second: e.skip.second,
+				idleOff: e.idleOff, auto: &streamAuto{}}
+		}
+		x = newSFNext(fe, memIdx)
 		x.w = w
 		sk = skipLocals{from: 6 + 14 + R, mask: 6 + 14 + R + 1, v0: byte(6 + 14 + R + 2), v1: byte(6 + 14 + R + 3)} //nolint:gosec // < 128
 		w.b = append(w.b, 0x02)
@@ -1229,6 +1396,8 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		w.i32(0)
 		w.set(pnK)
 	}
+	// skipLb: the label of each loop skip, open while a byte's step runs.
+	var skipLb []int
 	// dispatch runs the action in local act: eof — the emits only.
 	dispatch := func(eof bool) {
 		n := len(e.actions)
@@ -1258,6 +1427,10 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 				for _, fr := range a.fresh {
 					pos()
 					w.set(reg(fr))
+				}
+				if sk := e.skipOf(k); sk != 0 {
+					w.br(skipLb[sk-1])
+					continue
 				}
 			}
 			w.br(after)
@@ -1323,7 +1496,7 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 			w.br(out)
 		}
 		w.end()
-		if x != nil {
+		if x != nil && e.skip != nil {
 			x.skipIfIdle(func() { x.idleSkip(sk) }, func() {
 				// The skip may have reached the end of what may be read.
 				w.get(pnP)
@@ -1331,6 +1504,10 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 				w.op(0x46)
 				w.brIf(l)
 			})
+		}
+		skipLb = make([]int, len(e.loops))
+		for k := len(e.loops) - 1; k >= 0; k-- {
+			skipLb[k] = w.block()
 		}
 		w.get(pnSt)
 		if e.cm4 {
@@ -1401,6 +1578,30 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		w.op(0x6A)
 		w.set(pnP)
 		w.br(l)
+		// A loop was entered (never a dead state): past the byte, the
+		// results buffer's test, then across the run. The loop's top has the
+		// end test.
+		for k := range skipLb {
+			w.end()
+			w.get(pnE)
+			w.i32(0xFFFF)
+			w.op(0x71)
+			w.set(pnSt)
+			w.get(pnP)
+			w.i32(1)
+			w.op(0x6A)
+			w.set(pnP)
+			w.get(pnCnt)
+			w.get(pnCap)
+			w.op(0x46)
+			w.ifThen()
+			w.get(pnCnt)
+			w.set(pnRet)
+			w.br(out)
+			w.end()
+			x.loopSkip(e.loops[k], sk)
+			w.br(l)
+		}
 	}
 	w.end() // loop
 	w.end() // out

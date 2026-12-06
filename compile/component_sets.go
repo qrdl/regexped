@@ -92,8 +92,8 @@ const (
 //
 //	(ptr, len[, start]) → retptr
 //
-// Inner: the same parameters → i32, a pattern id, -1 for no match, or -2 for a
-// Backtracking frame-budget overflow. nParams is 2 for match_any and 3 for
+// Inner: the same parameters → i32, a pattern id, -1 for no match, or -2 when a
+// Backtracking search's memory could not grow. nParams is 2 for match_any and 3 for
 // scan_any, whose `start` is a real parameter of the raw export.
 //
 // The shape is the single-pattern match adapter's, and the two are NOT shared

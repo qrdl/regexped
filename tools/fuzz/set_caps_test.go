@@ -4732,7 +4732,7 @@ func TestSetBTMatchesGo(t *testing.T) {
 				t.Skip("watchdog")
 			}
 			if errors.Is(runErr, errBTOverflow) {
-				t.Skip("BT frame budget exhausted")
+				t.Skip("BT memory could not grow (-2)")
 			}
 			if runErr != nil {
 				t.Fatalf("BT set run: %v", runErr)
@@ -4890,7 +4890,7 @@ func TestSetBTManyFallbackPatterns(t *testing.T) {
 				t.Skip("watchdog")
 			}
 			if errors.Is(runErr, errBTOverflow) {
-				t.Skip("BT frame budget exhausted")
+				t.Skip("BT memory could not grow (-2)")
 			}
 			if runErr != nil {
 				t.Fatalf("run: %v", runErr)

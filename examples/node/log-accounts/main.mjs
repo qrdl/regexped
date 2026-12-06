@@ -17,22 +17,29 @@ const LIMIT = 1 << 20;
 // in) and rebases the stream, so position 0 is the first of them and a
 // match's start and end index the kept bytes directly. Flow control: a push
 // may take only part of a chunk; the rest is pushed at the next NEED INPUT.
+//
+// The kept bytes are buf[from, to). Dropping bytes moves `from`; a chunk is
+// appended at `to`. When the buffer's end is reached the kept bytes move to
+// its start, into a buffer twice as large if they fill more than half of it:
+// each byte is copied a constant number of times, however long a line is.
 async function* lines(source, open) {
     const s = open();
+    let it;
     try {
-        const it = source[Symbol.asyncIterator]();
-        let kept = new Uint8Array(0);
+        it = source[Symbol.asyncIterator]();
+        let buf = new Uint8Array(8192);
+        let from = 0, to = 0;
         let chunk = new Uint8Array(0);
         for (;;) {
             const st = s.step();
             if (st.kind === rx.STEP_MATCH) {
-                yield kept.slice(st.start, st.end);
+                yield buf.slice(from + st.start, from + st.end);
                 continue;
             }
             if (st.kind === rx.STEP_DONE) return;
             // STEP_NEED_INPUT
             if (st.keep > LIMIT) throw new Error(`a line longer than ${LIMIT} bytes`);
-            kept = kept.slice(kept.length - st.keep);
+            from = to - st.keep;
             s.rebase(st.keep);
             if (chunk.length === 0) {
                 const r = await it.next();
@@ -44,14 +51,19 @@ async function* lines(source, open) {
             }
             const n = s.push(chunk);
             if (n === rx.PUSH_COMPLETE) return; // nothing more can be reported: stop reading
-            const k = new Uint8Array(kept.length + n);
-            k.set(kept);
-            k.set(chunk.subarray(0, n), kept.length);
-            kept = k;
+            if (to + n > buf.length) {
+                const size = to - from + n;
+                const b = 2 * size > buf.length ? new Uint8Array(2 * size) : buf;
+                b.set(buf.subarray(from, to)); // to a lower address, or another buffer
+                [buf, from, to] = [b, 0, to - from];
+            }
+            buf.set(chunk.subarray(0, n), to);
+            to += n;
             chunk = chunk.subarray(n);
         }
     } finally {
         s.close(); // mandatory: gives the stream's memory back
+        await it?.return?.(); // stops the source when the loop ends early
     }
 }
 

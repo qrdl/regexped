@@ -42,8 +42,10 @@ The Makefile installs nothing. Install these first:
   in 4 KiB chunks and sends them into a bounded channel (`futures::channel::
   mpsc`, two chunks deep); a MATCHER task owns the stream and, at each
   `NeedInput`, awaits the channel for the next chunk. `block_on` + `join!`
-  run both on one thread: while the channel is full the writer waits, while
-  it is empty the matcher does. The stub's API is the one the synchronous
+  run both on one thread: the writer's read of stdin blocks that thread, so
+  the writer yields after every chunk and the matcher reports that chunk's
+  matches before the next read; while the channel is empty the matcher
+  waits. The stub's API is the one the synchronous
   [stream-errors](../../wasmtime/rust/stream-errors) example uses — the same
   generated types in a module build and in a component build.
 - **Flow control.** `max_input_buffer: 64KiB` in the config: a push takes

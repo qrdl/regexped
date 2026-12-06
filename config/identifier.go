@@ -580,7 +580,10 @@ var stubSharedSymbols = map[string][]string{
 		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search",
 		"rxMemHeld", "rxMemTake", "rxMemGive", "rxMaxMemory", "rxModuleMemory", "rxStreamError"},
 	"ts": {"SetMatch"},
-	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
+	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR",
+		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE",
+		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
 		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
@@ -588,6 +591,7 @@ var stubSharedSymbols = map[string][]string{
 		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
 		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR",
 		"RX_ERR_POSITION_OVERFLOW", "RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
+		"rx_stream_copy_", "RX_STREAM_COPY_", "RX_STREAM_MOVE_",
 	},
 	// Rust is deliberately absent from the SHARED list for the same reason it
 	// is in generate: `pub mod <import_module>` isolates every stub. Its own
@@ -611,6 +615,10 @@ var stubPrivateHelpers = map[string][]string{
 		"init", "_exp", "_mem", "_staticTop", "_bump", "_regs", "_enc",
 		"_align", "_grow", "_write", "_stage", "_open", "_close",
 		"_att", "_notes", "_btmemo", "_lazy", "_offset", "_u32",
+		// A streaming config's (js_stream.go): `find_func: _resize` gave a
+		// module with two functions of that name, which does not parse.
+		"_ex", "_streamError", "_streamErrors", "_region", "_resize", "_drop", "_units",
+		"_RxFindStream", "_RxOneShotStream", "_RxMatchStream",
 	},
 	// Go declares no private helpers of its own, but `init` is reserved by the
 	// LANGUAGE: `func init(input []byte) (uint, bool, error)` is a compile
@@ -626,9 +634,16 @@ var stubPrivateHelpers = map[string][]string{
 		// The header's square root, a macro: `match_func: rx_sqrt_` would be
 		// expanded as one.
 		"rx_sqrt_",
+		// The .c file's own: the max_memory count (memcount.go) and the
+		// libc test in front of the weak memset.
+		"rx_mem_held_", "rx_mem_take_", "rx_mem_give_", "rx_max_memory_", "rx_module_memory_", "RX_LIBC_",
 	},
-	"rust": {"Span", "Error", "Result", "SetMatch", "SearchBlock", "search_notes", "search_btmemo", "ffi_regexped_search"},
-	"as":   {"Span", "_ffi_regexped_search", "_searchNotes", "_searchBTMemo"},
+	"rust": {"Span", "Error", "Result", "SetMatch", "SearchBlock", "search_notes", "search_btmemo", "ffi_regexped_search",
+		// The max_memory count (memcount.go) and the stream errors' lookup.
+		"rx_take", "rx_give", "RX_HELD", "RX_MAX_MEMORY", "RX_MODULE_MEMORY", "rx_stream_error"},
+	"as": {"Span", "_ffi_regexped_search", "_searchNotes", "_searchBTMemo",
+		// The max_memory count and the zeroed allocation (memcount.go).
+		"_rxMemHeld", "_rxMemTake", "_rxMemGive", "_RX_MAX_MEMORY", "_RX_MODULE_MEMORY", "_rxZeroed", "_RX_REFUSED"},
 }
 
 func init() { stubPrivateHelpers["ts"] = stubPrivateHelpers["js"] }
@@ -678,19 +693,24 @@ func stubHelperNames(stubType string) []string {
 }
 
 // streamSharedSymbols are the names a STREAMING stub declares that the user
-// did not name: the step and push types and their constants, which take the
-// `namespace:` prefix like the shared symbols above. Kept apart from
-// stubSharedSymbols because no generator emits them yet, and that list
-// mirrors what the generators emit. Denied unconditionally, as the helpers
-// are: turning streaming on must not make a working config's export names
-// collide.
+// did not name: the step and push types, their constants and the stream
+// errors. Go's take the `namespace:` prefix (go_stream.go names each through
+// namespaced), C's and AssemblyScript's constants are in stubSharedSymbols
+// above; the JS and TS ones are emitted as written here. Kept apart from
+// stubSharedSymbols because that list mirrors the one applyNamespace
+// rewrites. Denied unconditionally, as the helpers are: turning streaming on
+// must not make a working config's export names collide.
 var streamSharedSymbols = map[string][]string{
 	"rust": {"Step", "Pushed"},
-	"go":   {"Step", "StepKind", "StepMatch", "StepNeedInput", "StepDone"},
-	"js":   {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
-	"ts":   {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
-	"as":   {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
-	"c":    {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
+	"go": {"Step", "StepKind", "StepMatch", "StepNeedInput", "StepDone", "StreamSpan",
+		"ErrStreamFinished", "ErrBelowFloor", "ErrPositionOverflow", "ErrUnboundedBufferCap",
+		"ErrRebaseNotNow", "ErrAttemptTooOld", "ErrStreamStatus"},
+	"js": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
+	"ts": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
+	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE",
+		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
+	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
 }
 
 // StubSharedSymbolsForValidation exposes the mirror above so the generate
@@ -1117,8 +1137,22 @@ func derivedExportSuffixes(field, stubType string) []string {
 // as the private helpers are.
 func derivedHelperNames(field, name, stubType string) []string {
 	out := baseHelperNames(field, name, stubType)
-	if stubType == "c" && streamableFields[field] {
+	if !streamableFields[field] {
+		return out
+	}
+	switch stubType {
+	case "c":
 		out = append(out, cStreamNames(field, name)...)
+	case "as":
+		// A stream's imports, `ffi_<export>` for a pattern and a set alike.
+		for _, n := range StreamExportNames(field, name) {
+			out = append(out, "ffi_"+n)
+		}
+	case "rust":
+		// A find stream's limits (rust_stream.go).
+		if IsFindStreamField(field) {
+			out = append(out, name+"_INPUT_LIMIT", name+"_NOTES_MAX")
+		}
 	}
 	return out
 }
@@ -1126,10 +1160,14 @@ func derivedHelperNames(field, name, stubType string) []string {
 // cStreamNames is what the C stub declares for a streaming export `<f>`: the
 // stream type and the functions the caller calls — open, push, step, finish,
 // close, rebase where the stream has one, and for a find stream the
-// caller-owned buffers' setters and sizes. Reserved for every export that can
+// caller-owned buffers' setters and sizes — and the import `_ffi_<export>` of
+// each of the module's stream exports. Reserved for every export that can
 // stream, whether or not its entry streams today.
 func cStreamNames(field, name string) []string {
 	out := []string{"rx_" + name + "_stream_t", name + "_open", name + "_push", name + "_step", name + "_finish", name + "_close"}
+	for _, n := range StreamExportNames(field, name) {
+		out = append(out, "_ffi_"+n)
+	}
 	if field == "match_func" || IsFindStreamField(field) {
 		out = append(out, name+"_rebase")
 	}
@@ -1164,7 +1202,10 @@ func baseHelperNames(field, name, stubType string) []string {
 		}
 	case "as":
 		switch field {
-		case "match_func", "find_func", "groups_func":
+		case "groups_func":
+			// Its import, the group count and the capture accessor.
+			return []string{"_ffi_" + name, strings.ToUpper(name) + "_GROUPS", name + "_capture"}
+		case "match_func", "find_func":
 			return []string{"_ffi_" + name}
 		case "match_any", "match_all", "scan_any", "scan_all", "find":
 			return []string{"ffi_" + name}

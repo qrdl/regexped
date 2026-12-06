@@ -28,6 +28,7 @@
 
 **Streams**
 - [Streaming](streaming.md) — `streaming:`: the input pushed in chunks, each match as it is decided; the model, flow control, positions and the keep count, `unbounded_buffer`, errors, memory, costs
+- [What streaming costs](streaming_perf.md) — streams against the whole-input exports of the same regexps, in instructions executed: log, CSV and secret-scanning scenarios, every capability, chunks of 256 B to 64 KiB, and how to measure your own config
 - [Memory model](memory.md) — where memory lives and what is copied in a merged module, a standalone module and a component, for the whole-input API and for streams
 
 **Internals**

@@ -325,23 +325,21 @@ more per byte than a push of a few hundred, so a caller whose source delivers
 small pieces (a byte or a short token at a time) should collect them into a
 larger chunk before pushing.
 
-Measured in FUEL (WASM instructions, exact): a pattern's find stream at 4 KB
-chunks against the whole-input find drive of the same pattern (one call per
-match, as a stub iterates), over perftest's 39 find inputs (`make -C
-tools/perftest stream-column`):
+**What a stream costs against the whole-input export of the same regexp is
+measured in [streaming_perf.md](streaming_perf.md)**: in fuel (WASM
+instructions, exact), for single patterns and sets, every capability, over
+1 MiB inputs pushed in chunks of 256 B to 64 KiB — with the tool that measures
+your own config and input the same way.
 
-| Stream vs whole-input find | p50 | min | max |
-|---|---|---|---|
-| fuel | +9.5% | −46.2% | +2,373% |
+The streams that cost most are finds whose whole-input body jumps to a literal
+in the MIDDLE of the pattern with a SIMD scan: a stream has to follow every
+attempt with its automaton instead. A pattern with a prefix literal keeps its
+SIMD scan while idle in a stream too, and an attempt inside a loop that few
+bytes leave (`[^\n]*`, `[^,\n]*`) is crossed 16 bytes at a time; `compile
+--verbose` lists both under the stream ("while idle", "in a looping state").
 
-The large ones are finds whose whole-input body jumps to a literal in the
-MIDDLE of the pattern with a SIMD scan (`url-find-100kb`, `email-domain-find`):
-a stream walks every byte with its automaton instead. A pattern with a prefix
-literal keeps its SIMD scan while idle in a stream too.
-
-A set's streams: `find` 1.27× to 3.2× the whole-input set `find`'s fuel,
-`scan_all` 1.1× to 2.9×; a streaming set's module is 13× to 40× the size of the
-whole-input one (its product automata).
+A streaming set's module is 13× to 40× the size of the whole-input one (its
+product automata).
 
 A component's every push copies the chunk into the component (about 0.6-0.9
 ns per byte), and a find stream's step at the default `results_per_call: 1`

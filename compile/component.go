@@ -817,7 +817,7 @@ func callRealloc(b []byte, reallocIdx int, align, size int32) []byte {
 // buildMatchAdapterBody emits the match adapter: (ptr, len) → retptr.
 //
 // Inner signature: (ptr, len) → i32, answering an end position, -1 for no
-// match, or -2 for a Backtracking frame-budget overflow.
+// match, or -2 when a Backtracking search's memory could not grow.
 //
 //	result<option<u32>, error-code>   @0 result disc, @4 option disc, @8 end
 func buildMatchAdapterBody(reallocIdx, innerIdx int) []byte {
@@ -1348,8 +1348,8 @@ func buildPatternScannerDtorBody(freeIdx, numGroups int, notes resourceNotes) []
 //	(rep) → retptr, carrying result<option<tuple<u32,u32>>, error-code>
 //
 // Inner: the exported (ptr, len, from) → i64 wrapper, answering
-// (start << 32 | end), -1 for no match, or -2 for a Backtracking frame-budget
-// overflow. `ptr`/`len` always describe the WHOLE input, so a leading `\b`,
+// (start << 32 | end), -1 for no match, or -2 when a Backtracking search's
+// memory could not grow. `ptr`/`len` always describe the WHOLE input, so a leading `\b`,
 // `\B` or `(?m:^)` judges the real preceding byte rather than a slice edge.
 //
 // The advance is the module stubs' rule — one past the start of a zero-length

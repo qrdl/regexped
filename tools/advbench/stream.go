@@ -103,6 +103,10 @@ func streamConfig(sp spec) (config.BuildConfig, error) {
 		return cfg, fmt.Errorf("load: %w", err)
 	}
 	withConfigMode(&cfg)
+	// The drive instantiates the module with no imports: a config with
+	// `output:` (or a component one) would give a module that imports the
+	// host's memory.
+	cfg.Output, cfg.WasmFormat = "", ""
 	return cfg, nil
 }
 

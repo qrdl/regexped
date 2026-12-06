@@ -146,7 +146,7 @@ func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 // deadness, transitions into the same blocks — by Hopcroft's partition
 // refinement over the byte classes, to the coarsest stable partition at any
 // size: n·log n splitter work against the n passes the round-by-round (Moore)
-// method needs on a chain (`(?:[0-9a-f]{1000}){60}` 269 s that way, 0.26 s
+// method needs on a chain (60 × `[0-9a-f]{1000}` 269 s that way, 0.26 s
 // this way). A state carries the previous byte's kind (ctx) whether or not
 // the program has an assertion that reads it, so `[^,\n]*` is two or three
 // states that alternate with the kind of byte read, and none of them loops on

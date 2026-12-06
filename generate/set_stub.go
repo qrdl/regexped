@@ -532,7 +532,13 @@ var sharedSymbols = map[string][]string{
 		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search",
 		"rxMemHeld", "rxMemTake", "rxMemGive", "rxMaxMemory", "rxModuleMemory", "rxStreamError"},
 	"ts": {"SetMatch"},
-	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
+	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR",
+		// A streaming config's constants (as_stream.go, asStreamShared): with
+		// the three older error codes prefixed and these not, a namespaced
+		// stub's error constants were half prefixed.
+		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE",
+		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
 		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
@@ -541,6 +547,11 @@ var sharedSymbols = map[string][]string{
 		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
 		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
 		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
+		// The stream preamble's copy helper and its macros. RX_STREAM_DEFINED
+		// is prefixed, so each namespaced header emits the preamble; with the
+		// helper under one name, two such headers in one translation unit
+		// defined it twice in a build with neither libc nor bulk memory.
+		"rx_stream_copy_", "RX_STREAM_COPY_", "RX_STREAM_MOVE_",
 	},
 	// Rust is deliberately absent: `pub mod <import_module>` already isolates
 	// every stub, so the key is a no-op there.

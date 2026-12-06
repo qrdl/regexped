@@ -166,7 +166,9 @@ type ReportStream struct {
 	// ("": byte by byte).
 	IdleSkip string `json:"idle_skip,omitempty"`
 	// LoopSkip is how a match_func stream crosses a run of bytes that keep
-	// it in one state ("": byte by byte).
+	// it in one state, and a find stream one that keeps an attempt in a loop
+	// (stream_loop_skip.go) ("": byte by byte). A set's find: per lockstep
+	// product and per member run side by side.
 	LoopSkip string `json:"loop_skip,omitempty"`
 	// Window, a set's find stream: set_switch_window, or "no effect" when
 	// the find is one automaton.
@@ -1211,16 +1213,23 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 		rs.Capabilities = append(rs.Capabilities, "find")
 		prods, side, states, classes := 0, 0, 0, 0
 		unb, rec := false, 0
+		var loops []string
 		for _, s := range f.subs {
 			if s.prod != nil {
 				prods++
 				states += len(s.prod.p.tuples)
 				classes = max(classes, len(s.prod.p.reps))
+				if n := loopsNoteGrouped(s.prod.loops); n != "" {
+					loops = append(loops, fmt.Sprintf("product %d: %s", prods, n))
+				}
 				continue
 			}
 			side++
 			states += len(s.side.auto.states)
 			classes = max(classes, s.side.auto.nclass())
+			if n := s.side.loopSkipNote(); n != "" {
+				loops = append(loops, fmt.Sprintf("member %d: %s", s.side.sm.id, n))
+			}
 			if s.side.unbounded {
 				unb = true
 				rec += int(s.side.recBytes)
@@ -1235,7 +1244,8 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			Automaton: fmt.Sprintf("%d lockstep products + %d members side by side", prods, side), States: states, Classes: classes,
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: sz.InputMin - 4, InputMin: sz.InputMin,
 			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
-			Unbounded:      unb, NotesRecordBytes: rec, NotesMaxBytes: sz.NotesMax, Window: window})
+			Unbounded:      unb, NotesRecordBytes: rec, NotesMaxBytes: sz.NotesMax, Window: window,
+			LoopSkip: strings.Join(loops, " | ")})
 	}
 	_ = idSpace
 	r.streamSets = append(r.streamSets, rs)

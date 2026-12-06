@@ -279,7 +279,8 @@ regexped/
 │   │                          #   read position. stream_skip.go: the IDLE SKIP — the four start states
 │   │                          #   numbered first (`state < nIdle`), a SIMD probe for the EXIT set (bytes
 │   │                          #   that leave idleness, ≤ 128) and the PAIR set beside it — probed only
-│   │                          #   on an exit hit unless the exit set holds a top byte (lazyPair) — a masked
+│   │                          #   on an exit hit while the exit set's bytes are under 100 per mille of text
+│   │                          #   (lazyPair, over byteFreq: `Ags` 86 lazy, `Aeg` 150 not) — a masked
 │   │                          #   last probe; the walk without notes only; only where a set is sparse in
 │   │                          #   text (shuftiBeatsScalar: over letters it cost url-find +2,369% →
 │   │                          #   +3,525%). The walk tests `state < nIdle` ONCE around the skip
@@ -289,6 +290,55 @@ regexped/
 │   │                          #   stopping len − 1 before the end, the exit-set probe below 256 B (they
 │   │                          #   cross there). stream_oracle.go is the automaton's
 │   │                          #   interpreter (StreamFindOracle), re2test's oracle
+│   ├── stream_loop_skip.go    # A find stream's LOOP SKIPS: the idle skip's method for states an
+│   │                          #   ATTEMPT is alive in (`(?m)^[^\n]* ERROR [^\n]*` is never idle inside
+│   │                          #   a line: 29.5 → 3.5 fuel/byte, 14.6× → 1.8× the whole-input find; a CSV
+│   │                          #   row find 5.9× → 1.5×). A state has one when a set of bytes L and a
+│   │                          #   table T (byte → state) exist such that from it, and from every state T
+│   │                          #   names, a byte b of L leads to T[b] by a QUIET step (no action: the run
+│   │                          #   moves only the position, the state then T of its last byte) or a
+│   │                          #   RECORD step (only a record: crossed to the run's LAST byte, which the
+│   │                          #   walk reads — its record is the run's, and `_discardable` stays exact).
+│   │                          #   Read from the transition table and CHECKED against the emitted one
+│   │                          #   (checkLoopSkips: a skip the table does not bear out is a build error),
+│   │                          #   so no minimization is needed: states differing only by the previous
+│   │                          #   byte's kind name each other in T. Where a named state disagrees, a
+│   │                          #   class leaves the loop (loopOf: the space stays, `E` leaves): in byte
+│   │                          #   mode the conflicts are settled TOGETHER (loopDropLight: the class
+│   │                          #   whose conflicts weigh most against its own weight in text leaves
+│   │                          #   first) — one at a time, the rarer class leaving, `[^ ]+;` got no skip
+│   │                          #   (CSV 29.2 → 5.5 fuel/byte; 1,917 cells: 130 cheaper, 24 dearer, worst
+│   │                          #   +16%, −7.9% in total); Unicode mode keeps one at a time (loopDropRarer:
+│   │                          #   the weights are English text's, a multi-byte character's bytes weigh
+│   │                          #   nothing and left first — `(?m)^[ -~]*провал` on Cyrillic 2.8 → 22.7).
+│   │                          #   PAIR: an exit byte whose step is quiet and after which only
+│   │                          #   a sparse SECOND set fails to lead back is crossed with its follower
+│   │                          #   (`E` not before `R`). ENTERED from the step that arrives in such a
+│   │                          #   state (sfCode.skip), not by a test of the state per byte (that cost
+│   │                          #   url-find +14% with no URL in the text). Gate: exit set sparse
+│   │                          #   (shuftiBeatsScalar), the state in its own loop, ≤ 32 skips (~850 B
+│   │                          #   each; at 8 a CSV row of 16 columns cost 22.3 fuel/byte, at 32 11.6).
+│   │                          #   NO limit on the exit set's SIZE: 128 refused loops over printable
+│   │                          #   ASCII (`(?m)^[ -~]* ERROR [ -~]*` 29.5 → 3.5 fuel/byte; byte mode, 36
+│   │                          #   of 1,917 cells cheaper, none dearer) and every Unicode-mode `[^\n]*`
+│   │                          #   (129 exit bytes: each byte ≥ 0x80 leaves, so the skip stops at every
+│   │                          #   multi-byte character — ASCII text 29 → 3.5, all-Cyrillic text 30 → 41;
+│   │                          #   630 cells: half the fuel in total, 411 cheaper, 53 dearer).
+│   │                          #   Plain walk only; set members run side by side take it, and a set's
+│   │                          #   lockstep PRODUCT too (stream_set_find.go planLoops): the planner reads
+│   │                          #   an automaton through a loopView, and a product's table gives it QUIET
+│   │                          #   steps only — a product keeps no match end, so a member's record is no
+│   │                          #   work of its own; a step that arrives in a loop state has an action of
+│   │                          #   its own (the base action's work, then the skip — after the results
+│   │                          #   buffer's test), and checkLoops checks the emitted table. Three
+│   │                          #   whole-line patterns in one product 23.9 → 4.7 fuel/byte (side by side
+│   │                          #   11.6); 459 set cells at 256 B / 4 KiB / 64 KiB: 249 cheaper, none
+│   │                          #   dearer, −34% to −41% in total; such a set's module +2 to +33 KB.
+│   │                          #   Report: "in a looping state" (a set: per product, equal loops counted,
+│   │                          #   and per side member). Tests: stream_loop_skip_test.go (the emitted
+│   │                          #   tables' walk with and without skips against Go, patterns and
+│   │                          #   products), tools/fuzz TestStreamFindLoopSkipChunks (products with one
+│   │                          #   result a call too) and TestStreamFindRecordSkipKeepsEnd
 │   ├── stream_auto.go         # STREAMING automata: the find automaton — a determinized Pike VM,
 │   │                          #   ordered threads, start registers, Go's FindAll restart built in, the
 │   │                          #   previous byte's kind in the state; match_func is the same with one
@@ -319,7 +369,8 @@ regexped/
 │   │                          #   up to the second-furthest + set_switch_window, then asks each in turn
 │   │                          #   (results first; NEED INPUT with the LARGEST keep count). A product's
 │   │                          #   emits resume by index when the results buffer fills mid-byte; its keep
-│   │                          #   counts only LIVE members; idle tuples skip first. Order between members
+│   │                          #   counts only LIVE members; idle tuples skip first, and its loops take
+│   │                          #   LOOP SKIPS (stream_loop_skip.go). Order between members
 │   │                          #   is unspecified (per member, FindAll order)
 │   ├── component_stream.go    # Streams under wasm_format: component: a resource per streaming export
 │   │                          #   (constructor, push, next for find, finish, rebase for find and
@@ -727,7 +778,8 @@ regexped/
 │   │                          #   → 32. match_func/groups_func keep their engines (compilePatternBodies
 │   │                          #   builds the match without the find)
 │   ├── blockstack.go          # WASM branch-depth bookkeeping for hand-written emitters
-│   ├── byte_rarity.go         # Byte-rarity classes: route a 17..64-byte first-byte set to Shufti or scalar
+│   ├── byte_rarity.go         # Byte-rarity classes: route a 17..64-byte first-byte set to Shufti or scalar;
+│   │                          #   byteFreq, a byte's share of text per mille (a stream's lazy pair probe)
 │   ├── class_chain_prefix.go  # Chain-start SIMD verify for `[class]{N,}` patterns — every hint
 │                              #   mode (prefer-match only until 2026-11-12: neutral hex finds −40%)
 │   ├── counted_chain.go       # Counted linear class-chain detection
@@ -994,11 +1046,27 @@ regexped/
 │   ├── pattest/
 │   │   ├── main.go            # Single-pattern ad-hoc LikelyMode benchmarking CLI (see Testing below)
 │   │   └── Makefile           # Runs against a pattern/mode/input file; example targets
-│   └── settest/
-│       ├── main.go            # Single-SET ad-hoc hint benchmarking CLI (see Testing below);
-│       │                      #   takes the set from a YAML config, drives any of the five
-│       │                      #   capabilities, varies only the set-level `hints:`
-│       └── Makefile           # Runs against a config/capability/input file; example targets
+│   ├── settest/
+│   │   ├── main.go            # Single-SET ad-hoc hint benchmarking CLI (see Testing below);
+│   │   │                      #   takes the set from a YAML config, drives any of the five
+│   │   │                      #   capabilities, varies only the set-level `hints:`
+│   │   └── Makefile           # Runs against a config/capability/input file; example targets
+│   └── streamtest/
+│       ├── main.go            # STREAMS against whole-input exports, in fuel: takes the user's YAML
+│       │                      #   and an input file, measures EVERY export that can stream (an entry
+│       │                      #   with `streaming:` keeps its settings, one without gets
+│       │                      #   `streaming: true`), chunks 256 B to 64 KiB, the stream's answers
+│       │                      #   checked against the whole-input ones. An entry that cannot stream
+│       │                      #   is reported and skipped ("needs unbounded_buffer")
+│       ├── variant.go         # The two configs of each entry: the YAML rewritten (streaming off
+│       │                      #   everywhere / on for one entry) and read back through
+│       │                      #   config.LoadConfig, so every load rule applies; then reduced to that
+│       │                      #   entry (other patterns keep their place — member ids — without exports)
+│       ├── drive.go           # The drives: whole-input as a stub (search block, gate array), streams
+│       │                      #   through internal/streamstub
+│       ├── gen.go             # -gen: the doc's inputs (log, csv, secrets, contacts, …), fixed seed
+│       ├── cases/             # The configs docs/streaming_perf.md measures
+│       └── Makefile           # run / inputs / doc (every table of the doc, as Markdown)
 ├── docker/
 │   ├── Dockerfile             # The image. Runs as ROOT deliberately — see internal/ownership.
 │   │                          #   The build context is THIS directory, not the repo root, so
@@ -1041,6 +1109,13 @@ regexped/
 │   │                          #   flow control, order, positions / keep count / rebase (the caller's
 │   │                          #   memory WARNING), read-past and unbounded_buffer (64 KiB advice,
 │   │                          #   measured), errors per language, memory per output kind, costs
+│   ├── streaming_perf.md      # What a STREAM costs against the whole-input export of the same regexp,
+│   │                          #   in fuel: methodology (what is driven, what fuel leaves out — a find
+│   │                          #   stream's chunk copies, the calls; results_per_call), then tables for
+│   │                          #   log, CSV, secret-scanning and unbounded read-past cases over generated
+│   │                          #   1 MiB inputs at chunks of 256 B to 64 KiB. Every number is
+│   │                          #   `make -C tools/streamtest doc`; streaming.md "Costs" and
+│   │                          #   performance.md point here instead of quoting numbers
 │   ├── memory.md              # The MEMORY MODEL: merged module / standalone module / component side by
 │   │                          #   side — who holds the memory, what is copied (and why a standalone
 │   │                          #   module must copy: WASM cannot read a JS object), for streams too
@@ -1622,7 +1697,9 @@ notes-armed leg), the misuse answers — against the interpreter oracle and Go.
 Unicode variants' 5,636,520; `stream-custom`; `setcaps-stream` /
 `setcaps-unicode-stream` (`--sets -stream`, every set chunk as one streaming
 set with all five capabilities): 9,287 and 9,133 rows — 0 failures. CI runs
-each target as its own step. `tools/fuzz` `FuzzStreamCuts` (`make fuzz-stream`)
+each target as its own step, in two jobs after the build job and only on a
+push to main: the whole-input targets, and the stream targets (one job with
+both no longer fits the 6-hour limit). `tools/fuzz` `FuzzStreamCuts` (`make fuzz-stream`)
 fuzzes the same against Go; `generate/stream_stub_test.go` builds and runs
 every language's stub, both output kinds; `tools/advbench`'s `stream/` rows
 keep every drive linear.
@@ -1861,6 +1938,24 @@ not a chooser verdict but a simulated Aho-Corasick decline (`ACBudgetBytes: 1`) 
 frontend column reports what actually shipped. `make example-lnm` / `make example-shufti`
 run pre-built demonstrations of a real `prefer-no-match` win. See
 `tools/settest/README.md`.
+
+### Streams against whole-input exports (`tools/streamtest/`)
+
+```bash
+make run ARGS="-config my.yaml -input access.log"   # from tools/streamtest/
+make doc                                            # every table of docs/streaming_perf.md
+```
+
+Takes the YAML `regexped compile` reads and an input file, compiles every export
+that can stream both ways (whole-input and stream; an entry without `streaming:`
+is measured with `streaming: true`), drives both over the same input — the
+whole-input export as a stub drives it, the stream at chunks of 256 B to 64 KiB —
+and prints the stream's fuel as a multiple of the whole-input drive's. Fuel only;
+the module's instructions only (a find stream's chunk copies are the caller's).
+The stream's answers are compared with the whole-input ones and a difference
+fails the run. `-gen <kind>` writes the generated inputs of
+`docs/streaming_perf.md` (fixed seed), whose configs are in `cases/`. Separate
+from perftest's stream modes, which run perftest's own fixed cases.
 
 ### Adversarial drives (`tools/advbench/`)
 
@@ -2153,9 +2248,9 @@ compile — only to merge; a `component` build cannot finish without wasm-tools.
 
 ---
 
-**Last Updated:** 2026-12-03
+**Last Updated:** 2026-12-06
 **CLI commands:** `generate` (stubs, including `stub_type: wit`; the language is `stub_type`, else the extension of the path written — `-o`, else `stub_file`, generate.ForOutput), `compile` (a module, or a component + sibling `.wit` under `wasm_format: component`; makes the output directory), `merge` (`-o -` through a temp file), `check` (everything, nothing written, silent unless a report flag is given), `help [<command>]`, `--version` (debug.ReadBuildInfo). The config load also checks UTF-8 and every regexp's syntax at its line (config.checkUTF8 / checkRegexpSyntax). The report is `--verbose[=brief|full]` with `--verbose-format=plain|json` on `compile` and `check` (`compile/report.go`), to STDOUT — so `compile -o -` with either flag is a usage error. Set-composition diagnostics are its full level's set section. `--diag-json` was REMOVED (a usage error naming the replacement): its `CmdWriteDiagJSON` RE-RAN `CompileSet` rather than reading the real compile, and omitted the set's `LikelyMode` until 2026-09-02, reporting the NEUTRAL frontend whatever `hints:` said.
-**Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/memory.md` (the memory model of the three output kinds)
+**Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/streaming_perf.md` (streams against the whole-input exports, in fuel), `docs/memory.md` (the memory model of the three output kinds)
 **Set capabilities:** `match_any` / `match_all` (anchored, whole input, over dedicated non-leftmost-first automata), `scan_any` / `scan_all` (non-anchored; `scan_any` returns a bare pattern id and NO position, which is what lets it compile to a single union-automaton pass — 27 fuel/byte against 78; that pass serves any literal-less set up to 256 ids, in a narrow i64-accumulator form to 64 and a wide per-state-row form above it), `find` (positions and extents; gated per-pattern non-overlapping by default, `overlapping: true` for every-start enumeration — one signature, both take the gate array). Batching is `hints: [batch-find]` on the set, not a capability.
 
 **Set literal frontends:** packed-pair (<=16 literals with a narrow two-column probe window; two v128 loads + i8x16.eq per 32-byte block), Teddy (<=64 literals, nibble tables), Aho-Corasick (>16 literals, low first-byte diversity — in Unicode mode, first CHARACTERS; when every literal begins with a non-ASCII character — or, in byte mode, a `byte_mode` byte 0xC2-0xF4 — its root prefilter probes two byte columns, not the lead byte, and verifies a hit against the literals sharing its most varied byte before the trie walk, jumping straight to the literal's node), Shufti (SIMD first-byte prefilter over the scalar body; reachable ONLY from the scalar branch, i.e. after AC declines over its 512 KB budget — first-byte union 17..64, or up to 128 under set-level `prefer-no-match`), scalar. The crossovers between them were re-measured on a match-dense corpus in 2026-08-31 and did NOT move: the chooser picks the winning frontend in all 20 rows of both corpora, so none of them is hint-conditional. `CompileSetOptions.WithForcedFrontend` + `setperf -force-frontend` are the test-only knobs that ask the question again.

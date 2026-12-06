@@ -7,6 +7,10 @@ at every optimisation level. clang turns the stubs' zeroing loops into `memset`
 calls (from `-O2`; a stream's `_open` from `-Os`): with `-mbulk-memory` (recommended)
 they become `memory.fill`; without it, and without libc, the `.c` defines a weak
 `memset` of its own (a byte loop), which a `memset` of yours replaces.
+A build that links libc must not pass `-DRX_SET_CACHE=0` (or `-DRX_STREAM_ALLOC=0`)
+without `-mbulk-memory`: the `.c` then defines that weak `memset`, the linker has
+no reason to take libc's from its archive, and the whole program can end up with
+the byte loop.
 Two optional features use an allocator when one is present — an overlapping
 set's answer cache ([The overlapping answer cache](#the-overlapping-answer-cache))
 and the per-search notes and memo ([Linear scans on any input](#linear-scans-on-any-input))

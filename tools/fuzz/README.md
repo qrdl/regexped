@@ -176,7 +176,7 @@ member like any other (a set reports group 0), so it is checked too.
 ### `-2` is a skip, not a failure
 
 Every target skips a case when an export returns `abi.BTStackOverflow` (-2):
-the Backtracking engine exhausted its compile-time frame budget and is telling
+the Backtracking engine's search memory could not grow, and it is telling
 you it does not know the answer (see `docs/engines.md`). Comparing
 that against the oracle would report a "wrong answer" for an answer the engine
 explicitly declined to give — the same harness mistake as treating a

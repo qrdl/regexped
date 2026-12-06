@@ -496,3 +496,165 @@ func TestStreamMatchLoopSkipChunks(t *testing.T) {
 		}
 	}
 }
+
+// A find stream's LOOP SKIPS (compile/stream_loop_skip.go): a state an attempt
+// loops in crosses its run with a SIMD probe, 16 bytes at a time — a quiet
+// loop to the first byte that leaves it (one that leaves it only before
+// certain bytes is crossed with the byte after it), a recording loop to its
+// last byte — and the last 1-15 bytes of what was pushed with one masked
+// probe. Inputs with long runs, left at every position by each byte that
+// ends a run or is part of the pattern's literal, in chunks of every size
+// around a probe, rebased or not, as a pattern, as a set member and in a
+// set's lockstep product: every result is Go's.
+func TestStreamFindLoopSkipChunks(t *testing.T) {
+	type tc struct {
+		pat  string
+		good string
+		bad  []byte // put at each position in turn
+	}
+	logText := "2026-12-06 web-1 INFO  GET /api/v1/users status=200 took 12ms client=10.0.0.1\n" +
+		"2026-12-06 web-2 ERROR connection refused by the upstream server: E ER ERR ERRO\n" +
+		"2026-12-06 web-1 DEBUG nothing here\n"
+	csvText := "1001,Alice Brown,alice@example.com,active,12.50\n1002,Bob Smith,bob@example.org,failed,7.25\n" +
+		"1003,\"Carol, Jones\",carol@example.net,failed,100.00\n"
+	cases := []tc{
+		{`(?m)^[^\n]* ERROR [^\n]*`, logText, []byte{'\n', ' ', 'E', 'R'}},
+		{`(?m)^[0-9]+,[^,\n]*,[^,\n]*,failed,[^\n]*`, csvText, []byte{'\n', ',', 'f', '7'}},
+		{`"?[0-9]+"?,[^,\n]+,[^\n]+`, csvText, []byte{'\n', ',', '"'}},
+		{`(?s)BEGIN.*?END`, "x BEGIN " + strings.Repeat("some text with E and EN and BEGIN inside ", 3) + "END y BEGIN END", []byte{'E', 'N', 'D'}},
+		{`<[^>]*>`, "a <" + strings.Repeat("tag with attributes and words ", 3) + "> b <c> " + strings.Repeat("d", 40), []byte{'<', '>'}},
+		{`--[^\n]*`, "select 1 -- " + strings.Repeat("a comment that goes on ", 4) + "\nselect 2 - 3 --x\n", []byte{'\n', '-'}},
+		{`(?m)^\S+ \S+ INFO Account \w+ activated$`, logText + "2026-12-06 web-3 INFO Account alice_1 activated\nx y INFO Account b activated\n", []byte{'\n', ' ', 'I'}},
+	}
+	engine, _ := sharedEngine()
+	sizes := []int{1, 2, 7, 15, 16, 17, 18, 31, 32, 33, 64, 1 << 20}
+	fixed := func(b []byte, size int) [][]byte {
+		var out [][]byte
+		for p := 0; p < len(b); p += size {
+			out = append(out, b[p:min(p+size, len(b))])
+		}
+		return out
+	}
+	setting := "" // a streaming setting of its own for the runs that follow
+	run := func(name string, pats []string, fn string, set bool, limit int, inputs [][]byte) {
+		var res compileResult
+		var err error
+		settings := []string{"true", "{unbounded_buffer: 64KiB}"}
+		if limit > 0 {
+			settings = []string{fmt.Sprintf("{max_input_buffer: %d}", limit)}
+		}
+		if setting != "" {
+			settings = []string{setting}
+		}
+		for _, setting := range settings {
+			if res, err = streamCompile(streamFuzzConfig(pats, false, set, setting)); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		mod, err := wasmtime.NewModule(engine, res.Wasm)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer mod.Close()
+		oracle := make([]*regexp.Regexp, len(pats))
+		for i, p := range pats {
+			oracle[i] = regexp.MustCompile(p)
+		}
+		for _, in := range inputs {
+			var want [][3]uint32
+			for id, re := range oracle {
+				for _, m := range re.FindAllIndex(in, -1) {
+					want = append(want, [3]uint32{uint32(id), uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+				}
+			}
+			want = sortTriples(want)
+			for _, size := range sizes {
+				for _, rebase := range []bool{false, true} {
+					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, limit: limit, rebase: rebase}
+					if got := sortTriples(d.find(fn, fixed(in, size))); fmt.Sprint(got) != fmt.Sprint(want) {
+						t.Fatalf("%s over %q, chunks of %d, rebase %v:\n  got  %v\n  want %v", name, in, size, rebase, got, want)
+					}
+				}
+			}
+		}
+	}
+	mutated := func(c tc) [][]byte {
+		inputs := [][]byte{[]byte(c.good)}
+		for i := range len(c.good) {
+			for _, b := range c.bad {
+				in := []byte(c.good)
+				in[i] = b
+				inputs = append(inputs, in)
+			}
+		}
+		return inputs
+	}
+	for _, c := range cases {
+		run(c.pat, []string{c.pat}, "f", false, 0, mutated(c))
+	}
+	// As set members, side by side and in a product.
+	run("a set", []string{cases[0].pat, cases[1].pat, cases[5].pat}, "sf", true, 0,
+		append(mutated(tc{good: logText + csvText, bad: []byte{'\n', ' '}}), mutated(tc{good: cases[5].good, bad: []byte{'-'}})...))
+	// Lockstep products whose loops take skips: whole-line patterns, and
+	// column patterns; then with one result a call, so the results buffer
+	// is full at the very step that enters a loop.
+	lines := []string{`(?m)^[^\n]* ERROR [^\n]*`, `(?m)^[^\n]* DEBUG [^\n]*`, `(?m)^[^\n]*refused[^\n]*`}
+	columns := []string{`(?m)^[^,\n]*,`, `(?m)^[^,\n]*,[^,\n]*,[^,\n]*,`}
+	for _, setting = range []string{"", "{results_per_call: 1}"} {
+		run("a product of line patterns", lines, "sf", true, 0, mutated(tc{good: logText, bad: []byte{'\n', ' ', 'E', 'r'}}))
+		run("a product of column patterns", columns, "sf", true, 0, mutated(tc{good: csvText, bad: []byte{'\n', ','}}))
+	}
+	setting = ""
+	// A recording run far longer than max_input_buffer: the module needs the
+	// input only from the recorded match's end, which a recording skip has
+	// to leave where the walk would — at the run's last byte — or the buffer
+	// fills with bytes the module still asks for and the stream stops.
+	long := []byte("select 1 -- " + strings.Repeat("a comment that goes on and on ", 100) + "\nselect 2 --" + strings.Repeat("x", 700))
+	run("a long recording run", []string{`--[^\n]*`}, "f", false, 256, [][]byte{long})
+	run("a long line", []string{`(?m)^[^\n]* ERROR [^\n]*`}, "f", false, 256,
+		[][]byte{[]byte("a ERROR " + strings.Repeat("the rest of a long line ", 100) + "\nb\n")})
+}
+
+// A RECORDING loop skip leaves the recorded match's end where the walk would:
+// at the run's last byte. The module needs its input only from there
+// (`_discardable`), so inside a long recording run it needs one byte of what
+// was pushed, whatever the chunk size — not the whole chunk, which is what a
+// skip that crossed the run's records without redoing the last would ask the
+// caller to keep.
+func TestStreamFindRecordSkipKeepsEnd(t *testing.T) {
+	res, err := streamCompile(streamFuzzConfig([]string{`--[^\n]*`}, false, false, "true"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+	in := []byte("select 1 -- " + strings.Repeat("a comment that goes on and on ", 200))
+	for _, size := range []int{17, 64, 100, 1000} {
+		d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+		m, done := d.instance()
+		s, err := streamstub.OpenFind(m, "f", res.Streams["f"], m.alloc, streamstub.FindOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for p := 0; p < len(in); p += size {
+			ch := in[p:min(p+size, len(in))]
+			if n, _, err := s.Push(ch); err != nil || n != len(ch) {
+				t.Fatalf("push: %d of %d, %v", n, len(ch), err)
+			}
+			if o, _, err := s.Step(); err != nil || o.Kind != streamstub.NeedInput {
+				t.Fatalf("step: %+v, %v", o, err)
+			}
+			if need, err := s.Needed(); err != nil || p >= 100 && need != 1 {
+				t.Fatalf("chunks of %d, after %d bytes: the module needs %d bytes of its input, want 1 (%v)", size, p+len(ch), need, err)
+			}
+		}
+		done()
+	}
+}

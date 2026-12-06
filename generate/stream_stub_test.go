@@ -2,6 +2,7 @@ package generate
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,19 @@ sets:
     regexps: ['foo[0-9]+', 'b+', 'q[a-z]*@[a-z]+\.com']
     streaming: {results_per_call: 2}
 `
+
+// invokedU32 is the i32 `wasmtime --invoke` printed for line k, as a uint32.
+// A value with the top bit set may be printed as a negative number, so the
+// signed and the unsigned 32-bit ranges are both taken; anything outside
+// them fails the test.
+func invokedU32(t *testing.T, k int, out []byte) uint32 {
+	t.Helper()
+	v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || v < math.MinInt32 || v > math.MaxUint32 {
+		t.Fatalf("line %d printed %q", k, out)
+	}
+	return uint32(v)
+}
 
 var streamStubInputs = []struct {
 	piece string
@@ -957,11 +971,7 @@ console.log(got.join(' '));
 			if err != nil {
 				t.Fatalf("wasmtime --invoke line %d: %v\n%s", k, err, out)
 			}
-			v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-			if err != nil {
-				t.Fatalf("line %d printed %q", k, out)
-			}
-			return uint32(v)
+			return invokedU32(t, k, out)
 		})
 	})
 
@@ -1107,11 +1117,7 @@ console.log(got.join(' '));
 				if err != nil {
 					t.Fatalf("wasmtime --invoke line %d: %v\n%s", k, err, out)
 				}
-				v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-				if err != nil {
-					t.Fatalf("line %d printed %q", k, out)
-				}
-				return uint32(v)
+				return invokedU32(t, k, out)
 			})
 		})
 	}

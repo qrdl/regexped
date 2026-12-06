@@ -52,7 +52,7 @@ const (
 	// distinction no caller can act on.
 	//
 	// Hosts must surface it as an error, never as "no match". See
-	// docs/engines.md ("Frame budget and the -2 sentinel").
+	// docs/engines.md ("Out of memory: the -2 sentinel").
 	BTStackOverflow = -2
 
 	// OverlapCacheMalformed is returned when an overlapping `find` is handed an

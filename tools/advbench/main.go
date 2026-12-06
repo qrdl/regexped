@@ -248,6 +248,8 @@ func runSpec(sp spec) ([]sizeResult, string, error) {
 			return nil, "", fmt.Errorf("load: %w", err)
 		}
 		withConfigMode(&cfg)
+		// A standalone module, whatever the config says: see streamConfig.
+		cfg.Output, cfg.WasmFormat = "", ""
 		found := false
 		for _, s := range cfg.Sets {
 			if sp.Set == "" || s.Name == sp.Set {

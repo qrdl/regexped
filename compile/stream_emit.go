@@ -685,7 +685,7 @@ func (p *compiledPattern) addStreamFind(re config.PatternEntry, rp resolvedPatte
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: f.readPast, InputMin: sz.InputMin,
 			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
 			Unbounded:      f.unbounded, NotesRecordBytes: int(f.recBytes), NotesMaxBytes: sz.NotesMax,
-			IdleSkip: f.idleSkipNote()})
+			IdleSkip: f.idleSkipNote(), LoopSkip: f.loopSkipNote()})
 	}
 	return nil
 }

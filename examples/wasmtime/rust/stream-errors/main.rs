@@ -30,9 +30,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut s = error_lines()?;
     // kept: the bytes from stream position 0 (the last rebase) onwards.
-    // origin: their offset in the whole input, for the report.
+    // origin: their offset in the whole input, for the report — a u64:
+    // usize is 32 bits here, and the input may be longer than 4 GiB.
     let mut kept: Vec<u8> = Vec::new();
-    let mut origin = 0usize;
+    let mut origin = 0u64;
     // The chunk read and not yet taken by push.
     let mut chunk = vec![0u8; CHUNK];
     let (mut at, mut len) = (0usize, 0usize);
@@ -41,17 +42,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match s.step()? {
             Step::Match((start, end)) => {
                 let line = String::from_utf8_lossy(&kept[start..end]);
-                writeln!(out, "{}-{}: {}", origin + start, origin + end, line)?;
+                writeln!(out, "{}-{}: {}", origin + start as u64, origin + end as u64, line)?;
             }
             Step::Done => break,
             Step::NeedInput(keep) => {
                 if keep > LIMIT {
-                    return Err(format!("a line longer than {LIMIT} bytes at offset {}", origin + kept.len() - keep).into());
+                    return Err(format!("a line longer than {LIMIT} bytes at offset {}", origin + (kept.len() - keep) as u64).into());
                 }
                 // Only the last `keep` bytes can still be part of a match.
                 let drop = kept.len() - keep;
                 kept.drain(..drop);
-                origin += drop;
+                origin += drop as u64;
                 s.rebase(keep)?;
                 if at == len {
                     if finished {

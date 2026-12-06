@@ -927,3 +927,34 @@ func TestStreamOnlyEntrySyntaxError(t *testing.T) {
 		}
 	}
 }
+
+// The lazy pair's rule (lazyPair): the pair probe is lazy while the exit set's
+// bytes are together under lazyPairMaxFreq per mille of text. The cases are
+// the measured ones: `Ags` (secrets-combined-range, −8% lazy) against `Aeg`
+// (secrets-combined, +6% to +7% lazy), which hold one "top" byte each, so only
+// a per-byte frequency tells them apart.
+func TestLazyPairRule(t *testing.T) {
+	ctrl := make([]byte, 32)
+	for i := range ctrl {
+		ctrl[i] = byte(i) //nolint:gosec // below 32
+	}
+	for _, c := range []struct {
+		exit []byte
+		lazy bool
+	}{
+		{[]byte("Ags"), true},
+		{[]byte("Aeg"), false},
+		{[]byte("s"), true},
+		{[]byte("h"), true},
+		{[]byte("e"), false},
+		{[]byte("/"), true},
+		{[]byte("0123456789abcdef"), false},
+		{[]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), true},
+		{ctrl, true},
+		{[]byte(" "), false},
+	} {
+		if got := lazyPair(c.exit); got != c.lazy {
+			t.Errorf("lazyPair(%q) = %v, want %v", c.exit, got, c.lazy)
+		}
+	}
+}

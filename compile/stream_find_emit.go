@@ -78,6 +78,9 @@ type sfCode struct {
 	deadNext bool  // the next state is dead: the stream is complete
 	rs       int32 // with a record: the restart state of its decision
 	eof      bool  // an end-of-input action: no byte consumed
+	// skip: the next state has a loop skip (stream_loop_skip.go), this one's
+	// index + 1: the plain walk crosses its run right after the byte.
+	skip int32
 }
 
 func (c sfCode) key() string { return fmt.Sprint(c) }
@@ -124,6 +127,13 @@ type streamFindEmit struct {
 	// found are out of it): idleNextOff, when not 0, is each idle state's
 	// successor by kind of byte (u16 × 4), kindOff the byte → kind table.
 	idleNextOff, kindOff int32
+
+	// The LOOP SKIPS (stream_loop_skip.go), and each state's (the
+	// automaton's numbering; a loop skip's index + 1, 0 none). A step INTO a
+	// state with one carries it in its action (sfCode.skip), so a byte that
+	// enters no loop pays nothing for them.
+	loops  []*loopSkip
+	loopAt []int32
 
 	// sm: a SET member run side by side (stream_set_find.go), nil for a
 	// pattern's stream.
@@ -266,6 +276,7 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 	}
 	n, nc := len(d.states), d.nclass()
 	f.planIdleSkip()
+	f.planLoopSkips()
 	trans := make([]uint32, n*nc)
 	info := make([]uint32, n)
 	for s := 0; s < n; s++ {
@@ -285,8 +296,11 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			v := uint32(0)
 			if to != d.final {
 				v = uint32(f.perm[to]) //nolint:gosec // under 2^16
+				if f.loopAt != nil && !a.final && !c.deadNext {
+					c.skip = f.loopAt[to]
+				}
 			}
-			if a.rec != sfNoRec || len(a.copies) > 0 || a.fresh >= 0 || a.final || c.deadNext {
+			if a.rec != sfNoRec || len(a.copies) > 0 || a.fresh >= 0 || a.final || c.deadNext || c.skip != 0 {
 				v |= uint32(add(c)) << 16 //nolint:gosec // checked below
 			}
 			trans[at] = v
@@ -313,6 +327,9 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		}
 		info[f.perm[s]] = inf
 	}
+	if err := f.checkLoopSkips(trans); err != nil {
+		return nil, nil, 0, err
+	}
 	if len(f.codes) > 0xFFFF {
 		return nil, nil, 0, fmt.Errorf("%s: its streaming find automaton has %d actions, over 65,535; turn streaming off for it", owner, len(f.codes)-1)
 	}
@@ -326,6 +343,10 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 	}
 	if f.skip {
 		f.idleOff = f.cmapOff + int32(size) //nolint:gosec // a table size
+		size += 512
+	}
+	for _, l := range f.loops {
+		l.tabOff = f.cmapOff + int32(size) //nolint:gosec // a table size
 		size += 512
 	}
 	data := make([]byte, size)
@@ -350,6 +371,14 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		at := int(f.idleOff - f.cmapOff)
 		for c := 0; c < 256; c++ {
 			binary.LittleEndian.PutUint16(data[at+2*c:], uint16(f.perm[d.restart[streamKind(c)][0][0]])) //nolint:gosec // under 2^16
+		}
+	}
+	for _, l := range f.loops {
+		at := int(l.tabOff - f.cmapOff)
+		for c := 0; c < 256; c++ {
+			if l.loop[c] {
+				binary.LittleEndian.PutUint16(data[at+2*c:], uint16(f.perm[l.after[c]])) //nolint:gosec // under 2^16
+			}
 		}
 	}
 	f.start = f.perm[d.restart[skBound][0][0]]
@@ -781,6 +810,9 @@ type sfNext struct {
 	// idleKnown: the caller has tested `state < nIdle` (skipIfIdle), so the
 	// skips do not test it again.
 	idleKnown bool
+	// skipLb: the plain walk's label of each loop skip (an action that
+	// enters a loop branches there); nil in the marked walk.
+	skipLb []int
 }
 
 // newSFNext is next's emitter for f.
@@ -881,7 +913,11 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 		x.lreal = 6 + nloc - 1
 	}
 	var nv uint32
-	switch f.skipKind() {
+	kind := f.skipKind()
+	if kind == skipNone && len(f.loops) > 0 {
+		kind = skipExit // the loop skips' locals are the exit skip's
+	}
+	switch kind {
 	case skipPrefix:
 		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, v0: byte(6 + nloc + 4), v1: byte(6 + nloc + 5)} //nolint:gosec // < 128
 		nloc += 4
@@ -896,6 +932,9 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 		if f.pair {
 			nv = 2
 		}
+	}
+	if len(f.loops) > 0 {
+		nv = 2
 	}
 	if nv > 0 {
 		w.b = append(w.b, 0x02)
@@ -1029,6 +1068,13 @@ func (x *sfNext) walk(marked bool, out int) {
 	d := f.auto
 	loop := w.loop()
 	dec := w.block()
+	x.skipLb = nil
+	if !marked && x.sk != nil {
+		x.skipLb = make([]int, len(f.loops))
+		for k := len(f.loops) - 1; k >= 0; k-- {
+			x.skipLb[k] = w.block()
+		}
+	}
 	adv := w.block()
 	disp := w.block()
 	// At the end of what was pushed.
@@ -1099,11 +1145,11 @@ func (x *sfNext) walk(marked bool, out int) {
 	}
 	w.end()
 	if marked {
-		if x.sk != nil {
+		if x.sk != nil && f.skipKind() != skipNone {
 			x.markedSkip(loop)
 		}
 		x.notesAtByte(dec)
-	} else if x.sk != nil {
+	} else if x.sk != nil && f.skipKind() != skipNone {
 		x.skipIfIdle(func() {
 			if f.prefix != nil {
 				x.prefixOrExitSkip(*x.sk)
@@ -1165,6 +1211,17 @@ func (x *sfNext) walk(marked bool, out int) {
 	w.op(0x6A)
 	w.set(nxP)
 	w.br(loop)
+	// A loop was entered: past the byte, then across its run. The loop's top
+	// has the end-of-input test.
+	for k := range x.skipLb {
+		w.end()
+		w.get(nxP)
+		w.i32(1)
+		w.op(0x6A)
+		w.set(nxP)
+		x.loopSkip(f.loops[k], *x.sk)
+		w.br(loop)
+	}
 	w.end() // dec
 	x.decide(marked, out)
 	w.br(loop)
@@ -1374,6 +1431,8 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 			w.set(nxP)
 		}
 		w.br(dec)
+	case c.skip != 0 && x.skipLb != nil:
+		w.br(x.skipLb[c.skip-1])
 	default:
 		w.br(adv)
 	}

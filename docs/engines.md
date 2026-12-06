@@ -578,7 +578,7 @@ Backtracking bodies used to reserve their stacks in the module — `numAlts × 4
 
 Inside a set, the members' fallback memos last a whole host call (see below), so a body run from a set starts its stack above every memo already placed in that call rather than at the base. Every exported entry of a set marks the start of a new call — a split set's `find` included, which can run a split member without calling the buckets at all — so a region placed in an earlier call, which the host may have reused since, is never taken for one of this call's.
 
-### Frame budget and the `-2` sentinel
+### Out of memory: the `-2` sentinel
 
 The stack a search needs scales with **input length**: a pattern that leaves one live backtrack frame per input byte needs one frame per byte. When the fast body's stack cannot grow, it does not give up: it arms its work budget to trip on the next frame pop, and the trip hands the call to the fallback body (see [Work budget and the fallback body](#work-budget-and-the-fallback-body)). Only a build with `compile.BTWorkBudgetOff`, a test knob, stops there.
 

@@ -332,91 +332,104 @@ func (x *sfNext) idleSkip(sk skipLocals) {
 	}
 	x.openIdle()
 	{
-		w.get(x.kP)
-		w.set(sk.from)
-		found := w.block()
-		tail := w.block()
-		l := w.loop()
-		w.get(x.kP)
-		w.i32(need)
-		w.op(0x6A)
-		w.get(x.kPE)
-		w.op(0x4B) // gt_u: fewer than a probe left
-		w.brIf(tail)
-		w.get(x.kP)
-		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
-		w.op(0x21, sk.v0)
-		w.b = emitShuftiMask(w.b, f.exit, sk.v0, false)
-		if f.pair && lazyPair(f.exit) {
-			emitLazyPair(w, x.kP, sk, f.second)
-		} else if f.pair {
-			w.get(x.kP)
-			w.op(0xFD, 0x00, 0x00, 0x01) // v128.load offset 1
-			w.op(0x21, sk.v1)
-			w.b = emitShuftiMask(w.b, f.second, sk.v1, false)
-			w.op(0x71)
-		}
-		w.tee(sk.mask)
-		w.ifThen()
-		w.get(x.kP)
-		w.get(sk.mask)
-		w.op(0x68, 0x6A) // ctz; add
-		w.set(x.kP)
-		w.br(found)
-		w.end()
-		w.get(x.kP)
-		w.i32(16)
-		w.op(0x6A)
-		w.set(x.kP)
-		w.br(l)
-		w.end() // loop
-		w.end() // tail
-		// Fewer than a probe left: one masked probe over the 16 bytes ending
-		// at the chunk's end (the exit set alone), when I holds them.
-		w.get(x.kPE)
-		w.get(x.kI)
-		w.op(0x6B)
-		w.i32(16)
-		w.op(0x4F) // ge_u: I holds 16 bytes
-		w.get(x.kP)
-		w.get(x.kPE)
-		w.op(0x49) // lt_u
-		w.op(0x71)
-		w.ifThen()
-		{
-			w.get(x.kPE)
-			w.i32(16)
-			w.op(0x6B)
-			w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
-			w.op(0x21, sk.v0)
+		x.probeRun(sk, need, f.exit, func() {
 			w.b = emitShuftiMask(w.b, f.exit, sk.v0, false)
-			// Not the lanes below the read position: & −1 << (p − (pe − 16)).
-			w.i32(-1)
-			w.get(x.kP)
-			w.get(x.kPE)
-			w.i32(16)
-			w.op(0x6B)
-			w.op(0x6B)
-			w.op(0x74) // shl
-			w.op(0x71)
-			w.tee(sk.mask)
-			w.ifThen()
-			w.get(x.kPE)
-			w.i32(16)
-			w.op(0x6B)
-			w.get(sk.mask)
-			w.op(0x68, 0x6A)
-			w.set(x.kP)
-			w.op(0x05) // else: every byte left crossed
-			w.get(x.kPE)
-			w.set(x.kP)
-			w.end()
-		}
-		w.end()
-		w.end() // found
+			if f.pair && lazyPair(f.exit) {
+				emitLazyPair(w, x.kP, sk, f.second)
+			} else if f.pair {
+				w.get(x.kP)
+				w.op(0xFD, 0x00, 0x00, 0x01) // v128.load offset 1
+				w.op(0x21, sk.v1)
+				w.b = emitShuftiMask(w.b, f.second, sk.v1, false)
+				w.op(0x71)
+			}
+		})
 		x.idleAfterSkip(sk)
 	}
 	w.end()
+}
+
+// probeRun moves the read position on to the first byte a probe keeps, or to
+// the end of what may be read; sk.from is the position it began at. mask
+// leaves the probe's mask of the 16 bytes loaded into sk.v0 from the read
+// position (need: the bytes it reads, 16 or 17). Fewer than need left: one
+// masked probe over the 16 bytes ending at the end, for the exit set alone,
+// when I holds them.
+func (x *sfNext) probeRun(sk skipLocals, need int32, exit []byte, mask func()) {
+	w := x.w
+	w.get(x.kP)
+	w.set(sk.from)
+	found := w.block()
+	tail := w.block()
+	l := w.loop()
+	w.get(x.kP)
+	w.i32(need)
+	w.op(0x6A)
+	w.get(x.kPE)
+	w.op(0x4B) // gt_u: fewer than a probe left
+	w.brIf(tail)
+	w.get(x.kP)
+	w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
+	w.op(0x21, sk.v0)
+	mask()
+	w.tee(sk.mask)
+	w.ifThen()
+	w.get(x.kP)
+	w.get(sk.mask)
+	w.op(0x68, 0x6A) // ctz; add
+	w.set(x.kP)
+	w.br(found)
+	w.end()
+	w.get(x.kP)
+	w.i32(16)
+	w.op(0x6A)
+	w.set(x.kP)
+	w.br(l)
+	w.end() // loop
+	w.end() // tail
+	// Fewer than a probe left: one masked probe over the 16 bytes ending
+	// at the chunk's end (the exit set alone), when I holds them.
+	w.get(x.kPE)
+	w.get(x.kI)
+	w.op(0x6B)
+	w.i32(16)
+	w.op(0x4F) // ge_u: I holds 16 bytes
+	w.get(x.kP)
+	w.get(x.kPE)
+	w.op(0x49) // lt_u
+	w.op(0x71)
+	w.ifThen()
+	{
+		w.get(x.kPE)
+		w.i32(16)
+		w.op(0x6B)
+		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
+		w.op(0x21, sk.v0)
+		w.b = emitShuftiMask(w.b, exit, sk.v0, false)
+		// Not the lanes below the read position: & −1 << (p − (pe − 16)).
+		w.i32(-1)
+		w.get(x.kP)
+		w.get(x.kPE)
+		w.i32(16)
+		w.op(0x6B)
+		w.op(0x6B)
+		w.op(0x74) // shl
+		w.op(0x71)
+		w.tee(sk.mask)
+		w.ifThen()
+		w.get(x.kPE)
+		w.i32(16)
+		w.op(0x6B)
+		w.get(sk.mask)
+		w.op(0x68, 0x6A)
+		w.set(x.kP)
+		w.op(0x05) // else: every byte left crossed
+		w.get(x.kPE)
+		w.set(x.kP)
+		w.end()
+	}
+	w.end()
+	w.end() // found
 }
 
 // hasTopByte reports whether set holds one of the commonest bytes in text
@@ -430,13 +443,26 @@ func hasTopByte(set []byte) bool {
 	return false
 }
 
+// lazyPairMaxFreq: an idle skip's pair probe is lazy while the exit set's
+// bytes are together under this share of text, per mille (byteFreq).
+const lazyPairMaxFreq = 100
+
 // lazyPair reports whether an idle skip probes the PAIR set only when the
-// exit probe has a hit: so unless the exit set holds a top byte, where the
-// exit probe hits in nearly every block and the branch costs more than the
-// pair probe it saves (measured: lazy everywhere comments −38%, sql-inject
-// −20% to −27%, but secrets-combined +6% and shufti-hex +4.5% at 4 KB; with
-// this rule no row worse).
-func lazyPair(exit []byte) bool { return !hasTopByte(exit) }
+// exit probe has a hit: so while the exit set's bytes are together under
+// lazyPairMaxFreq per mille of text. Above it the exit probe hits in nearly
+// every block and the branch costs more than the pair probe it saves
+// (measured at 4 KB chunks: lazy everywhere comments −38%, sql-inject −20% to
+// −27%, but secrets-combined — exit `Aeg`, 150 — +6% to +7% and shufti-hex
+// +5%; lazy for `Ags`, 86, secrets-combined-range −8% and the secrets-10
+// set's streams −3% to −4%, no row worse). The rule was "no top byte"
+// (byteRank ≥ 240) before, which could not tell `s` from `e`.
+func lazyPair(exit []byte) bool {
+	sum := 0
+	for _, b := range exit {
+		sum += int(byteFreq[b])
+	}
+	return sum < lazyPairMaxFreq
+}
 
 // emitLazyPair follows the exit probe's mask on the stack: when it has a
 // hit, ANDs it with the pair probe one byte on (the second set); the mask
@@ -460,9 +486,9 @@ func emitLazyPair(w *wbuf, at uint32, sk skipLocals, second []byte) {
 // planned. walk(c1, second) adds those for exit byte c1 and answers false
 // where c1's step reports or ends the product (no pair then). An exit byte
 // is in the set too. Planned only when the exit set holds a top byte or the
-// pair set holds none (decision rule of the pattern streams' lazy pair:
-// otherwise the pair costs more than it saves — ac-20 +11% with a pair
-// everywhere).
+// pair set holds none: otherwise the pair costs more than it saves (ac-20
+// +11% with a pair everywhere). Whether a planned pair is probed lazily is
+// lazyPair's rule, as for a pattern's stream.
 func productPairSet(exit *[256]bool, ex []byte, walk func(c1 int, second *[256]bool) bool) []byte {
 	var second [256]bool
 	for c1 := 0; c1 < 256; c1++ {
