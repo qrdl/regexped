@@ -111,3 +111,18 @@ jobs:
 
       - name: sets-unicode
         run: make sets-unicode
+
+      - name: stream
+        run: make stream
+
+      - name: stream-unicode
+        run: make stream-unicode
+
+      - name: stream-custom
+        run: make stream-custom
+
+      - name: setcaps-stream
+        run: make setcaps-stream
+
+      - name: setcaps-unicode-stream
+        run: make setcaps-unicode-stream

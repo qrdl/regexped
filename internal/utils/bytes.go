@@ -345,6 +345,30 @@ func importSectionHasMemory(sec []byte, module, field string) bool {
 	return false
 }
 
+// Section returns the payload of the first section with the given id in a
+// complete WASM binary, and whether there is one. Anything that is not a
+// well-formed module, or a section that runs past the end, reads as absent.
+func Section(raw []byte, id byte) ([]byte, bool) {
+	if len(raw) < 8 || string(raw[:4]) != "\x00asm" {
+		return nil, false
+	}
+	off := 8
+	for off < len(raw) {
+		sectionID := raw[off]
+		off++
+		secSize, n, err := DecodeULEB128(raw[off:])
+		if err != nil || secSize > uint64(len(raw)-off-n) {
+			return nil, false
+		}
+		off += n
+		if sectionID == id {
+			return raw[off : off+int(secSize)], true
+		}
+		off += int(secSize)
+	}
+	return nil, false
+}
+
 // CustomSection returns the payload of the first custom section named name in
 // a complete WASM binary, and whether there is one. Anything that is not a
 // well-formed module, or a section that runs past the end, reads as absent.

@@ -271,6 +271,11 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 		groupsIsBacktrack bool // true when backtracking engine is used
 		isCompiledDFA     bool // true when compiled DFA engine is used
 
+		// the stream leg (-stream): this pattern's streaming match_func
+		streamMod *streamMatch
+		streamFnd *streamFind
+		streamSt  = newStreamStats()
+
 		lineno           int
 		npass            int
 		nfail            int
@@ -368,6 +373,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			findFn, findMemory = nil, nil
 			groupsStore, groupsFn, groupsMemory, numGroups, groupsIsBacktrack = nil, nil, nil, 0, false
 			isCompiledDFA = false
+			streamMod, streamFnd = nil, nil
 
 			// Pre-check for unsupported features before attempting compilation.
 			if reason := preCheck(pattern); reason != "" {
@@ -504,6 +510,35 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			}
 			matchFn = inst.GetFunc(store, "match")
 			findFn = inst.GetFunc(store, "find")
+			if *streamFlag {
+				sf, why, serr := compileStreamFind(engine, pattern, withMode(compile.CompileOptions{}), streamSt.findPatterns%2 == 1)
+				if serr != nil {
+					return fmt.Errorf("%s:%d: find stream module for %q: %w", testFile, lineno, pattern, serr)
+				}
+				if sf == nil {
+					streamSt.findSkipped[why] += len(testStrings)
+				} else {
+					streamFnd = sf
+					streamSt.findPatterns++
+				}
+			}
+			if *streamFlag && matchFn != nil {
+				sm, why, serr := compileStreamMatch(engine, pattern, withMode(compile.CompileOptions{}), streamSt.patterns%2 == 1)
+				if serr != nil {
+					return fmt.Errorf("%s:%d: stream module for %q: %w", testFile, lineno, pattern, serr)
+				}
+				if sm == nil {
+					streamSt.skipped[why] += len(testStrings)
+				} else {
+					streamMod = sm
+					streamSt.patterns++
+					if sm.embedded {
+						streamSt.embedded++
+					} else {
+						streamSt.standalone++
+					}
+				}
+			}
 			if exp := inst.GetExport(store, "memory"); exp != nil {
 				memory = exp.Memory()
 			}
@@ -757,6 +792,47 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 						nDataErrors++
 						fmt.Printf("DATA  pattern: %q\n      input:   %q\n      col6 expected: %s\n      col6 go:       %s\n",
 							pattern, text, fmtCol6(expAll), fmtCol6(goAll))
+					}
+				}
+			}
+
+			if !validateGo && streamFnd != nil {
+				if fails := streamFnd.checkRow(streamSt, text); len(fails) > 0 {
+					nfail++
+					fmt.Printf("FAIL  pattern: %q (stream find_func, embedded=%v)\n      input:   %q\n", pattern, streamFnd.embedded, text)
+					for i, f := range fails {
+						if i == 8 {
+							fmt.Printf("      … %d more\n", len(fails)-i)
+							break
+						}
+						fmt.Printf("      %s\n", f)
+					}
+					if maxErrors > 0 && nfail >= maxErrors {
+						fmt.Printf("Stopping after %d failure(s)\n", nfail)
+						stopped = true
+						goto done
+					}
+				}
+			}
+			if !validateGo && streamMod != nil {
+				// The stream leg: the whole-input match export is its oracle.
+				want, callErr := callMatch(wd, store, matchFn, memory, text)
+				if callErr != nil {
+					streamSt.skipped["the whole-input match gave no answer"]++
+				} else if fails := streamMod.checkRow(streamSt, text, want); len(fails) > 0 {
+					nfail++
+					fmt.Printf("FAIL  pattern: %q (stream match_func, embedded=%v)\n      input:   %q\n      want:    %d\n", pattern, streamMod.embedded, text, want)
+					for i, f := range fails {
+						if i == 8 {
+							fmt.Printf("      … %d more\n", len(fails)-i)
+							break
+						}
+						fmt.Printf("      %s\n", f)
+					}
+					if maxErrors > 0 && nfail >= maxErrors {
+						fmt.Printf("Stopping after %d failure(s)\n", nfail)
+						stopped = true
+						goto done
 					}
 				}
 			}
@@ -1169,6 +1245,22 @@ done:
 		totalSkipped += n
 	}
 
+	if *streamFlag && !setsMode {
+		streamSt.print()
+		if streamSt.drives == 0 || streamSt.findDrives == 0 {
+			return errors.New("-stream: no match_func or no find_func stream was driven")
+		}
+	}
+	if *streamFlag && setsMode {
+		setStreamSt.print()
+		if setStreamSt.drives == 0 {
+			return errors.New("-stream --sets: no set stream was driven")
+		}
+		if setStreamSt.fail > 0 {
+			defer fmt.Printf("set stream leg: %d row(s) failed\n", setStreamSt.fail)
+		}
+	}
+
 	fmt.Printf("\n=== RE2 Test Results ===\n")
 	fmt.Printf("passed:  %d\n", npass)
 	fmt.Printf("  %-38s %d\n", "DFA:", npassDFA)
@@ -1230,6 +1322,9 @@ done:
 	}
 	if nfail > 0 {
 		return fmt.Errorf("%d test(s) failed", nfail)
+	}
+	if setStreamSt.fail > 0 {
+		return fmt.Errorf("%d set stream row(s) failed", setStreamSt.fail)
 	}
 	// Under --bt-fallback-always a -2 is a failure, not a skip: the fallback
 	// sizes its frame stack and memo from the input at call time, so it answers
@@ -1360,6 +1455,10 @@ func testSetBlock(
 	// map. Keeping it on means every run re-validates the corpus column that
 	// --sets originally compared against, rather than quietly dropping it.
 	needFindAll = true
+	if *streamFlag {
+		// The set stream leg checks all five capabilities.
+		needAnchored, needSPM = true, true
+	}
 
 	timeoutsBefore := setStats.timeouts
 	passBefore, failBefore := setStats.totalPass(), setStats.totalFail()
@@ -1374,6 +1473,10 @@ func testSetBlock(
 			return npass, nfail, stats, oerr
 		}
 		crossCheckCol4(chunk, testStrings, orc)
+		if *streamFlag {
+			// The set stream leg is its own target: no whole-input profile.
+			profiles = nil
+		}
 		for _, prof := range profiles {
 			if perr := runSetProfile(engine, wd, chunk, testStrings, orc, prof, hints, verbose); perr != nil {
 				// The PROFILE and the PATTERNS, not a bare wasmtime backtrace:
@@ -1384,6 +1487,10 @@ func testSetBlock(
 				return npass, nfail, stats, fmt.Errorf("profile %s over %s: %w",
 					prof.name, fmtSetPatterns(chunk.pats), perr)
 			}
+			stats.ran = true
+		}
+		if *streamFlag {
+			runSetStreamChunk(engine, chunk, testStrings, orc)
 			stats.ran = true
 		}
 	}

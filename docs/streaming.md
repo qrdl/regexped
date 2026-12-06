@@ -1,0 +1,349 @@
+# Streaming
+
+A STREAM reads its input in chunks, pushed one after another, instead of as
+one whole input. Each match is reported as soon as it is decided, and the
+whole input is never in memory: a request body, a log file, a socket can be
+scanned as it arrives, in constant memory for most patterns.
+
+```yaml
+patterns:
+  - regexp: '(?m)^[^\n]* ERROR [^\n]*'
+    find_func: error_lines
+    streaming: {max_input_buffer: 64KiB}
+```
+
+```rust
+let mut s = error_lines()?;
+let mut chunk: Vec<u8> = Vec::new(); // read from the source, not taken yet
+loop {
+    match s.step()? {
+        Step::Match((start, end)) => println!("{start}-{end}"),
+        Step::NeedInput(_keep) => {
+            if chunk.is_empty() {
+                chunk = read_chunk()?; // empty at the end of the source
+                if chunk.is_empty() {
+                    s.finish()?;
+                    continue;
+                }
+            }
+            match s.push(&chunk)? {
+                // A push may take part of the chunk: the rest goes at the
+                // next NeedInput (see "Flow control").
+                Pushed::Taken(n) => drop(chunk.drain(..n)),
+                Pushed::Complete => s.finish()?,
+            }
+        }
+        Step::Done => break,
+    }
+}
+```
+
+The runnable versions are the four stream examples:
+[stream-errors](../examples/wasmtime/rust/stream-errors) (Rust, one
+synchronous loop), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
+goroutines and channels), [log-accounts](../examples/node/log-accounts)
+(JavaScript, an async generator) and
+[secrets-stream](../examples/node/secrets-stream) (async Rust on Node.js,
+through components).
+
+## What streams
+
+`streaming:` goes on a `patterns:` entry or a `sets:` entry, and acts only
+there. It turns the entry's streamable exports into streams INSTEAD of
+whole-input exports:
+
+| Entry | Streams | Shape |
+|---|---|---|
+| pattern | `match_func` — does the WHOLE input match, and where does it end | one-shot |
+| pattern | `find_func` — every match of the whole input, Go's `FindAll` | find |
+| set | `match_any`, `match_all` — which members match the whole input | one-shot |
+| set | `scan_any`, `scan_all` — which members match somewhere | one-shot |
+| set | `find` — every member's matches | find |
+
+What does not stream, and is refused at config load with a message naming the
+entry:
+
+- a pattern's `groups_func` — it keeps its whole-input export beside the
+  streams, so a stream can find a match and the groups search parse it (the
+  [csv-stream](../examples/wasmtime/go/csv-stream) and
+  [log-accounts](../examples/node/log-accounts) examples do exactly that);
+- `overlapping: true` on a set;
+- `hints: [batch-find]` (a stream's `results_per_call` is its batching), and a
+  set's `prefer-match` / `prefer-no-match` (a stream's automaton takes no
+  hint);
+- `anchor_literal:` where no export would scan for it;
+- a setting where it cannot act: `max_input_buffer`, `unbounded_buffer` and
+  `results_per_call` act only on a find stream, `set_switch_window` only on a
+  set's `find`.
+
+## The settings
+
+```yaml
+streaming: true                # on, every setting at its default
+streaming: {}                  # the same
+streaming:
+  unbounded_buffer: 64KiB      # allows an unbounded read-past (below); no default
+  max_input_buffer: 1MiB       # a find stream's input buffer; default: no limit of its own; at most 4 GiB − 1
+  results_per_call: 16         # results one step collects from the module; default 1
+  max_states: 8192             # every automaton of the entry; default 4,096 (16,384 Unicode), at most 65,536
+  set_switch_window: 4KiB      # a set's find; default 4 KiB
+```
+
+Sizes take the units `max_memory` takes (`KB`/`MB` = 1,000, `KiB`/`MiB` =
+1,024). `max_dfa_states` has no effect on a stream: its automata are bounded by
+`max_states`, and an automaton over it is a compile error naming the entry.
+`max_states` is at most 65,536 (a load error above it): a streaming table
+numbers its states in 16 bits.
+
+## The model
+
+Every stream has the same calls in every language:
+
+| Call | What it does |
+|---|---|
+| open (`<f>()` / `<f>_open`) | a new stream |
+| `push(chunk)` | hands over the next bytes of the input |
+| `step()` | the next result: a MATCH, NEED INPUT, or DONE |
+| `finish()` | marks the end of the input |
+| `rebase(y)` | renumbers positions (find streams and `match_func`) |
+| close (`close()` / `Close()` / `_close` / `Drop`) | gives the stream's memory back — MANDATORY |
+
+`step` answers:
+
+- **MATCH** — a match (a find stream: start and end; a set's: also the member's
+  id), an id (`scan_*`, `match_any`/`_all`), or the input's end (`match_func`).
+- **NEED INPUT** — every byte pushed has been read and nothing more is decided
+  yet: push more, or `finish`. A find stream gives its KEEP COUNT with it (see
+  "Positions").
+- **DONE** — nothing more will come: after `finish`, once every result was
+  given, or earlier once the stream is COMPLETE.
+
+`push` answers the bytes it TOOK, or COMPLETE: the stream is finished, nothing
+more can be reported (no continuation can match a `match_func`, every member of
+a `scan_all` was found, …) — not an error, and the caller may stop reading its
+source. A push after `finish` is an error.
+
+### Two shapes
+
+The two shapes do their work in different calls:
+
+- **One-shot** (`match_func`, `scan_*`, `match_*`): `push` scans the chunk
+  WHERE IT IS and keeps no input. The scan happens inside `push`; what it
+  found is kept by the stub until `step` gives it. A one-shot stream's
+  memory is a few bytes, whatever the input.
+- **Find** (`find_func`, a set's `find`): `push` COPIES the chunk into the
+  stream's input buffer and returns; `step` reads it. A caller may push
+  several chunks before stepping, up to `max_input_buffer` — read-ahead.
+
+### Flow control
+
+On a find stream `push` may take FEWER bytes than the chunk: the input buffer
+is at `max_input_buffer`. That is not an error. The caller steps — the stream
+reads what it holds and frees room — and pushes the rest. Every example does
+this: the chunk is kept until a push has taken all of it, and the next read
+from the source waits.
+
+`max_input_buffer` must be at least K + 4 bytes, K the most bytes the pattern
+reads past a match before it is decided (`compile --verbose` reports K as
+"reads up to K B past a match"); under it the config is a compile error. Keep
+it WELL above K: at K + 4 a push takes 4 bytes at a time. And a caller that
+pushes ahead of reading — push, push, push without stepping — with the buffer
+at its limit is slow: each push moves the kept bytes to the front for a few
+bytes of room. It stays linear in the input, but steps between pushes are
+cheaper.
+
+### Order
+
+A pattern's find stream gives its matches in input order, as Go's
+`FindAllIndex` does. A set's `find` stream gives EACH MEMBER's matches in that
+order, but the order BETWEEN members is unspecified: a member's match at
+offset 900 may come before another member's at offset 100. Sort, or key by
+member, if order matters.
+
+`scan_any`'s id is the first member found, which can depend on where the
+input was cut: over the same bytes, two cuttings can name two different
+members that both match.
+
+## Positions, the keep count and `rebase`
+
+Positions are STREAM positions: 0 is the first byte pushed, and they count on
+across chunks. They are 32-bit: a stream that reaches 4 GiB answers the
+position-overflow error at the push that would pass it. `rebase` renumbers:
+
+- `rebase(y)` makes the next byte pushed position y.
+- On a find stream, it is allowed on a new stream, and after NEED INPUT until
+  a push takes a byte, with `y >= keep`. Below the keep count it is the
+  below-floor error and nothing changes; at another time, the rebase-not-now
+  error.
+- On a `match_func` stream it is allowed at any time, with any y: the next
+  byte pushed is position y, and the answer — the input's end — counts from
+  there.
+
+**The keep count.** NEED INPUT on a find stream carries a count `keep`: only
+the last `keep` bytes pushed can still be part of a match not reported yet.
+A caller that needs a match's BYTES — to print the matched line, to parse it
+with a `groups_func` — keeps the bytes pushed, and at each NEED INPUT drops all
+but the last `keep` of them. Rebasing there with `rebase(keep)` makes position
+0 the first kept byte, so a match's start and end index the kept bytes
+directly and positions never grow. Every example that prints matches does
+exactly this.
+
+> **WARNING: the keep count is the CALLER's memory.** The stream stores none
+> of those bytes, and `max_memory` does not cover them. On ordinary input the
+> count is small — the start of the line or row being matched. On
+> adversarial input it is not: a line that never ends, a quote never closed,
+> keeps every byte, up to 2 GiB. A caller that keeps those bytes must set its
+> own limit, as every example does (1 MiB, an error naming the offset past
+> it).
+
+An attempt alive for more than 2 GiB is the attempt-too-old error: the stream
+is dead.
+
+## Read-past and `unbounded_buffer`
+
+To decide a match's END, a stream may have to read PAST it: `[a-z]+` has
+ended only when the next byte is not a letter; `a\w*z|a` over `aaaa…` has
+matched `a` only once it is clear no `z` follows, which may be the end of the
+input. The bytes read past an undecided end are the stream's own, kept in its
+input buffer, because the search restarts there.
+
+- Most patterns read a BOUNDED number of bytes past a match (K, reported by
+  `compile --verbose`): one byte for `[a-z]+`, none for a literal.
+- Some read an UNBOUNDED number: a greedy loop whose class contains what
+  follows it — `[^']*'`, `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
+  compile error unless the entry says `unbounded_buffer: SIZE`.
+
+`unbounded_buffer` is the per-stream CAP on those kept bytes — a cap on KEPT
+BYTES, not on memory. Past it the stream answers its own error,
+unbounded-buffer-cap, and is dead: raise the setting, or the input is
+adversarial. Over the kept bytes the stream keeps NOTES, which keep its work
+linear (without them, `a\w*z|a` over `a`×n re-reads the tail at every match:
+quadratic). The notes add about ⌈rows / 8⌉ bytes per kept byte, `rows` a
+property of the pattern; `compile --verbose=full` reports it per export as
+the notes record and the largest notes buffer a stream asks for. Measured on
+the unbounded patterns of perftest and the examples: 1-5 bytes per kept byte;
+on a 96-pattern WAF set, p50 2, p90 8, max 50.
+
+**64 KiB is the recommended starting value.** Measured over 39 MB of ordinary
+files — HTML, JSON, JavaScript, CSS, logs, prose, Go source, base64 data-URI
+pages — each as one stream:
+
+| Unbounded patterns | over 16 KiB | over 64 KiB | over 256 KiB | over 1 MiB | most kept |
+|---|---|---|---|---|---|
+| the examples (18) | 1 | 0 | 0 | 0 | 27,875 B |
+| perftest (9) | 2 | 2 | 1 | 0 | 325,571 B |
+| a WAF rule set (96) | 10 | 5 | 2 | 1 | 1,962,603 B |
+
+The patterns that pass 64 KiB are those whose class runs across whole
+documents: `` `[^`]+` `` over minified JavaScript, and a WAF rule's
+`[^']*'…;` over a 2 MB CSS file kept the WHOLE file. For such a pattern
+the kept bytes are bounded by the input, not by the pattern; set the cap from
+the largest input you accept, or rewrite the class to stop at a line end.
+
+## Errors
+
+| Error | When | After it |
+|---|---|---|
+| out of memory | `push`: the input buffer cannot grow; open: the stream's fixed memory | `push`: retryable — nothing taken; free memory (close another stream) and push again |
+| out of memory | `step`: the notes cannot be had | FATAL: the stream is dead, every later call answers it; only close |
+| stream finished | `push` or `finish` after `finish` | nothing changed |
+| below floor | `rebase(y)` with y under the keep count | nothing changed |
+| rebase not now | `rebase` at any time but those above | nothing changed |
+| position overflow | a position would pass 2³² − 1 | rebase first |
+| unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
+| attempt too old | a match attempt alive for more than 2 GiB | FATAL |
+
+Their names per language:
+
+| Error | Rust (`Error::`) | Go | C / AssemblyScript | JS / TS (thrown `Error`) | WIT (`error-code`) |
+|---|---|---|---|---|---|
+| out of memory | `OutOfMemory` | `ErrOutOfMemory` | `RX_ERR_OUT_OF_MEMORY` | `… out of memory …` | `out-of-memory` |
+| stream finished | `StreamFinished` | `ErrStreamFinished` | `RX_ERR_STREAM_FINISHED` | `… the stream is finished …` | `stream-finished` |
+| below floor | `BelowFloor` | `ErrBelowFloor` | `RX_ERR_BELOW_FLOOR` | `rebase below the stream's floor …` | `below-floor` |
+| position overflow | `PositionOverflow` | `ErrPositionOverflow` | `RX_ERR_POSITION_OVERFLOW` | `… would pass 2^32 - 1 …` | `position-overflow` |
+| unbounded-buffer cap | `UnboundedBufferCap` | `ErrUnboundedBufferCap` | `RX_ERR_UNBOUNDED_BUFFER_CAP` | `… more bytes than its unbounded_buffer …` | `unbounded-buffer-cap` |
+| rebase not now | `RebaseNotNow` | `ErrRebaseNotNow` | `RX_ERR_REBASE_NOT_NOW` | `rebase is allowed only …` | `rebase-not-now` |
+| attempt too old | `AttemptTooOld` | `ErrAttemptTooOld` | `RX_ERR_ATTEMPT_TOO_OLD` | `… alive for more than 2 GiB …` | `attempt-too-old` |
+
+## Memory
+
+WHO holds a stream's memory depends on the output kind (see
+[memory.md](memory.md) for the whole picture):
+
+- **A module build** — merged (Rust, Go, C, AssemblyScript) or standalone
+  (JavaScript, TypeScript): the generated STUB holds all of it — the state
+  block, the results buffer, a find stream's input buffer and notes. The
+  module holds none and never grows memory for a stream. In a merged build
+  that memory is the program's; with `max_memory` set, the stub counts every
+  open stream's against it and answers out of memory past it. In a standalone
+  build it is regions of the module's memory, under its `max_memory` maximum.
+- **A component**: the COMPONENT holds it, on its own heap; `max_memory` caps
+  the component's memory.
+
+Per open stream: a one-shot stream a few dozen bytes; a find stream also its
+input buffer — up to `max_input_buffer` (with no limit set, it grows to the
+largest chunk pushed plus the bytes kept) — and, with `unbounded_buffer`, its
+notes. `max_memory` counts EVERY open stream: a service that opens one stream
+per request shares one budget among them, and an adversarial input can make
+ONE stream's notes ask for memory, so out of memory from `step` is to be
+expected there. `regexped compile` WARNS for each streaming find with
+`unbounded_buffer` when `max_memory` is not set: each stream is capped, but
+nothing caps all of an instance's open streams together.
+
+WebAssembly memory NEVER SHRINKS: memory grown for streams — a burst of open
+streams, one stream's large input buffer or notes — stays the instance's after
+they close. Closed streams' memory is reused by the next ones; the instance
+gives it back only when it ends.
+
+A caller of the module's exports directly (not through a generated stub) hands
+over each stream's state block by address; the address is NOT CHECKED, so a
+block handed over must be the one `open` initialised (see
+[wasm.md](wasm.md)).
+
+`compile --verbose` reports each stream's state block, answer area, K and
+input-buffer minimum; `--verbose=full` its automaton and notes.
+
+Close is MANDATORY in every language — Rust's `Drop` does it, the others are
+explicit:
+
+| Language | Close | Frees |
+|---|---|---|
+| Rust | `Drop` | the stream's buffers; its bytes on `max_memory`'s count |
+| Go | `Close()` | the same; Go has no finalizer for it |
+| C | `<f>_close(&s)` | the input and notes buffers it allocated (`malloc`), or nothing for the caller's |
+| AssemblyScript | `close()` | its `heap.alloc` blocks |
+| JS / TS | `close()` or `using` (`Symbol.dispose`) | its regions of the module's memory |
+| component | dropping the resource | everything, inside the component |
+
+## Costs
+
+**Streams are built for chunks of hundreds to thousands of bytes**, which is
+what a file, socket or HTTP body reader hands over. Every stream's code is
+optimised for that size: wherever a faster walk over 100 bytes and more costs
+something on a tiny chunk, the tiny chunk pays. A push of a few bytes costs
+more per byte than a push of a few hundred, so a caller whose source delivers
+small pieces (a byte or a short token at a time) should collect them into a
+larger chunk before pushing.
+
+Measured in FUEL (WASM instructions, exact): a pattern's find stream at 4 KB
+chunks against the whole-input find drive of the same pattern (one call per
+match, as a stub iterates), over perftest's 39 find inputs (`make -C
+tools/perftest stream-column`):
+
+| Stream vs whole-input find | p50 | min | max |
+|---|---|---|---|
+| fuel | +9.5% | −46.2% | +2,373% |
+
+The large ones are finds whose whole-input body jumps to a literal in the
+MIDDLE of the pattern with a SIMD scan (`url-find-100kb`, `email-domain-find`):
+a stream walks every byte with its automaton instead. A pattern with a prefix
+literal keeps its SIMD scan while idle in a stream too.
+
+A set's streams: `find` 1.27× to 3.2× the whole-input set `find`'s fuel,
+`scan_all` 1.1× to 2.9×; a streaming set's module is 13× to 40× the size of the
+whole-input one (its product automata).
+
+A component's every push copies the chunk into the component (about 0.6-0.9
+ns per byte), and a find stream's step at the default `results_per_call: 1`
+crosses the component boundary once per result: raise it for match-dense
+input.

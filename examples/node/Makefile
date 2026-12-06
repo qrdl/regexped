@@ -1,4 +1,4 @@
-SUBDIRS := domain-extract sql-validator
+SUBDIRS := domain-extract sql-validator log-accounts secrets-stream
 
 # Runs the SAME target in each subdirectory, as examples/Makefile does:
 # `make` builds both, `make run` runs both.

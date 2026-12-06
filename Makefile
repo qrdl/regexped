@@ -154,7 +154,7 @@ docker: regexped
 	docker build --platform linux/$(DOCKER_ARCH) --build-arg TARGETARCH=$(DOCKER_ARCH) -t regexped docker
 
 lint:
-	golangci-lint run -D errcheck
+	golangci-lint run -D errcheck $$(go list -f '{{.Dir}}' ./... | grep -v '^$(CURDIR)/tmp/')
 
 fmt:
 	gofmt -s -w .

@@ -7,12 +7,14 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// abi.BTStackOverflow handling in generated stubs.
+// abi.BTStackOverflow handling in generated stubs: the OUT OF MEMORY error.
 //
-// Every exported matcher can return abi.BTStackOverflow (-2) when the pattern
-// compiled to the Backtracking engine and the input exhausted its frame budget.
-// It means the engine abandoned part of the search space and does NOT know
-// whether the input matches — so a stub that folds it into its existing
+// Every exported matcher can return abi.BTStackOverflow (-2) when the search
+// could not get the memory it needed — today a Backtracking body whose memory
+// cannot grow, or a stub whose allocation of notes or a memo failed. The stubs
+// name it after what happened (out of memory), not after the engine, so no
+// internals reach the caller. It means the search was not finished and does
+// NOT know whether the input matches — so a stub that folds it into its existing
 // "negative means no match" test turns an engine giving up into a confident
 // wrong answer, which is exactly the BT stack-overflow defect.
 //
@@ -53,19 +55,19 @@ import (
 // 62, which folded the sentinel into "no match" and, for the two `_all` forms,
 // into "every id except 0 matched".
 
-// btOverflowMsg is the diagnostic text embedded in generated stubs. funcName is
+// outOfMemoryMsg is the diagnostic text embedded in generated stubs. funcName is
 // the public function the caller invoked, so the message names something the
 // caller recognises rather than an internal export.
-func btOverflowMsg(funcName string) string {
-	return fmt.Sprintf("regexped: %s: backtracking stack overflow — input too large "+
-		"for this pattern's frame budget; the match result is unknown, not negative "+
+func outOfMemoryMsg(funcName string) string {
+	return fmt.Sprintf("regexped: %s: out of memory — the search could not get the "+
+		"memory it needed; the match result is unknown, not negative "+
 		"(see docs/engines.md)", funcName)
 }
 
-// btOverflow is abi.BTStackOverflow, for embedding as a literal in generated
+// outOfMemory is abi.BTStackOverflow, for embedding as a literal in generated
 // source. Named so generated code reads as a deliberate sentinel comparison
 // rather than a magic -2.
-const btOverflow = abi.BTStackOverflow
+const outOfMemory = abi.BTStackOverflow
 
 // ---------------------------------------------------------------------------
 // abi.OverlapCacheMalformed handling in generated stubs.

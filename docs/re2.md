@@ -126,6 +126,29 @@ without them.
 
 ---
 
+## Streams
+
+`make -C tools/re2test stream` (and `stream-unicode`, `stream-custom`,
+`setcaps-stream`, `setcaps-unicode-stream`, all in `make test`) compiles every
+pattern's `match_func` and `find_func` again as STREAMING entries — every set
+chunk as one streaming set with all five capabilities — and drives them chunk
+by chunk: the whole input, every cut into two chunks, 1-byte chunks, empty
+chunks, the stream's memory moved and the caller's buffer overwritten between
+calls, rebase at every push and near the 4 GiB limit, notes armed from the
+first byte. Every answer is checked against the whole-input answer and the
+stream automaton's interpreter.
+
+| Target | Rows | Failures |
+|---|---|---|
+| `stream` | 5,205,664 per leg (`match_func`, `find_func`) | 0 |
+| `stream-unicode` | 5,205,327 per leg, and 5,636,520 over the Unicode variants | 0 |
+| `stream-custom` | 4,526 and 43,386 per leg | 0 |
+| `setcaps-stream` | 9,287 | 0 |
+| `setcaps-unicode-stream` | 9,133 | 0 |
+
+A pattern whose stream cannot be built (an automaton over `max_states`) is
+skipped and counted.
+
 ## Per-engine breakdown
 
 ### DFA / Compiled DFA (~4.94M passing)

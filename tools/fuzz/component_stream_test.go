@@ -1,0 +1,628 @@
+package fuzz
+
+import (
+	"encoding/binary"
+	"fmt"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
+	"github.com/goccy/go-yaml"
+
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/component"
+	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/generate"
+	"github.com/qrdl/regexped/internal/streamstub"
+)
+
+// STREAMS under wasm_format: component, driven through the core module's
+// canonical-ABI adapters (wasmtime-go has no component API; instantiateCore
+// stands in the resource builtin): every streaming export of a pattern and a
+// set, the input pushed whole, one byte at a time and cut at every position,
+// a find under a small max_input_buffer (partial takes), and an input that
+// makes the notes grow — each against Go's answer. Every call's post-return
+// is run, as a host must.
+
+const componentStreamConfig = `
+wasm_format: component
+import_module: t
+patterns:
+  - name: a
+    regexp: 'foo[0-9]+'
+    match_func: am
+    find_func: af
+    streaming: {unbounded_buffer: 64KB, results_per_call: 2}
+  - name: b
+    regexp: 'a\w*z|a'
+    find_func: bf
+    streaming: {unbounded_buffer: 64KB}
+  - name: c
+    regexp: '(?:ab)+'
+sets:
+  - name: s
+    find: sf
+    scan_any: ssa
+    scan_all: ssl
+    match_any: sma
+    match_all: sml
+    patterns: all
+    streaming: {unbounded_buffer: 64KB}
+  - name: s2
+    find: s2f
+    patterns: [a, c]
+    streaming: {max_input_buffer: 8}
+`
+
+type streamHarness struct {
+	*setHarness
+	names map[string]generate.PatternResourceNames
+}
+
+func (h *streamHarness) post(name string, ret int32) { h.call("cabi_post_"+name, ret) }
+
+// lower allocates and copies a chunk as the canonical ABI lowers a list.
+func (h *streamHarness) lower(b []byte) (int32, int32) {
+	h.t.Helper()
+	ptr, n := h.writeInput(string(b))
+	return ptr, n
+}
+
+func (h *streamHarness) b8(addr int32) byte { return h.mem.UnsafeData(h.store)[addr] }
+
+// findDrive pushes the chunks into a find stream, stepping after each push,
+// and returns its matches as {id, start, end} (id 0 for a pattern's).
+func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]uint32, error) {
+	n := h.names[res]
+	handle := h.call(n.Constructor)
+	var got [][3]uint32
+	step := func(finished bool) error {
+		for {
+			ret := h.call(n.Next, handle)
+			if h.b8(ret) == 1 {
+				return fmt.Errorf("next: error %d", h.b8(ret+4))
+			}
+			kind := h.b8(ret + 4)
+			ptr, cnt := int32(h.u32(ret+8)), int32(h.u32(ret+12))
+			switch kind {
+			case 0:
+				for i := int32(0); i < cnt; i++ {
+					if set {
+						at := ptr + 12*i
+						got = append(got, [3]uint32{h.u32(at), h.u32(at + 4), h.u32(at + 8)})
+					} else {
+						at := ptr + 8*i
+						got = append(got, [3]uint32{0, h.u32(at), h.u32(at + 4)})
+					}
+				}
+				h.post(n.Next, ret)
+				continue
+			case 1:
+				h.post(n.Next, ret)
+				if finished {
+					return fmt.Errorf("need-input after finish")
+				}
+				return nil
+			}
+			h.post(n.Next, ret)
+			return nil
+		}
+	}
+	for _, ch := range chunks {
+		rest := ch
+		for stuck := 0; ; {
+			ptr, l := h.lower(rest)
+			ret := h.call(n.Push, handle, ptr, l)
+			if h.b8(ret) == 1 {
+				return nil, fmt.Errorf("push: error %d", h.b8(ret+4))
+			}
+			complete := h.b8(ret+4) == 1
+			taken := int(h.u32(ret + 8))
+			h.post(n.Push, ret)
+			if complete {
+				break
+			}
+			rest = rest[taken:]
+			if err := step(false); err != nil {
+				return nil, err
+			}
+			if len(rest) == 0 {
+				break
+			}
+			if taken == 0 {
+				if stuck++; stuck > 2 {
+					return nil, fmt.Errorf("no byte taken with %d left", len(rest))
+				}
+			}
+		}
+	}
+	ret := h.call(n.Finish, handle)
+	if h.b8(ret) == 1 {
+		return nil, fmt.Errorf("finish: error %d", h.b8(ret+1))
+	}
+	h.post(n.Finish, ret)
+	if err := step(true); err != nil {
+		return nil, err
+	}
+	// A push after finish: stream-finished (3).
+	ptr, l := h.lower([]byte("x"))
+	ret = h.call(n.Push, handle, ptr, l)
+	if h.b8(ret) != 1 || h.b8(ret+4) != 3 {
+		return nil, fmt.Errorf("push after finish: %d %d", h.b8(ret), h.b8(ret+4))
+	}
+	h.post(n.Push, ret)
+	h.call(n.Dtor, handle)
+	return got, nil
+}
+
+// oneShotDrive pushes the chunks into a one-shot stream: the ids (or
+// match_func's end) its pushes and finish answered.
+func (h *streamHarness) oneShotDrive(res, field string, chunks [][]byte) ([]uint32, error) {
+	n := h.names[res]
+	handle := h.call(n.Constructor)
+	var got []uint32
+	small := field == "match_func" || field == "match_any"
+	for _, ch := range chunks {
+		ptr, l := h.lower(ch)
+		ret := h.call(n.Push, handle, ptr, l)
+		if h.b8(ret) == 1 {
+			return nil, fmt.Errorf("push: error")
+		}
+		var complete bool
+		switch {
+		case small:
+			complete = h.b8(ret+1) == 1
+		case field == "scan_any":
+			if h.b8(ret+4) == 1 {
+				got = append(got, h.u32(ret+8))
+			}
+			complete = h.b8(ret+12) == 1
+		default:
+			p, c := int32(h.u32(ret+4)), int32(h.u32(ret+8))
+			for i := int32(0); i < c; i++ {
+				got = append(got, h.u32(p+4*i))
+			}
+			complete = h.b8(ret+12) == 1
+		}
+		h.post(n.Push, ret)
+		if complete {
+			break
+		}
+	}
+	ret := h.call(n.Finish, handle)
+	if h.b8(ret) == 1 {
+		return nil, fmt.Errorf("finish: error")
+	}
+	if field == "scan_all" || field == "match_all" {
+		p, c := int32(h.u32(ret+4)), int32(h.u32(ret+8))
+		for i := int32(0); i < c; i++ {
+			got = append(got, h.u32(p+4*i))
+		}
+	} else if h.b8(ret+4) == 1 {
+		got = append(got, h.u32(ret+8))
+	}
+	h.post(n.Finish, ret)
+	ret = h.call(n.Finish, handle)
+	if h.b8(ret) != 1 || h.b8(ret+4) != 3 {
+		return nil, fmt.Errorf("finish after finish: %d %d", h.b8(ret), h.b8(ret+4))
+	}
+	h.post(n.Finish, ret)
+	h.call(n.Dtor, handle)
+	sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+	return got, nil
+}
+
+func chunkings(in []byte) [][][]byte {
+	out := [][][]byte{{in}}
+	var one [][]byte
+	for i := range in {
+		one = append(one, in[i:i+1])
+	}
+	out = append(out, one)
+	for c := 1; c < len(in) && c < 40; c++ {
+		out = append(out, [][]byte{in[:c], in[c:]})
+	}
+	return out
+}
+
+func TestComponentStreams(t *testing.T) {
+	runComponentStreams(t, componentStreamConfig, []string{`foo[0-9]+`, `a\w*z|a`, `(?:ab)+`},
+		[]string{"", "foo1", "foo1 foo22 x", "aaaaz ab abab foo7", "abab", strings.Repeat("a", 600) + "z" + strings.Repeat("a", 300)})
+}
+
+// The same in Unicode mode, over multi-byte characters (valid UTF-8: Go is
+// the oracle).
+func TestComponentStreamsUnicode(t *testing.T) {
+	cfg := strings.NewReplacer("'foo[0-9]+'", "'\\p{Cyrillic}+[0-9]'", "'a\\w*z|a'", "'ж[^,]*,|ж'", "'(?:ab)+'", "'(?:日本)+'",
+		"patterns: all", "patterns: all\n    unicode: true", "patterns: [a, c]", "patterns: [a, c]\n    unicode: true", "max_input_buffer: 8", "max_input_buffer: 16").Replace(componentStreamConfig)
+	cfg = strings.ReplaceAll(cfg, "    regexp:", "    unicode: true\n    regexp:")
+	runComponentStreams(t, cfg, []string{`\p{Cyrillic}+[0-9]`, `ж[^,]*,|ж`, `(?:日本)+`},
+		[]string{"", "имя7", "жжж, имя1 日本日本 ж", "日本語,ж日本", strings.Repeat("ж", 300) + "," + strings.Repeat("ж", 100)})
+}
+
+func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string) {
+	t.Helper()
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	var pats []*regexp.Regexp
+	for _, p := range patterns {
+		pats = append(pats, regexp.MustCompile(p))
+	}
+	whole := func(i int) *regexp.Regexp { return regexp.MustCompile(`\A(?:` + pats[i].String() + `)\z`) }
+	for _, in := range inputs {
+		b := []byte(in)
+		spans := func(i int, id uint32) [][3]uint32 {
+			var out [][3]uint32
+			for _, m := range pats[i].FindAllStringIndex(in, -1) {
+				out = append(out, [3]uint32{id, uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+			}
+			return out
+		}
+		var scan, anchored []uint32
+		for i := range pats {
+			if pats[i].MatchString(in) {
+				scan = append(scan, uint32(i)) //nolint:gosec // an id
+			}
+			if whole(i).MatchString(in) {
+				anchored = append(anchored, uint32(i)) //nolint:gosec // an id
+			}
+		}
+		sortMatches := func(m [][3]uint32) [][3]uint32 {
+			out := slices.Clone(m)
+			sort.Slice(out, func(i, j int) bool {
+				if out[i][0] != out[j][0] {
+					return out[i][0] < out[j][0]
+				}
+				return out[i][1] < out[j][1]
+			})
+			return out
+		}
+		chs := chunkings(b)
+		if len(in) > 100 {
+			chs = chs[:2]
+		}
+		for k, ch := range chs {
+			for _, c := range []struct {
+				res  string
+				set  bool
+				want [][3]uint32
+			}{
+				{"af", false, spans(0, 0)},
+				{"bf", false, spans(1, 0)},
+				{"sf", true, append(append(spans(0, 0), spans(1, 1)...), spans(2, 2)...)},
+				{"s2f", true, append(spans(0, 0), spans(2, 2)...)},
+			} {
+				got, err := h.findDrive(c.res, c.set, ch)
+				if err != nil {
+					t.Fatalf("%s over %.20q chunking %d: %v", c.res, in, k, err)
+				}
+				if !slices.Equal(sortMatches(got), sortMatches(c.want)) {
+					t.Errorf("%s over %.20q chunking %d: %v, want %v", c.res, in, k, got, c.want)
+				}
+			}
+			var end []uint32
+			if whole(0).MatchString(in) {
+				end = []uint32{uint32(len(in))} //nolint:gosec // short inputs
+			}
+			for _, c := range []struct {
+				res, field string
+				want       []uint32
+				any        bool
+			}{
+				{"am", "match_func", end, false},
+				{"ssa", "scan_any", scan, true},
+				{"ssl", "scan_all", scan, false},
+				{"sma", "match_any", anchored, true},
+				{"sml", "match_all", anchored, false},
+			} {
+				got, err := h.oneShotDrive(c.res, c.field, ch)
+				switch {
+				case err != nil:
+					t.Fatalf("%s over %.20q chunking %d: %v", c.res, in, k, err)
+				case c.any && (len(got) > 1 || (len(got) == 1) != (len(c.want) > 0) || len(got) == 1 && !slices.Contains(c.want, got[0])):
+					t.Errorf("%s over %.20q chunking %d: %v, want one of %v", c.res, in, k, got, c.want)
+				case !c.any && !slices.Equal(got, c.want):
+					t.Errorf("%s over %.20q chunking %d: %v, want %v", c.res, in, k, got, c.want)
+				}
+			}
+		}
+	}
+	_ = binary.LittleEndian
+}
+
+// A scan_all stream that one push completes: finish answers an empty list and
+// writes no id at it. It wrote the completing push's ids there — past the end
+// of a list allocated for none, over the allocator's next block.
+func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(componentStreamConfig), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	n := names["ssl"]
+	handle := h.call(n.Constructor)
+	ptr, l := h.lower([]byte("ab foo1 a x"))
+	ret := h.call(n.Push, handle, ptr, l)
+	if h.b8(ret) != 0 || h.b8(ret+12) != 1 || h.u32(ret+8) != 3 {
+		t.Fatalf("push: %v, want 3 ids and complete", h.mem.UnsafeData(h.store)[ret:ret+16])
+	}
+	h.post(n.Push, ret)
+	ret = h.call(n.Finish, handle)
+	if h.b8(ret) != 0 || h.u32(ret+8) != 0 {
+		t.Fatalf("finish: %v, want an empty list", h.mem.UnsafeData(h.store)[ret:ret+12])
+	}
+	p := int32(h.u32(ret + 4))
+	if h.u32(p) == 0 && h.u32(p+4) == 1 && h.u32(p+8) == 2 {
+		t.Errorf("finish wrote the ids 0, 1, 2 at its empty list %d", p)
+	}
+	h.post(n.Finish, ret)
+	h.call(n.Dtor, handle)
+}
+
+// Under max_memory a find stream's push that cannot grow its input buffer
+// answers out-of-memory with nothing taken, and a smaller push afterwards is
+// taken (D10 (b)); the stream is not dead.
+func TestComponentStreamOutOfMemory(t *testing.T) {
+	cfgYAML := "max_memory: 1500KB\n" + componentStreamConfig
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	n := names["af"]
+	handle := h.call(n.Constructor)
+	big := []byte(strings.Repeat("x", 900<<10))
+	ptr, l := h.lower(big)
+	ret := h.call(n.Push, handle, ptr, l)
+	if h.b8(ret) != 1 || h.b8(ret+4) != 0 {
+		t.Fatalf("a push past max_memory: %v", h.mem.UnsafeData(h.store)[ret:ret+12])
+	}
+	h.post(n.Push, ret)
+	ptr, l = h.lower([]byte("foo12 "))
+	ret = h.call(n.Push, handle, ptr, l)
+	if h.b8(ret) != 0 || h.b8(ret+4) != 0 || h.u32(ret+8) != 6 {
+		t.Fatalf("the push after it: %v", h.mem.UnsafeData(h.store)[ret:ret+12])
+	}
+	h.post(n.Push, ret)
+	ret = h.call(n.Next, handle)
+	if h.b8(ret) != 0 || h.b8(ret+4) != 0 || h.u32(ret+12) != 1 {
+		t.Fatalf("next: %v", h.mem.UnsafeData(h.store)[ret:ret+16])
+	}
+	h.post(n.Next, ret)
+	h.call(n.Dtor, handle)
+}
+
+// TestUnicodeModeOutputKindsStreams is TestUnicodeModeOutputKinds for
+// streams: one Unicode-mode config's find and match_func streams through a
+// standalone module, an EMBEDDED one (its stream regions in the host's
+// memory) and a component's resources, over 1- to 4-byte characters and
+// invalid UTF-8, whole and one byte at a time. The three answer alike, and as
+// Go does over the patterns without U+FFFD.
+func TestUnicodeModeOutputKindsStreams(t *testing.T) {
+	const cfgYAML = `
+import_module: t
+patterns:
+  - name: a
+    regexp: '\p{Cyrillic}+[0-9]'
+    unicode: true
+    match_func: am
+    find_func: af
+    streaming: {unbounded_buffer: 64KB}
+  - name: b
+    regexp: 'ж[^,]*,|ж'
+    unicode: true
+    find_func: bf
+    streaming: {unbounded_buffer: 64KB}
+`
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	inputs := append(characterRunInputs(), "", "имя7", "жжж, имя1 日本 ж", "ж\xffж,ж\xe2\x82,", "Straße 42, ж日本語,\xe2\x82,")
+	engine, _ := sharedEngine()
+
+	// drive runs every stream over in, in chunks, through m.
+	type answers struct {
+		finds map[string][][3]uint32
+		match []uint32
+	}
+	drive := func(t *testing.T, m *streamFuelModule, sizes map[string]compile.SearchSize, chunks [][]byte) answers {
+		t.Helper()
+		a := answers{finds: map[string][][3]uint32{}}
+		for _, f := range []string{"af", "bf"} {
+			s, err := streamstub.OpenFind(m, f, *sizes[f].Stream, m.alloc, streamstub.FindOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got [][3]uint32
+			drain := func() {
+				for {
+					o, r, err := s.Step()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if o.Kind != streamstub.Match {
+						return
+					}
+					got = append(got, [3]uint32{0, r.Start, r.End})
+				}
+			}
+			for _, ch := range chunks {
+				for len(ch) > 0 {
+					n, complete, err := s.Push(ch)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if complete {
+						break
+					}
+					ch = ch[n:]
+					drain()
+				}
+			}
+			if err := s.Finish(); err != nil {
+				t.Fatal(err)
+			}
+			drain()
+			a.finds[f] = got
+		}
+		s, err := streamstub.Open(m, "am", *sizes["am"].Stream, m.alloc, streamstub.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range chunks {
+			if complete, err := s.Push(ch); err != nil || complete {
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if err := s.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		for o := s.Step(); o.Kind == streamstub.Match; o = s.Step() {
+			a.match = append(a.match, o.Value)
+		}
+		return a
+	}
+
+	sw, stop, sizes, err := compile.CompileWithSearchSizes(cfg.Patterns, pathsTableBase, true, 0, compile.CompileOptions{})
+	if err != nil {
+		t.Fatalf("compile standalone: %v", err)
+	}
+	ew, _, _, err := compile.CompileWithSearchSizes(cfg.Patterns, 0, false, 0, compile.CompileOptions{})
+	if err != nil {
+		t.Fatalf("compile embedded: %v", err)
+	}
+	smod, err := wasmtime.NewModule(engine, sw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer smod.Close()
+	emod, err := wasmtime.NewModule(engine, ew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emod.Close()
+	core, _, err := component.Core(func() config.BuildConfig { c := cfg; c.WasmFormat = "component"; return c }(), nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	comp := cfg
+	comp.WasmFormat = "component"
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cStore, cInst, cMem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: cStore, inst: cInst, mem: cMem}, names: names}
+
+	oracle := map[string]*regexp.Regexp{}
+	for _, e := range cfg.Patterns {
+		if e.FindFunc != "" {
+			oracle[e.FindFunc] = regexp.MustCompile(noReplacement(t, e.Regexp))
+		}
+	}
+	whole := regexp.MustCompile(`\A(?:` + noReplacement(t, cfg.Patterns[0].Regexp) + `)\z`)
+	for _, in := range inputs {
+		b := []byte(in)
+		var ones [][]byte
+		for i := range b {
+			ones = append(ones, b[i:i+1])
+		}
+		for k, chunks := range [][][]byte{{b}, ones} {
+			st := wasmtime.NewStore(engine)
+			st.SetEpochDeadline(1 << 40)
+			si, err := wasmtime.NewInstance(st, smod, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := drive(t, &streamFuelModule{st: st, inst: si, mem: si.GetExport(st, "memory").Memory(), cur: int32((stop + 65535) &^ 65535)}, sizes, chunks) //nolint:gosec // a table top
+			st.Close()
+
+			est := wasmtime.NewStore(engine)
+			est.SetEpochDeadline(1 << 40)
+			mt, err := wasmtime.NewMemoryType(1, false, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, err := wasmtime.NewMemory(est, mt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ei, err := wasmtime.NewInstance(est, emod, []wasmtime.AsExtern{host})
+			if err != nil {
+				t.Fatalf("instantiate embedded: %v", err)
+			}
+			emb := drive(t, &streamFuelModule{st: est, inst: ei, mem: host, cur: 64}, sizes, chunks)
+			est.Close()
+
+			cmp := answers{finds: map[string][][3]uint32{}}
+			for _, f := range []string{"af", "bf"} {
+				got, err := h.findDrive(f, false, chunks)
+				if err != nil {
+					t.Fatalf("component %s over %q: %v", f, in, err)
+				}
+				cmp.finds[f] = got
+			}
+			if cmp.match, err = h.oneShotDrive("am", "match_func", chunks); err != nil {
+				t.Fatalf("component am over %q: %v", in, err)
+			}
+			for kind, got := range map[string]answers{"embedded": emb, "component": cmp} {
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Errorf("%s over %q chunking %d answers %v, the standalone module %v", kind, in, k, got, want)
+				}
+			}
+			for f, re := range oracle {
+				var goAll [][3]uint32
+				for _, m := range re.FindAllStringIndex(in, -1) {
+					goAll = append(goAll, [3]uint32{0, uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+				}
+				if fmt.Sprint(want.finds[f]) != fmt.Sprint(goAll) {
+					t.Errorf("%s over %q chunking %d: %v, Go without U+FFFD %v", f, in, k, want.finds[f], goAll)
+				}
+			}
+			var end []uint32
+			if whole.MatchString(in) {
+				end = []uint32{uint32(len(in))} //nolint:gosec // short inputs
+			}
+			if fmt.Sprint(want.match) != fmt.Sprint(end) {
+				t.Errorf("am over %q chunking %d: %v, Go without U+FFFD %v", in, k, want.match, end)
+			}
+		}
+	}
+}

@@ -1,0 +1,15 @@
+output:        "final.wasm"
+wasm_file:     "errors.wasm"
+import_module: "errors"
+stub_file:     "stub.rs"
+
+patterns:
+  # A log line that reports an error: the whole line, from its start to the
+  # end of the line (not the newline). The stream reports each one as it is
+  # decided, in stream positions.
+  - regexp:    '(?m)^[^\n]* ERROR [^\n]*'
+    find_func: "error_lines"
+    # max_input_buffer is FLOW CONTROL: the stream holds at most 64 KiB of
+    # input, and a push takes only what fits. The loop below then steps (which
+    # reads what was pushed) and pushes the rest.
+    streaming: {max_input_buffer: 64KiB}

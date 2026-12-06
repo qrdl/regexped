@@ -18,6 +18,9 @@ func main() {
 	// Count all rows that have 3 columns (including those with invalid emails).
 	total := 0
 	rowIter := find_csv_row(input, 0)
+	// Close is mandatory for every iterator: it gives the iterator's memory
+	// back to max_memory's count at once.
+	defer rowIter.Close()
 	for range rowIter.Matches() {
 		total++
 	}
@@ -35,6 +38,7 @@ func main() {
 	// map: one capability, one export, and no per-match allocation.
 	valid := 0
 	fieldIter := parse_csv_row(input, 0)
+	defer fieldIter.Close()
 	for match := range fieldIter.Matches() {
 		id := match[parse_csv_row_id]
 		name := match[parse_csv_row_name]

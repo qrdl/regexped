@@ -545,6 +545,10 @@ type compiledPattern struct {
 	findBody    []byte // (i32,i32)→i64; nil if not needed. Set via setFind, never directly.
 	captureBody []byte // (i32,i32,i32)→i32; nil if no groups; always internal
 
+	// stream is the pattern's streaming exports (stream_emit.go), nil when
+	// it streams nothing.
+	stream *patternStream
+
 	// label is the pattern's name, or its source when it has none: who owns
 	// its function bodies, for messages (codeOwners).
 	label        string
@@ -923,6 +927,27 @@ const (
 	// search's memo in the host's memory, right after the first.
 	slotFindFallbackMemo
 	slotSABTFallbackMemo
+	// A streaming match_func's four exports (stream_emit.go), laid out after
+	// every other slot.
+	slotStreamMatchOpen
+	slotStreamMatchPush
+	slotStreamMatchFinish
+	slotStreamMatchRebase
+	// A streaming find_func's six exports (stream_find_emit.go).
+	slotStreamFindOpen
+	slotStreamFindDiscardable
+	slotStreamFindPush
+	slotStreamFindNext
+	slotStreamFindFinish
+	slotStreamFindRebase
+	// A streaming set find's internal functions, six per automaton
+	// (stream_set_find.go): its rebase takes (a, y, apply).
+	slotStreamSubOpen
+	slotStreamSubDiscardable
+	slotStreamSubPush
+	slotStreamSubNext
+	slotStreamSubFinish
+	slotStreamSubRebase
 )
 
 // funcSlot is one entry of a pattern's function layout. branch is the
@@ -1019,6 +1044,9 @@ func (p *compiledPattern) funcLayout() []funcSlot {
 	}
 	if p.hasGroupsFromWrapper() {
 		add(slotGroupsFromWrapper)
+	}
+	for _, k := range p.streamSlots() {
+		add(k)
 	}
 	return out
 }
@@ -1536,8 +1564,25 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 		buildOpts.wordTable = wt
 		tableBase += 256
 	}
-	p, err := compilePatternBody(re, tableBase, forceGroupsEngine, buildOpts, &rp)
-	if tl := (*btTooLarge)(nil); re.FindFunc == "" && errors.As(err, &tl) {
+	// A streaming match_func gets its stream exports and no whole-input
+	// export (stream_emit.go); the rest of the entry compiles as before.
+	body := re
+	streamMatch := re.Streaming.On && re.MatchFunc != ""
+	streamFind := re.StreamsFind()
+	if streamMatch {
+		body.MatchFunc = ""
+	}
+	if streamFind {
+		body.FindFunc = ""
+	}
+	p, err := compilePatternBody(body, tableBase, forceGroupsEngine, buildOpts, &rp)
+	if err == nil && p != nil && streamMatch {
+		err = p.addStreamMatch(re, rp, buildOpts.report())
+	}
+	if err == nil && p != nil && streamFind {
+		err = p.addStreamFind(re, rp, buildOpts.report())
+	}
+	if tl := (*btTooLarge)(nil); body.FindFunc == "" && errors.As(err, &tl) {
 		tl.asGroupsSearch()
 	}
 	if err == nil && p != nil && wt != nil && wt.used {
@@ -1552,8 +1597,10 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 		switch {
 		case err != nil:
 			rep.Reason("failed — " + err.Error())
-		case re.MatchFunc != "" || re.FindFunc != "" || re.GroupsFunc != "":
+		case body.MatchFunc != "" || body.FindFunc != "" || body.GroupsFunc != "":
 			rep.Reason("specialised body — no general engine (literal-chain family)")
+		case streamMatch || streamFind:
+			rep.Reason("streaming only — no whole-input export")
 		default:
 			rep.Reason("none — set member only, or declares no *_func")
 		}
@@ -1574,7 +1621,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	buildOpts.report().outputs(p.outGroups(), hasBatchHint(re.Hints))
 	p.report, p.reportIdx = buildOpts.report(), buildOpts.report().openIndex()
 	if rep := buildOpts.report(); rep != nil && rep.cur != nil && rep.cur.Find == "" &&
-		(re.FindFunc != "" || re.GroupsFunc != "") {
+		(body.FindFunc != "" || body.GroupsFunc != "") {
 		// Every find the classifier, the Backtracking find and the literal
 		// alternation do not name is a literal-chain body.
 		rep.findKind(findKindSpecialised, "a literal-chain body: one pass over the literal's hits")
@@ -3408,11 +3455,32 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		typeSection = append(typeSection, 0x60, 0x01, 0x7F, 0x01, 0x7F)
 		numTypes++
 	}
+	// ()→i32 — a stream resource's constructor (component_stream.go).
+	streamCtorTypeIdx := -1
+	if anyStreamAdapter(adapters) {
+		streamCtorTypeIdx = numTypes
+		typeSection = append(typeSection, 0x60, 0x00, 0x01, 0x7F)
+		numTypes++
+	}
 	setterTypeIdx := -1
 	if searchSetterIdx >= 0 {
 		setterTypeIdx = numTypes
 		typeSection = append(typeSection, 0x60, 0x01, 0x7F, 0x00) // (i32)→()
 		numTypes++
+	}
+	// The stream types, declared only when a stream needs them.
+	st := streamTypesFor(patterns)
+	streamPushTypeIdx, streamI32TypeIdx, streamNextTypeIdx := -1, -1, -1
+	if st.oneShotPush {
+		streamPushTypeIdx = numTypes
+		typeSection = append(typeSection, 0x60, 0x04, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7E) // (i32×4)→i64
+		numTypes++
+	}
+	if st.find {
+		streamI32TypeIdx, streamNextTypeIdx = numTypes, numTypes+1
+		typeSection = append(typeSection, 0x60, 0x01, 0x7F, 0x01, 0x7F, // (i32)→i32
+			0x60, 0x06, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7F) // (i32×6)→i32
+		numTypes += 2
 	}
 	typeSection[0] = byte(numTypes)
 	out = appendSection(out, 1, typeSection)
@@ -3470,22 +3538,38 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		slotCapture:           0x02, // (i32,i32,i32)→i32
 		slotGroupsWrapper:     0x02,
 		// A fallback has its fast body's signature.
-		slotMatchFallback:     0x00,
-		slotFindFallback:      0x01,
-		slotCaptureFallback:   0x02,
-		slotBatchFind:         0x04, // (i32×5)→i32
-		slotBatchGroups:       0x04,
-		slotFindWrapper:       0x03,
-		slotGroupsFromWrapper: byte(groupsFromTypeIdx), // (i32×4)→i32
-		slotSAFwd:             0x00,
-		slotSARev:             0x00,
-		slotSAGlue:            0x01,
-		slotSADispatch:        0x01,
-		slotSARevCtx:          0x02,
-		slotSABT:              0x01,
-		slotSABTFallback:      0x01,
-		slotFindFallbackMemo:  0x01,
-		slotSABTFallbackMemo:  0x01,
+		slotMatchFallback:         0x00,
+		slotFindFallback:          0x01,
+		slotCaptureFallback:       0x02,
+		slotBatchFind:             0x04, // (i32×5)→i32
+		slotBatchGroups:           0x04,
+		slotFindWrapper:           0x03,
+		slotGroupsFromWrapper:     byte(groupsFromTypeIdx), // (i32×4)→i32
+		slotSAFwd:                 0x00,
+		slotSARev:                 0x00,
+		slotSAGlue:                0x01,
+		slotSADispatch:            0x01,
+		slotSARevCtx:              0x02,
+		slotSABT:                  0x01,
+		slotSABTFallback:          0x01,
+		slotFindFallbackMemo:      0x01,
+		slotSABTFallbackMemo:      0x01,
+		slotStreamMatchOpen:       0x00, // (a, a_size)→i32
+		slotStreamMatchPush:       byte(streamPushTypeIdx),
+		slotStreamMatchFinish:     0x01, // (a, out)→i64
+		slotStreamMatchRebase:     0x00, // (a, y)→i32
+		slotStreamFindOpen:        0x00,
+		slotStreamFindDiscardable: byte(streamI32TypeIdx),
+		slotStreamFindPush:        0x02, // (a, dropped, written)→i32
+		slotStreamFindNext:        byte(streamNextTypeIdx),
+		slotStreamFindFinish:      byte(streamI32TypeIdx),
+		slotStreamFindRebase:      0x00,
+		slotStreamSubOpen:         0x00,
+		slotStreamSubDiscardable:  byte(streamI32TypeIdx),
+		slotStreamSubPush:         0x02,
+		slotStreamSubNext:         byte(streamNextTypeIdx),
+		slotStreamSubFinish:       byte(streamI32TypeIdx),
+		slotStreamSubRebase:       0x02, // (a, y, apply)→i32
 	}
 	var fs []byte
 	// `total` counts every function index INCLUDING the imported builtins; the
@@ -3513,6 +3597,8 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 				fs = append(fs, byte(nextTypeIdx)) // (rep) → retptr
 			case adapterPatDtor:
 				fs = append(fs, byte(postTypeIdx)) // (rep) → ()
+			case adapterStreamCtor, adapterStreamPush, adapterStreamNext, adapterStreamFinish, adapterStreamRebase, adapterStreamDtor:
+				fs = append(fs, byte([]int{streamCtorTypeIdx, 0x02, nextTypeIdx, 0x00, postTypeIdx}[a.kind.streamType()]))
 			default:
 				fs = append(fs, 0x02) // (i32,i32,i32)→i32 — find and groups alike
 			}
@@ -3591,6 +3677,8 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		if p.batchGroupsExport != "" {
 			numExports++
 		}
+		names, _ := p.streamExports()
+		numExports += len(names)
 	}
 	if opts.Component {
 		// cabi_realloc, plus one canonical name and one cabi_post_ name per
@@ -3650,6 +3738,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			es = append(es, 0x00)
 			es = utils.AppendULEB128(es, uint32(base+batchGroupsOff))
 		}
+		es = p.appendStreamExports(es, base)
 	}
 	if opts.Component {
 		// The raw exports above are KEPT. They are unreachable from a component
@@ -3777,6 +3866,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			assertGroupsFromWrapperMode(p, anchoredOnly)
 			cs = appendGroupsFromWrapperCodeEntry(cs, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
+		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base)
 	}
 	opts.owners.mark(len(cs), "")
 	if opts.Component {

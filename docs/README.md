@@ -26,6 +26,10 @@
 **Sets**
 - [Pattern sets](sets.md) — multi-pattern composition, YAML schema, output format, frontend selection
 
+**Streams**
+- [Streaming](streaming.md) — `streaming:`: the input pushed in chunks, each match as it is decided; the model, flow control, positions and the keep count, `unbounded_buffer`, errors, memory, costs
+- [Memory model](memory.md) — where memory lives and what is copied in a merged module, a standalone module and a component, for the whole-input API and for streams
+
 **Internals**
 - [Performance](performance.md) — regexped against the `regex` crate and `regex-automata`: averages and per-scenario tables
 - [Engines](engines.md) — DFA, TDFA, Backtracking, engine selection

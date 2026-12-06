@@ -38,7 +38,7 @@ import (
 
 var (
 	pattern  = flag.String("pattern", "", "single pattern")
-	fn       = flag.String("fn", "find", "find|match|groups|batchgroups (single) or find|batch|scan_any|scan_all|match_any|match_all (set)")
+	fn       = flag.String("fn", "find", "find|match|groups|batchgroups (single) or find|batch|scan_any|scan_all|match_any|match_all (set); stream-<capability> for a stream")
 	cfgPath  = flag.String("config", "", "YAML config for a set")
 	setName  = flag.String("set", "", "set name (default: first)")
 	gen      = flag.String("gen", "rep:a", "input generator: segments pre:P, rep:STR, suf:S joined by |, or file:PATH")
@@ -57,6 +57,10 @@ var (
 	dump     = flag.String("dump", "", "write the compiled module to this path")
 
 	noBlock = flag.Bool("noblock", false, "drive without a per-search block (the search global left at 0)")
+
+	streamSet = flag.String("stream", "", "a stream's `streaming:` value for -pattern (default true)")
+	chunk     = flag.Int("chunk", 4096, "a stream's push size")
+	ahead     = flag.Bool("ahead", false, "push a stream until a push takes nothing before stepping")
 
 	suite = flag.Bool("suite", false, "run the row table (rows.go)")
 	only  = flag.String("only", "", "with -suite: run only rows whose name contains this")
@@ -81,6 +85,12 @@ type spec struct {
 	NoBlock  bool
 	// AnchorLiteral is the single pattern's `anchor_literal:`, "" for none.
 	AnchorLiteral string
+	// Stream rows (Fn stream-*, stream.go): the pattern's `streaming:` value
+	// ("" = true), the push size (0 = 4,096), and Ahead — push until a push
+	// takes nothing before stepping.
+	Stream string
+	Chunk  int
+	Ahead  bool
 }
 
 // sizeResult is one input size of a drive.
@@ -138,7 +148,7 @@ func main() {
 		Pattern: *pattern, Config: *cfgPath, Set: *setName, Fn: *fn, Gen: *gen,
 		NoCache: !*cache, Cap: *outCap, MaxDFA: *maxDFA, BT: *forceBT,
 		NGroups: *ngroups, ByteMode: *byteMode, OneCall: !*drive, NoBlock: *noBlock,
-		AnchorLiteral: *anchLit,
+		AnchorLiteral: *anchLit, Stream: *streamSet, Chunk: *chunk, Ahead: *ahead,
 	}
 	for _, s := range strings.Split(*sizes, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(s))
@@ -222,6 +232,9 @@ const tableBase = int64(8 << 20)
 
 // runSpec compiles sp once and drives it at every size on a fresh instance.
 func runSpec(sp spec) ([]sizeResult, string, error) {
+	if isStreamFn(sp.Fn) {
+		return runStreamSpec(sp)
+	}
 	var wasmBytes []byte
 	var top int64
 	var err error

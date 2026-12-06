@@ -8,6 +8,13 @@
 //        echo "..." | secret-scanner -
 //
 // Build: make
+//
+// STABILITY: this host calls the module's RAW exports — their signatures, the
+// scratch descriptor, the gate array, the result tuples — which are regexped's
+// internal ABI (docs/wasm.md). A caller may use them, but nothing guarantees
+// they will not change in a following version. The generated stubs and the
+// Component Model interface are the stable APIs; this example shows what is
+// under them.
 
 use anyhow::{anyhow, Result};
 use wasmtime::{Engine, Instance, Module, Store};

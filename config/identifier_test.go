@@ -384,7 +384,7 @@ func TestValidateExports_HelperCollisions(t *testing.T) {
 		{"c", "url_match", false},
 		// Go declares Span and the error value for every stub.
 		{"go", "Span", true},
-		{"go", "ErrBacktrackOverflow", true},
+		{"go", "ErrOutOfMemory", true},
 		// The out-of-order sentinel, declared beside the other two.
 		{"go", "ErrOutOfOrder", true},
 		{"c", "RX_ERR_OUT_OF_ORDER", true},

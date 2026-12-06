@@ -2,7 +2,11 @@
 
 Regexped generates a pair of C stub files (`.h` and `.c`) that declare and implement
 wrapper functions for compiled WASM regexp modules. No libc or sysroot is required;
-the stubs compile cleanly with `--target=wasm32-wasi -nostdlib -DRX_SET_CACHE=0`.
+the stubs compile and link with `--target=wasm32-wasi -nostdlib -DRX_SET_CACHE=0`
+at every optimisation level. clang turns the stubs' zeroing loops into `memset`
+calls (from `-O2`; a stream's `_open` from `-Os`): with `-mbulk-memory` (recommended)
+they become `memory.fill`; without it, and without libc, the `.c` defines a weak
+`memset` of its own (a byte loop), which a `memset` of yours replaces.
 Two optional features use an allocator when one is present — an overlapping
 set's answer cache ([The overlapping answer cache](#the-overlapping-answer-cache))
 and the per-search notes and memo ([Linear scans on any input](#linear-scans-on-any-input))
@@ -158,19 +162,21 @@ included without conflicts:
 ```c
 #include <stddef.h>   /* size_t, ptrdiff_t -- freestanding-required, no libc */
 
-typedef struct { ptrdiff_t start, end; } rx_match_t;
+typedef struct { size_t start, end; } rx_match_t;
 typedef struct { ptrdiff_t start, end; } rx_group_t;
-typedef struct { int pattern_id; ptrdiff_t start, end; } rx_set_match_t;
+typedef struct { int pattern_id; size_t start, end; } rx_set_match_t;
 ```
 
 `rx_set_match_t` is always emitted alongside the other two, even when the
 config has no `sets:` block — see [Sets](#sets) below.
 
-**The type choices.** `size_t` for lengths, offsets and capacities and ONLY
-those: it means "can hold the size of any object", which a pattern id is not.
-`ptrdiff_t` for positions coming back, because `-1` is the sentinel for "no
-match" / "group absent" and an unsigned type has no room for it — the same
-pairing `read()` uses. `int` for pattern ids and counts, which keeps a negative
+**The type choices.** `size_t` for lengths, offsets, capacities and a match's
+positions: it means "can hold the size of any object", which a pattern id is
+not, and a position is unsigned 32-bit in the module — a signed type on wasm32
+would read one at 2 GiB or past it, which a stream reaches, as negative.
+`ptrdiff_t` for a group's positions, because `-1` is the sentinel for "group
+absent" and an unsigned type has no room for it, and for `match_func`'s answer
+(`-1` or an error code) — the same pairing `read()` uses. `int` for pattern ids and counts, which keeps a negative
 slot free for a future failure and avoids the signed/unsigned warning in
 `for (int i = 0; i < n; i++)`. And `const char *` for input, not
 `const unsigned char *`: callers hold `char *` (argv, literals, read buffers),
@@ -221,7 +227,7 @@ void <func>_free(rx_<func>_iter_t *iter);
 
 Scans for non-overlapping matches at or after `offset`. The whole input stays visible to the engine — `offset` bounds where the search starts, it does not truncate the left context a leading `\b`, `\B` or `(?m:^)` is judged against. Positions are absolute.
 
-`_next` returns `1` when it wrote a match, `0` when the scan is finished, and `RX_ERR_BT_OVERFLOW` when the engine gave up and what remains is unknown.
+`_next` returns `1` when it wrote a match, `0` when the scan is finished, and `RX_ERR_OUT_OF_MEMORY` when the engine gave up and what remains is unknown.
 
 ```c
 rx_find_token_iter_t iter;
@@ -232,7 +238,7 @@ int status;
 while ((status = find_token_next(&iter, &match)) == 1) {
     /* use match.start, match.end */
 }
-if (status == RX_ERR_BT_OVERFLOW) {
+if (status == RX_ERR_OUT_OF_MEMORY) {
     /* the result is unknown, not "no more matches" */
 }
 find_token_free(&iter);
@@ -240,7 +246,7 @@ find_token_free(&iter);
 
 The iterator owns the advance past a zero-length match and Go's `FindAllIndex` rule — an empty match beginning exactly where the previous reported match ended is not reported. Both used to be your job, copied from this document.
 
-**`_free` is MANDATORY under `component`, and under `wasm_format: module` for any pattern whose iterator keeps search notes or a Backtracking memo** (see "Notes" below); for every other module pattern it is a no-op. Under `component` the scan lives inside the regexp component behind a resource handle, and abandoning an iterator strands the input copy and the scan state for the life of the process; under `module` the notes and the memo are `calloc`ed by `_next` and only `_free` releases them. Call it on every exit path — each `break`, `return` and `goto` out of the loop, not only the last one. Writing it unconditionally is what lets the same source compile against either format.
+**`_free` is MANDATORY for every iterator**, in both formats. Under `wasm_format: module` it frees the search notes or Backtracking memo an iterator was given (see "Notes" below) and, when the config sets [`max_memory`](cli.md#max_memory--a-cap-on-the-modules-memory), gives the iterator's bytes back to the count the stub keeps — an iterator never freed keeps them counted, and later searches answer `RX_ERR_OUT_OF_MEMORY` although the memory is free. For a pattern with nothing to give back it does nothing, and is called all the same. Under `component` the scan lives inside the regexp component behind a resource handle, and abandoning an iterator strands the input copy and the scan state for the life of the process; under `module` the notes and the memo are `calloc`ed by `_next` and only `_free` releases them. Call it on every exit path — each `break`, `return` and `goto` out of the loop, not only the last one. Writing it unconditionally is what lets the same source compile against either format.
 
 **`_init` only writes the struct, and `_free` needs a struct `_init` has written.** So the contract is the usual one for a C resource: `_init` before `_next` or `_free`, and `_free` before initialising the same iterator again — `_init` does not look at what the struct held, so an iterator initialised again without `_free` leaks under `component`, and under `module` too for a pattern that keeps notes or a memo. A second `_free` does nothing; a `_free` on a struct that never went through `_init` is not allowed. The iterator may be an uninitialised local: nothing reads it before `_init` writes it.
 
@@ -269,7 +275,7 @@ void <func>_free(rx_<func>_iter_t *iter);
 |---|---|
 | `1` | a match was written |
 | `0` | the scan is finished |
-| `RX_ERR_BT_OVERFLOW` | the engine gave up; what remains is **unknown** |
+| `RX_ERR_OUT_OF_MEMORY` | the engine gave up; what remains is **unknown** |
 
 The status is the return value rather than something written into `out_groups`, so `0` stays unambiguously "finished".
 
@@ -289,13 +295,13 @@ while ((status = parse_url_next(&iter, groups)) == 1) {
         /* host matched: input[host.start .. host.end] */
     }
 }
-if (status == RX_ERR_BT_OVERFLOW) {
+if (status == RX_ERR_OUT_OF_MEMORY) {
     /* the result is unknown, not "no more matches" */
 }
 parse_url_free(&iter);
 ```
 
-`_free` carries the same obligations it does for `find`: mandatory for a component and for a module pattern whose iterator keeps search notes, a no-op otherwise, and called before initialising the same iterator again.
+`_free` carries the same obligations it does for `find`: mandatory for every iterator, and called before initialising the same iterator again.
 
 ---
 
@@ -323,8 +329,8 @@ These names follow **your** config's casing, not C's SCREAMING convention, becau
 
 | Config field | Generated function | Returns |
 |---|---|---|
-| `match_func` | `ptrdiff_t <func>(input, len)` | end position `>=0`, `-1`, or `RX_ERR_BT_OVERFLOW` |
-| `find_func` | `<func>_init` + `<func>_next(iter, &match)` | `1` wrote a match, `0` finished, `RX_ERR_BT_OVERFLOW` unknown |
+| `match_func` | `ptrdiff_t <func>(input, len)` | end position `>=0`, `-1`, or `RX_ERR_OUT_OF_MEMORY` |
+| `find_func` | `<func>_init` + `<func>_next(iter, &match)` | `1` wrote a match, `0` finished, `RX_ERR_OUT_OF_MEMORY` unknown |
 | `groups_func` | `<func>_init` + `<func>_next(iter, groups)` | same three-way status |
 
 `named_groups_func` is **retired** for every language; C reaches named groups through the index constants above.
@@ -343,14 +349,14 @@ When the config has a `sets:` block, the generator also emits, per set (see
 #define <SET>_ID_SPACE      12   /* largest reportable pattern id + 1 */
 
 /* anchored: the pattern must match the WHOLE input */
-int <match_any>(const char *in, size_t len);                /* id, -1, or RX_ERR_BT_OVERFLOW */
+int <match_any>(const char *in, size_t len);                /* id, -1, or RX_ERR_OUT_OF_MEMORY */
 int <match_all>(const char *in, size_t len,
-                int patterns[static <SET>_PATTERN_COUNT]);  /* count, or RX_ERR_BT_OVERFLOW  */
+                int patterns[static <SET>_PATTERN_COUNT]);  /* count, or RX_ERR_OUT_OF_MEMORY  */
 
 /* non-anchored: each takes an offset bounding the search */
-int <scan_any>(const char *in, size_t len, size_t offset);  /* id, -1, or RX_ERR_BT_OVERFLOW */
+int <scan_any>(const char *in, size_t len, size_t offset);  /* id, -1, or RX_ERR_OUT_OF_MEMORY */
 int <scan_all>(const char *in, size_t len, size_t offset,
-               int patterns[static <SET>_PATTERN_COUNT]);   /* count, or RX_ERR_BT_OVERFLOW  */
+               int patterns[static <SET>_PATTERN_COUNT]);   /* count, or RX_ERR_OUT_OF_MEMORY  */
 
 /* find: a caller-owned scanner struct — reentrant, header-only. It holds the
    INPUT as well as the position; you pass the buffer per call. */
@@ -384,7 +390,7 @@ rx_<set>_scanner_t s;
 if (<find>_init(&s, input, len, 0) != 0) { /* RX_ERR_* */ }
 for (int n; (n = <find>(&s, buf, <SET>_PATTERN_COUNT)) > 0; )
     for (int i = 0; i < n; i++)
-        printf("%d %td..%td\n", buf[i].pattern_id, buf[i].start, buf[i].end);
+        printf("%d %zu..%zu\n", buf[i].pattern_id, buf[i].start, buf[i].end);
 <find>_free(&s);
 ```
 
@@ -399,11 +405,12 @@ receives a ready-made list of ids rather than scanning a bitmask, and the scanne
 holds a handle to a scan living inside the regexp component. See
 [component.md](component.md#sets).
 
-**`<find>_free` is mandatory in the component format, and here it depends.** On
-an `overlapping: true` set built with a sysroot the scanner OWNS a heap region
-and abandoning one leaks it; otherwise this scanner is caller-owned, by value,
-and holds only a borrowed input pointer and the gate array inline, so abandoning
-it leaks nothing. Call it either way. Under `wasm_format:
+**`<find>_free` is mandatory**, in both formats. On an `overlapping: true` set
+built with a sysroot the scanner OWNS a heap region and abandoning one leaks it,
+and with `max_memory` set every scanner's bytes stay on the stub's count until
+`_free` gives them back; otherwise this scanner is caller-owned, by value, and
+holds only a borrowed input pointer and the gate array inline. Call it either
+way. Under `wasm_format:
 component` the scan's state lives inside the regexp component behind a handle,
 and dropping that handle is what releases it — so the call is required there.
 It is emitted in both formats, and calling it costs nothing here, so the same
@@ -476,6 +483,51 @@ direct call inside one module with no boundary to amortise. There is no
 `find_batch` function and no batch scanner type; `find` is the whole positional
 surface.
 
+## Streams
+
+An entry with [`streaming:`](streaming.md) gets a caller-owned stream struct
+per streamable export instead of the whole-input functions — the same header in
+a module build and a component build:
+
+```c
+typedef struct { /* private */ } rx_error_lines_stream_t;   /* find_func; also a set's find */
+int  error_lines_open(rx_error_lines_stream_t *s);
+int  error_lines_push(rx_error_lines_stream_t *s, const unsigned char *buf, size_t len);
+int  error_lines_step(rx_error_lines_stream_t *s, rx_match_t *m);
+int  error_lines_finish(rx_error_lines_stream_t *s);
+int  error_lines_rebase(rx_error_lines_stream_t *s, size_t y);
+void error_lines_close(rx_error_lines_stream_t *s);           /* MANDATORY */
+size_t error_lines_input_min(void);
+size_t error_lines_notes_max(void);
+int  error_lines_set_input(rx_error_lines_stream_t *s, unsigned char *buf, size_t bytes);
+int  error_lines_set_notes(rx_error_lines_stream_t *s, unsigned char *buf, size_t bytes);
+```
+
+`_step` returns `RX_STEP_MATCH` (the match in `*m`; a set's `find` fills an
+`rx_set_match_t`, and `scan_*` / `match_*` streams an `int *id`),
+`RX_STEP_NEED_INPUT` (a find stream's keep count in `m->start`), `RX_STEP_DONE`,
+or a negative error. `_push` returns the bytes taken — fewer than `len` when
+the input buffer is at `max_input_buffer`: step, then push the rest —
+`RX_PUSH_COMPLETE` (test it BEFORE the error test: it is negative and not an
+error), or an error. The stream errors are `RX_ERR_OUT_OF_MEMORY`,
+`RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`,
+`RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`.
+
+A find stream's input buffer and notes come from `malloc` / `realloc` /
+`free` where libc is there (`RX_STREAM_ALLOC`, detected like `RX_SET_CACHE`
+and switched off with it). Without it, hand the stream the caller's buffers
+before the first push: `_set_input` with at least `_input_min()` bytes — it
+never grows, so it is also the stream's limit; a smaller one is refused with
+`RX_ERR_RANGE` — and `_set_notes` with `_notes_max()` bytes, any contents (0
+for a pattern with no notes). In a component build both are accepted and
+unused: the component holds the stream's memory.
+
+A find stream's `_push` copies the chunk into the input buffer, and from time
+to time moves the bytes it keeps to the buffer's start. With libc it does so
+with libc's `memcpy` / `memmove` (no `<string.h>` is needed). Without libc, build with `-mbulk-memory`: the copies
+are then `memory.copy`, 15-20% faster per push than the byte loop a build
+without it gets (a find stream's whole drive, 64 B to 64 KB chunks).
+
 ## Notes
 
 - Every iterator and every output array is **caller-owned**, so two scans can be
@@ -507,8 +559,8 @@ The iterator of a pattern that can do this gains two opaque members — a 128-by
 every call, and, when the module reports that the scan has started re-reading,
 `calloc`s its notes (`(len + 1) × ⌈R / 8⌉` bytes, one bit per position for each of the R states the pattern notes), which the module uses to
 stop at ground it has already covered (see [wasm.md](wasm.md), "The search
-block"). **`<func>_free` is then REQUIRED under `wasm_format: module` too**: it
-frees the notes. A failed `calloc` makes `_next` return `RX_ERR_BT_OVERFLOW`.
+block"). `<func>_free` frees the notes. A failed `calloc`, or notes that would
+pass `max_memory`, makes `_next` return `RX_ERR_OUT_OF_MEMORY`.
 A Backtracking pattern's iterator carries the same block and a `btmemo`
 pointer: its work budget then lasts the whole scan rather than one call, and once
 it runs out every later call goes straight to the fallback body, with a memo —
@@ -555,25 +607,25 @@ every build — a no-op returning 0 where nothing is needed, including every
 `wasm_format: component` build — so the same source compiles against any
 pattern and either format.
 
-## Backtracking stack overflow
+## Out of memory
 
-A pattern compiled to the Backtracking engine hands any call its ordinary body cannot finish — too much backtracking, or an input past its compile-time frame stack or memo — to a fallback body that sizes that memory from the input. Only when the memory cannot be had (linear memory cannot grow any further: WASM32's 4 GiB, or a lower limit the host set) does the engine give up. It then cannot say whether the input matches, so the WASM returns a distinct `-2` sentinel rather than "no match".
+A search sometimes needs memory that grows with the input: a Backtracking pattern's frame stack and memo, a search's notes, a set's answer cache. When that memory cannot be had — the allocator fails, or linear memory cannot grow any further (WASM32's 4 GiB, the config's `max_memory`, or a lower limit the host set) — the search stops unfinished. It then cannot say whether the input matches, so it answers a distinct `-2` sentinel rather than "no match". The error is named after what happened, out of memory, and not after the engine that was running. In a merged build the stub answers it too when a buffer it would allocate for a search — notes, a memo, a search block — would pass `max_memory`: it counts what its iterators hold (see [cli.md](cli.md#max_memory--a-cap-on-the-modules-memory), "What it counts"); an iterator whose own buffers do not fit answers it at its first step.
 
 C has no unwinding, so the sentinel is returned to the caller instead. The header defines it:
 
 ```c
-#define RX_ERR_BT_OVERFLOW (-2)
+#define RX_ERR_OUT_OF_MEMORY (-2)
 ```
 
-| Function shape | Value on overflow |
+| Function shape | Value on out of memory |
 |---|---|
-| anchored match (`ptrdiff_t`) | `RX_ERR_BT_OVERFLOW` |
-| `<func>_next` (find and groups) | `RX_ERR_BT_OVERFLOW` as the return status |
-| set `_any` / `_all` (`int`) | `RX_ERR_BT_OVERFLOW` |
+| anchored match (`ptrdiff_t`) | `RX_ERR_OUT_OF_MEMORY` |
+| `<func>_next` (find and groups) | `RX_ERR_OUT_OF_MEMORY` as the return status |
+| set `_any` / `_all` (`int`) | `RX_ERR_OUT_OF_MEMORY` |
 
-Check for it wherever you currently check for `-1`: a plain `< 0` test silently treats overflow as "no match", which is the exact failure the sentinel exists to prevent. The iterators make that harder to get wrong — a `while (… == 1)` loop leaves the failing status in the variable for you to test afterwards.
+Check for it wherever you currently check for `-1`: a plain `< 0` test silently treats out of memory as "no match", which is the exact failure the sentinel exists to prevent. The iterators make that harder to get wrong — a `while (… == 1)` loop leaves the failing status in the variable for you to test afterwards.
 
-This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough to pass the budget. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
+This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough that the memory it needs cannot be had. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
 
 ## The overlapping answer cache
 
@@ -662,7 +714,7 @@ over with `<find>_set_cache` is whole from the start.
 An `overlapping: true` set's `find` reads a caller-owned region — the answer
 cache — and returns a distinct **`-4`** when its header contradicts itself: a
 stride below 1, or a layout that is not one a sweep would have written. Like the
-backtracking sentinel it means UNKNOWN, not finished: the drive stopped without
+out-of-memory sentinel it means UNKNOWN, not finished: the drive stopped without
 knowing what remained.
 
 The generated code cannot produce it. `init` sizes the region and writes the

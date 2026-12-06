@@ -16,7 +16,7 @@ import (
 )
 
 var updateFixture = flag.Bool("update-component-core", false,
-	"regenerate component/testdata/component_core/expected.wasm")
+	"regenerate component/testdata/component_core/expected.wasm and component_stream_core/expected.wasm")
 
 // The CORE module is pinned, not the wrapped component: the component's bytes
 // are produced by whichever wasm-tools is installed, so pinning them would make
@@ -32,7 +32,14 @@ var updateFixture = flag.Bool("update-component-core", false,
 // building it needs the WIT-derived export names, and generate/ already imports
 // compile/, so compile/ cannot import generate/.
 func TestComponentCoreByteIdentical(t *testing.T) {
-	dir := filepath.Join("testdata", "component_core")
+	// component_core: every non-streaming shape; component_stream_core: the
+	// stream resources (component_stream.go).
+	for _, name := range []string{"component_core", "component_stream_core"} {
+		t.Run(name, func(t *testing.T) { testComponentCoreFixture(t, filepath.Join("testdata", name)) })
+	}
+}
+
+func testComponentCoreFixture(t *testing.T, dir string) {
 	raw, err := os.ReadFile(filepath.Join(dir, "patterns.yaml"))
 	if err != nil {
 		t.Fatal(err)

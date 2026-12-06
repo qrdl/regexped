@@ -217,6 +217,29 @@ func TestCustomSection(t *testing.T) {
 	}
 }
 
+// TestSection finds a section by id past sections of other ids, and reads
+// anything malformed as absent.
+func TestSection(t *testing.T) {
+	head := []byte("\x00asm\x01\x00\x00\x00")
+	mod := append(append([]byte{}, head...), 1, 1, 0, 5, 3, 1, 0, 2)
+	if got, ok := Section(mod, 5); !ok || string(got) != "\x01\x00\x02" {
+		t.Errorf("Section = %v, %v", got, ok)
+	}
+	for _, c := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"absent", append(append([]byte{}, head...), 1, 1, 0)},
+		{"not wasm", []byte("mock")},
+		{"section past the end", append(append([]byte{}, head...), 5, 9, 1)},
+		{"bad size", append(append([]byte{}, head...), 5, 0x80)},
+	} {
+		if got, ok := Section(c.raw, 5); ok {
+			t.Errorf("%s: Section = %v, true; want absent", c.name, got)
+		}
+	}
+}
+
 // TestImportsMemory finds a memory imported as module.field past imports of
 // every other kind, and reads anything malformed as no import — which is what
 // lets `merge` refuse a standalone regexp module.

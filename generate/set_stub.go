@@ -31,12 +31,38 @@ func hasSetExports(cfg config.BuildConfig) bool {
 // because _w and _resize were used by every shape.
 func hasSuspendableExports(cfg config.BuildConfig) bool {
 	for _, re := range cfg.Patterns {
-		if re.FindFunc != "" || re.GroupsFunc != "" {
+		if (re.FindFunc != "" && !re.Streaming.On) || re.GroupsFunc != "" {
 			return true
 		}
 	}
 	for _, s := range cfg.Sets {
-		if s.Find != "" {
+		if s.Find != "" && !s.Streaming.On {
+			return true
+		}
+	}
+	return false
+}
+
+// needsRegions reports whether a JS/TS stub keeps regions (_regs): a
+// whole-input iterator's, or a stream's (js_stream.go).
+func needsRegions(cfg config.BuildConfig) bool {
+	return hasSuspendableExports(cfg) || cfg.AnyStreaming()
+}
+
+// usesJSWrite reports whether a JS/TS stub calls _write: a whole-input call
+// or iterator, or a one-shot stream's push (a find stream writes its chunks
+// into its own buffer).
+func usesJSWrite(cfg config.BuildConfig) bool {
+	if hasOneShotExports(cfg) || hasSuspendableExports(cfg) {
+		return true
+	}
+	for _, re := range cfg.Patterns {
+		if re.Streaming.On && re.MatchFunc != "" {
+			return true
+		}
+	}
+	for _, s := range cfg.Sets {
+		if s.Streaming.On && (s.MatchAny != "" || s.MatchAll != "" || s.ScanAny != "" || s.ScanAll != "") {
 			return true
 		}
 	}
@@ -48,12 +74,12 @@ func hasSuspendableExports(cfg config.BuildConfig) bool {
 // instead of reserving. Same emission-gating reason as hasSuspendableExports.
 func hasOneShotExports(cfg config.BuildConfig) bool {
 	for _, re := range cfg.Patterns {
-		if re.MatchFunc != "" {
+		if re.MatchFunc != "" && !re.Streaming.On {
 			return true
 		}
 	}
 	for _, s := range cfg.Sets {
-		if s.MatchAny != "" || s.MatchAll != "" || s.ScanAny != "" || s.ScanAll != "" {
+		if !s.Streaming.On && (s.MatchAny != "" || s.MatchAll != "" || s.ScanAny != "" || s.ScanAll != "") {
 			return true
 		}
 	}
@@ -497,19 +523,24 @@ func namespaced(cfg config.BuildConfig, name string) string {
 // from a user name (`<func>_index`, `<func>_iter_t`), whose uniqueness
 // config.ValidateConfig checks directly.
 // Two entries were removed because no generator emits
-// them: `BacktrackOverflowError` in JS/TS (both throw a plain Error) and
+// them: an out-of-memory error class in JS/TS (both throw a plain Error) and
 // `SetMatch` in JS (a TS-only interface — JS yields a plain object literal).
 // A name listed here that is never emitted is not harmless: config-side
 // validation denies it as a user export name for nothing.
 var sharedSymbols = map[string][]string{
-	"go": {"Span", "ErrBacktrackOverflow", "ErrMalformedCache", "ErrOutOfOrder", "SetMatch",
-		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search"},
+	"go": {"Span", "ErrOutOfMemory", "ErrMalformedCache", "ErrOutOfOrder", "SetMatch",
+		"searchBlock", "searchNotes", "searchBTMemo", "ffi_regexped_search",
+		"rxMemHeld", "rxMemTake", "rxMemGive", "rxMaxMemory", "rxModuleMemory", "rxStreamError"},
 	"ts": {"SetMatch"},
-	"as": {"SetMatch", "RX_ERR_BT_OVERFLOW", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
+	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
-		"RX_ERR_BT_OVERFLOW", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
+		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
 		"REGEXPED_TYPES_DEFINED", "rx_search_set_",
+		// A streaming config's (c_stream.go, cStreamSymbols).
+		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
+		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
 	},
 	// Rust is deliberately absent: `pub mod <import_module>` already isolates
 	// every stub, so the key is a no-op there.

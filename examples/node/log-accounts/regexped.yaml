@@ -1,0 +1,20 @@
+# A STANDALONE module (no output:), loaded by the JavaScript stub.
+wasm_file: accounts.wasm
+stub_file: accounts.js
+# The module memory's maximum: the stream's buffers and the groups search
+# (Backtracking here) take their memory under it.
+max_memory: 64MiB
+
+patterns:
+  # Every "account activated" line, as a STREAM: the log is pushed in chunks
+  # and each line is reported as soon as it is decided. max_input_buffer is
+  # the flow control: a push takes at most what fits in 64 KiB, and the
+  # reader pushes the rest after the next step.
+  - regexp:    '(?m)^\S+ \S+ INFO Account \w+ activated$'
+    find_func: activated_lines
+    streaming: {max_input_buffer: 64KiB}
+
+  # The time and the account of one such line: a whole-input groups search,
+  # run on each line the stream found (groups_func does not stream).
+  - regexp:      '^(?<time>\S+ \S+) INFO Account (?<account>\w+) activated$'
+    groups_func: parse_activation

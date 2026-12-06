@@ -72,6 +72,17 @@ func genCComponentSetParts(cfg config.BuildConfig, wsets []witSet, setsImportMod
 		gateField += cSetBlockFields(blocks)
 
 		hb.WriteString(cSetConstDecls(s.Name, konst, idKonst, n, idN))
+		if s.Streaming.On {
+			// The module header's streams (c_stream.go), over the stream
+			// resources; the preamble is guarded, as in the module header.
+			hb.WriteString(cStreamPreamble())
+			for _, c := range s.Capabilities() {
+				h, _, _ := genCSetStream(setsImportModule, c.Field, c.Name, sizes[c.Name].Stream, nil)
+				hb.WriteString(h)
+				cb.WriteString(genCComponentStream(setsImportModule, c.Field, c.Name, witSetStreamKebab(ws, c.Name), sizes[c.Name].Stream))
+			}
+			continue
+		}
 
 		for _, c := range s.Capabilities() {
 			kebab := witSetKebab(ws, c)
@@ -120,6 +131,16 @@ func witSetKebab(ws witSet, c config.SetCapability) string {
 	panic("generate: capability " + c.Field + " " + c.Name + " has no WIT name — witSets and Capabilities disagree")
 }
 
+// witSetStreamKebab is a streaming set capability's resource name.
+func witSetStreamKebab(ws witSet, name string) string {
+	for _, c := range ws.streams {
+		if c.origin == name {
+			return c.kebab
+		}
+	}
+	panic("generate: stream " + name + " has no WIT name — witSets and Capabilities disagree")
+}
+
 // cComponentImportDecl is one lowered import declaration, for every shape.
 func cComponentImportDecl(module, field, ffi, params string) string {
 	return fmt.Sprintf(`__attribute__((__import_module__("%s"), __import_name__("%s")))
@@ -145,10 +166,10 @@ func cComponentSetAnyBody(module, kebab, name, ffi string, hasOffset bool) strin
 	fmt.Fprintf(&b, sig+` {
     __attribute__((aligned(4))) unsigned char area[12] = {0};
     %[2]s(%[3]s);
-    /* The error arm is UNKNOWN, not "no match": a Backtracking member of this
-       set exhausted its frame budget. Returning -1 here would report a
+    /* The error arm is UNKNOWN, not "no match": the search could not get the
+       memory it needed. Returning -1 here would report a
        confident negative the engine never established. */
-    if (area[0] != 0) return RX_ERR_BT_OVERFLOW;
+    if (area[0] != 0) return RX_ERR_OUT_OF_MEMORY;
     if (area[4] == 0) return -1;
     return (int)rx_cabi_u32(area + 8);
 }
@@ -187,7 +208,7 @@ func cComponentSetAllBody(module, kebab, name, ffi, konst string, hasOffset bool
        the list from the heap for the life of the process. */
     unsigned mark = regexped_cabi_mark();
     %[3]s(%[4]s);
-    if (area[0] != 0) { regexped_cabi_release(mark); return RX_ERR_BT_OVERFLOW; } /* result unknown, not empty */
+    if (area[0] != 0) { regexped_cabi_release(mark); return RX_ERR_OUT_OF_MEMORY; } /* result unknown, not empty */
     const unsigned char *ids = (const unsigned char *)(size_t)rx_cabi_u32(area + 4);
     unsigned int count = rx_cabi_u32(area + 8);
     RX_CABI_EXPECT_OURS(mark, count);
@@ -273,7 +294,7 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
     %[4]s((int)s->scratch[0], area);
     /* Negative would be a count in the module format; here the error is the
        result's discriminant, and WHICH error is the payload beside it -- the
-       error-code enum, 0 = backtrack-overflow, 1 = malformed-cache,
+       error-code enum, 0 = out-of-memory, 1 = malformed-cache,
        2 = out-of-order, one byte. Any of them means UNKNOWN, so the scan ends
        AND says which rather than reporting "no more matches". */
     if (area[0] != 0) {
@@ -282,7 +303,7 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
         regexped_cabi_release(mark);
         return code == 2 ? RX_ERR_OUT_OF_ORDER
              : code == 1 ? RX_ERR_MALFORMED_CACHE
-             : RX_ERR_BT_OVERFLOW;
+             : RX_ERR_OUT_OF_MEMORY;
     }
     const unsigned char *raw = (const unsigned char *)(size_t)rx_cabi_u32(area + 4);
     unsigned int count = rx_cabi_u32(area + 8);
@@ -291,8 +312,8 @@ int %[1]s(%[2]s *s, rx_set_match_t *buf, size_t cap) {
     /* cap >= %[5]s >= count, so every match of this position fits. */
     for (unsigned int i = 0; i < count; i++) {
         buf[i].pattern_id = (int)rx_cabi_u32(raw + %[7]d * i);
-        buf[i].start = (ptrdiff_t)rx_cabi_u32(raw + %[7]d * i + 4);
-        buf[i].end = (ptrdiff_t)rx_cabi_u32(raw + %[7]d * i + 8);
+        buf[i].start = (size_t)rx_cabi_u32(raw + %[7]d * i + 4);
+        buf[i].end = (size_t)rx_cabi_u32(raw + %[7]d * i + 8);
     }
     /* Every tuple in one call shares a start. The component already advanced
        its own position; the struct records the MODULE format's meaning, the

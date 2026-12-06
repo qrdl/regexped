@@ -238,6 +238,31 @@ var rows = []row{
 	{Name: "default/overlap 40 unbounded, no cache", Expect: linear, Why: "the module's default answer cache",
 		spec: spec{Config: "cfg/unb40.yaml", Fn: "find", NoCache: true, Gen: "rep:a|suf:0", Sizes: sz(256, 512, 1024, 2048)}},
 
+	// ---- Streams (stream.go): pushed in chunks, a step after every push,
+	// rebased at every NEED INPUT to the keep count.
+	{Name: `stream/find a\w*z|a unbounded`, Expect: linear, Arms: true, Why: "a read-past kept by notes (unbounded_buffer), asked for and grown as the kept bytes grow",
+		spec: spec{Pattern: `a\w*z|a`, Fn: "stream-find", Stream: "{unbounded_buffer: 64MiB}", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/find a\w*z|a one byte per push`, Expect: linear, Arms: true, Why: "every push one byte: the per-push cost is constant",
+		spec: spec{Pattern: `a\w*z|a`, Fn: "stream-find", Stream: "{unbounded_buffer: 64MiB}", Chunk: 1, Gen: "rep:a", Sizes: sz(4096, 8192, 16384)}},
+	{Name: `stream/find one match over the input, //[^\n]+|/\*(?s:.*?)\*/`, Expect: linear, Why: "the input buffer grows to hold a match as long as the input",
+		spec: spec{Pattern: `//[^\n]+|/\*(?s:.*?)\*/`, Fn: "stream-find", Stream: "{unbounded_buffer: 64MiB}", Gen: "rep:/", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/find .*z|a over 2-byte characters`, Expect: linear, Arms: true, Why: "the same where the modes differ: . is a byte, or a whole character",
+		spec: spec{Pattern: `.*z|a`, Fn: "stream-find", Stream: "{unbounded_buffer: 64MiB}", Gen: "rep:aж", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/find small max_input_buffer`, Expect: linear, Why: "a push takes only part of its chunk: step, push the rest",
+		spec: spec{Pattern: `[a-z]+@[a-z]+\.com`, Fn: "stream-find", Stream: "{max_input_buffer: 64}", Gen: "rep:aa@bb.com ", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/find pushed ahead, buffer at its limit`, Expect: linear, Why: "pushes until one takes nothing, then steps (slow, F17, but linear)",
+		spec: spec{Pattern: `foo[0-9]+`, Fn: "stream-find", Stream: "{max_input_buffer: 4096}", Chunk: 65536, Ahead: true, Gen: "rep:foo1 ", Sizes: sz(65536, 131072, 262144)}},
+	{Name: `stream/match a\w*z`, Expect: linear, Why: "a one-shot stream scans every chunk in place",
+		spec: spec{Pattern: `a\w*z`, Fn: "stream-match", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/set find {a\w*z, a, foo[0-9]+}`, Expect: linear, Why: "a set's find stream over an unbounded read-past member",
+		spec: spec{Config: "cfg/stream_set.yaml", Fn: "stream-find", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/set scan_all`, Expect: linear, Why: "the existence automata",
+		spec: spec{Config: "cfg/stream_set.yaml", Fn: "stream-scan_all", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/set match_all`, Expect: linear, Why: "the anchored automata",
+		spec: spec{Config: "cfg/stream_set.yaml", Fn: "stream-match_all", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `report/stream find past unbounded_buffer`, Expect: report, Why: "more kept bytes than unbounded_buffer: the stream dies with its own error (-15)",
+		spec: spec{Pattern: `a\w*z|a`, Fn: "stream-find", Stream: "{unbounded_buffer: 4KiB}", Gen: "rep:a", Sizes: sz(16384)}},
+
 	// ---- Evidence rows: printed, never judged.
 	{Name: "report/groups_batch anchored ^([a-z]+)=([0-9]+)", Expect: report, Why: "Go reports ONE record here; more is the anchored-resume bug",
 		spec: spec{Pattern: `^([a-z]+)=([0-9]+)`, Fn: "batchgroups", NGroups: 3, Gen: "rep:a=1", Sizes: sz(300)}},
@@ -298,7 +323,7 @@ func runSuite() int {
 		}
 		// The block must never change an answer: drive the first size again
 		// without one and compare every reported position.
-		if nb := r.spec; !nb.NoBlock && res[0].Err == "" {
+		if nb := r.spec; !nb.NoBlock && !isStreamFn(nb.Fn) && res[0].Err == "" {
 			nb.NoBlock = true
 			nb.Sizes = nb.Sizes[:1]
 			if ref, _, err := runSpec(nb); err == nil && ref[0].Err == "" &&

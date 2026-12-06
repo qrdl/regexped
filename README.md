@@ -31,6 +31,7 @@ Supports RE2/Perl (leftmost-first) semantics, over bytes or — in Unicode mode,
 - **Pattern sets** — compile multiple patterns into a single merged DFA and declare which of five questions you need answered (`match_any`/`match_all` anchored, `scan_any`/`scan_all` non-anchored, `find` for positions and extents); one call scans for all patterns simultaneously, and `find` returns `(pattern_id, start, end)` tuples; a packed-pair SIMD probe (≤16 literals with a usable two-column window), bucketed SIMD Teddy (≤64 literals, given ≥2-byte literals and ≥4 distinct first bytes), Aho-Corasick (the rest, under a 512 KB table budget — it wins where first-byte diversity is low), or a density/hint-selected SIMD Shufti prefilter keep per-byte cost near-constant in set size, with a scalar DFA fallback for sets without mandatory literals
 - Stub generation for **Rust**, **Go** (wasip1), **C**, **JavaScript**, **TypeScript**, and **AssemblyScript** — with iterator/generator support (match, find, groups, named groups) — and a **WIT** interface (`stub_type: wit`) for a component, which any language with a WIT binding generator consumes without a regexped stub: Go through componentize-go, JavaScript through the FastEdge JS SDK, a native Rust host through `wasmtime::component::bindgen!`
 - **Core WASM modules and Component Model components** — `wasm_format:` in the config selects either a core WASM module (the default), merged into a host with `regexped merge`, or a **WASM Component Model component** with a generated WIT interface, composed with its consumer by the same `regexped merge`. Single patterns and pattern sets work in both (a set's `hints: [batch-find]` is module-only); the generated Rust and C stubs have the same API in both, so switching formats changes no calling code; other languages bind to the component's WIT — Go with componentize-go ([`fastedge/ua-parser`](examples/fastedge/ua-parser)), JavaScript with the FastEdge JS SDK ([`fastedge/secret-redact`](examples/fastedge/secret-redact))
+- **Streams** — `streaming:` on a pattern or a set reads the input in chunks, pushed one after another, and reports each match as soon as it is decided: a request body, a log, a socket scanned as it arrives, never the whole input in memory. Every capability but `groups_func` streams, in every stub language and both output kinds, with flow control (`max_input_buffer`) and linear time on every input — [streaming.md](docs/streaming.md)
 - Configurable via YAML
 
 ## Capabilities (what you can ask)
@@ -55,6 +56,8 @@ Supports RE2/Perl (leftmost-first) semantics, over bytes or — in Unicode mode,
 
 See [sets.md](docs/sets.md) for the details.
 
+**Any of these but `groups_func` can be a STREAM** (`streaming:` on the entry): the input is pushed in chunks, and the same question is answered as they arrive — see [streaming.md](docs/streaming.md).
+
 ## Performance
 
 Regexped is on average **4–6× faster than Rust's `regex` and `regex-automata`
@@ -68,7 +71,7 @@ Regexped-generated code is built to withstand ReDoS — input crafted to make a 
 
 - **Linear time.** DFA and TDFA read each byte once; a Backtracking search that exhausts its work budget moves to a memoised body that tries each (instruction, position) pair at most once. Iterating `find`/`groups`, and pattern sets, stay linear over the whole scan, not just per call.
 - **Bounded memory.** `max_memory:` caps the module; a search that would need more reports "unknown", never a false "no match". `regexped compile` warns when Backtracking code has no cap.
-- **Sandboxed and tested.** Everything runs inside WebAssembly with every caller buffer size-checked; `make adversary` checks that 79 hostile input shapes stay linear.
+- **Sandboxed and tested.** Everything runs inside WebAssembly with every caller buffer size-checked; `make adversary` checks that 89 hostile input shapes stay linear, streams included.
 
 ## Installation
 
@@ -124,7 +127,9 @@ Examples are available for the following environments: wasmtime, native Rust hos
 
 Languages: Rust, Go, C, JavaScript, TypeScript, AssemblyScript.
 
-Most build a core WASM module. Six build **Component Model components** 🧩: [`wasmtime/rust/secrets`](examples/wasmtime/rust/secrets) and the FastEdge HTTP app [`fastedge/script-detect`](examples/fastedge/script-detect) instead of a module, consumed through a generated Rust stub and composed by `regexped merge`; the FastEdge HTTP app [`fastedge/ua-parser`](examples/fastedge/ua-parser), in Go, through the bindings componentize-go generates from regexped's `.wit`; the FastEdge HTTP app [`fastedge/secret-redact`](examples/fastedge/secret-redact), in JavaScript, through the bindings the FastEdge JS SDK generates and composes itself; [`wasmtime/rust/secret-scanner`](examples/wasmtime/rust/secret-scanner) and [`wasmtime/c/url-parts`](examples/wasmtime/c/url-parts) alongside a module, from the same source — see [component.md](docs/component.md).
+Most build a core WASM module. Seven build **Component Model components** 🧩: [`node/secrets-stream`](examples/node/secrets-stream), [`wasmtime/rust/secrets`](examples/wasmtime/rust/secrets) and the FastEdge HTTP app [`fastedge/script-detect`](examples/fastedge/script-detect) instead of a module, consumed through a generated Rust stub and composed by `regexped merge`; the FastEdge HTTP app [`fastedge/ua-parser`](examples/fastedge/ua-parser), in Go, through the bindings componentize-go generates from regexped's `.wit`; the FastEdge HTTP app [`fastedge/secret-redact`](examples/fastedge/secret-redact), in JavaScript, through the bindings the FastEdge JS SDK generates and composes itself; [`wasmtime/rust/secret-scanner`](examples/wasmtime/rust/secret-scanner) and [`wasmtime/c/url-parts`](examples/wasmtime/c/url-parts) alongside a module, from the same source — see [component.md](docs/component.md).
+
+Four read their input as a **stream**, in chunks: [`wasmtime/rust/stream-errors`](examples/wasmtime/rust/stream-errors) (Rust, a synchronous loop), [`wasmtime/go/csv-stream`](examples/wasmtime/go/csv-stream) (Go, goroutines), [`node/log-accounts`](examples/node/log-accounts) (JavaScript, an async generator) and [`node/secrets-stream`](examples/node/secrets-stream) (async Rust on Node.js, through components).
 
 Two compile their patterns in **Unicode mode**: [`fastedge/script-detect`](examples/fastedge/script-detect), which names the scripts of a text by its letters, narrowed to the European alphabets they fit, and [`browser/homoglyph`](examples/browser/homoglyph), which marks lookalike letters and invisible and text-direction characters as you type.
 

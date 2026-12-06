@@ -12,7 +12,7 @@ max_dfa_states: 1  # forces Backtracking engine for match and find
 # neither how long a value you can scan nor the Go heap: it stops one hostile
 # value from growing the module's memory toward 4 GiB. A search that would
 # need more answers "unknown" instead (is_sqli and the iterators' Err()
-# return ErrBacktrackOverflow), and every other search is unaffected.
+# return ErrOutOfMemory), and every other search is unaffected.
 #
 # 1 MiB is barely above this module's own 960 KiB of tables and reserved
 # stack, so main.go's 64 KiB hostile value runs into it. A real deployment

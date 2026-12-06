@@ -1013,3 +1013,86 @@ func TestComponentResourcesWithSearchBlocks(t *testing.T) {
 		})
 	}
 }
+
+// streamResourceNamesForTest mints a stream resource's canonical names, as
+// generate/'s streamResourceNames does.
+func streamResourceNamesForTest(prefix, name, field string) ComponentPatternResource {
+	k := strings.ReplaceAll(name, "_", "-")
+	r := ComponentPatternResource{Stream: true,
+		Constructor: prefix + "#[constructor]" + k, Push: prefix + "#[method]" + k + ".push",
+		Finish: prefix + "#[method]" + k + ".finish", Dtor: prefix + "#[dtor]" + k,
+		ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + k}
+	if field == "find_func" || field == "find" {
+		r.Next = prefix + "#[method]" + k + ".next"
+	}
+	if field == "find_func" || field == "find" || field == "match_func" {
+		r.Rebase = prefix + "#[method]" + k + ".rebase"
+	}
+	return r
+}
+
+// TestComponentStreamsAssembleAndValidate: every kind of stream resource — a
+// pattern's find (with notes, and under max_input_buffer) and match_func, a
+// set's find and its four one-shot capabilities, beside a whole-input export
+// — assembles into a VALID core module with each resource's exports, and only
+// those: a one-shot stream has no next, and only find and match_func rebase.
+// (tools/fuzz drives them: TestComponentStreams.)
+func TestComponentStreamsAssembleAndValidate(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	unb, err := config.ParseMemorySize("64KiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mib, err := config.ParseMemorySize("64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.BuildConfig{WasmFormat: "component", ImportModule: "t", WitPackage: "t",
+		Patterns: []config.PatternEntry{
+			{Name: "a", Regexp: `a\w*z|a`, FindFunc: "unb_find", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: unb}},
+			{Name: "b", Regexp: `[a-z]+@[a-z]+\.com`, FindFunc: "mail_find", MatchFunc: "mail_match",
+				Streaming: config.StreamingConfig{On: true, MaxInputBuffer: mib, ResultsPerCall: 4}},
+			{Name: "c", Regexp: `foo[0-9]+`, MatchFunc: "plain_match"},
+		},
+		Sets: []config.SetConfig{{Name: "s", Patterns: config.PatternSelector{Names: []string{"b", "c"}},
+			Find: "s_find", ScanAny: "s_any", ScanAll: "s_all", MatchAny: "s_many", MatchAll: "s_mall", Streaming: on}},
+	}
+	const pat, sets = "regexped:t/matcher", "regexped:t/sets"
+	resources := map[string]ComponentPatternResource{
+		"unb_find":   streamResourceNamesForTest(pat, "unb_find", "find_func"),
+		"mail_find":  streamResourceNamesForTest(pat, "mail_find", "find_func"),
+		"mail_match": streamResourceNamesForTest(pat, "mail_match", "match_func"),
+		"s_find":     streamResourceNamesForTest(sets, "s_find", "find"),
+		"s_any":      streamResourceNamesForTest(sets, "s_any", "scan_any"),
+		"s_all":      streamResourceNamesForTest(sets, "s_all", "scan_all"),
+		"s_many":     streamResourceNamesForTest(sets, "s_many", "match_any"),
+		"s_mall":     streamResourceNamesForTest(sets, "s_mall", "match_all"),
+	}
+	names := map[string]string{"plain_match": pat + "#plain-match"}
+	core, _, err := CompileFileComponent(cfg, pat, names, resources, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileFileComponent: %v", err)
+	}
+	validateWASM(t, core)
+	s := string(core)
+	for name, r := range resources {
+		for _, want := range []string{r.Constructor, r.Push, r.Finish, r.Dtor, r.ResourceNew,
+			"cabi_post_" + r.Push, "cabi_post_" + r.Finish} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s: no %q", name, want)
+			}
+		}
+		k := strings.ReplaceAll(name, "_", "-")
+		for _, m := range []struct {
+			method string
+			has    bool
+		}{{".next", r.Next != ""}, {".rebase", r.Rebase != ""}} {
+			if got := strings.Contains(s, "#[method]"+k+m.method); got != m.has {
+				t.Errorf("%s: %s exported %v, want %v", name, m.method, got, m.has)
+			}
+		}
+	}
+	if !strings.Contains(s, pat+"#plain-match") {
+		t.Error("the whole-input match export is missing")
+	}
+}

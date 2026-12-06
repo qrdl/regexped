@@ -16,6 +16,16 @@ and `fastedge/url-guard`. An **HTTP app** answers requests itself and is a
 `fastedge/ua-parser` in Go, built with componentize-go, and
 `fastedge/secret-redact` in JavaScript, built with the FastEdge JS SDK.
 
+Four examples read their input as a **STREAM** — pushed in chunks, each
+match reported as soon as it is decided, never the whole input in memory
+(`streaming:` in the config; see [docs/streaming.md](../docs/streaming.md)):
+`wasmtime/rust/stream-errors` (a synchronous loop), `wasmtime/go/csv-stream`
+(goroutines and channels), `node/log-accounts` (an async generator) and
+`node/secrets-stream` (async Rust on Node.js through components). Each sets
+`max_input_buffer` and pushes the rest of a chunk a push did not take; the
+three that print matched text keep only the bytes the stream's keep count
+names, rebase the stream there, and stop past a limit on them.
+
 Two examples have patterns that compile in **Unicode mode** — script classes
 such as `\p{Latin}` and letters such as `ä`, matched a whole character at a
 time and case-folded across Unicode: `fastedge/script-detect` and
@@ -27,7 +37,9 @@ time and case-folded across Unicode: `fastedge/script-detect` and
 | Credential detection | wasmtime | Rust | individual | **component 🧩** (wasip2) | [wasmtime/rust/secrets](wasmtime/rust/secrets) |
 | Multi-pattern secret scanning (native host) 🧩 | native Rust + wasmtime crate | Rust | set | **module AND component**[^native] | [wasmtime/rust/secret-scanner](wasmtime/rust/secret-scanner) |
 | URL parsing into components | wasmtime | C | individual | **module (wasip1) + component 🧩 (wasip1, wasip2)** | [wasmtime/c/url-parts](wasmtime/c/url-parts) |
+| Error lines of a log, read as a stream (sync) | wasmtime | Rust | individual, **stream** | module (wasip1) | [wasmtime/rust/stream-errors](wasmtime/rust/stream-errors) |
 | CSV parsing and validation | wasmtime | Go | individual | module (wasip1) | [wasmtime/go/csv](wasmtime/go/csv) |
+| CSV parsing, read as a stream (goroutines) | wasmtime | Go | individual, **stream** | module (wasip1) | [wasmtime/go/csv-stream](wasmtime/go/csv-stream) |
 | SQL injection detection | wasmtime | Go | individual | module (wasip1) | [wasmtime/go/sql-injection](wasmtime/go/sql-injection) |
 | Multi-pattern secret scanning | wasmtime | Go | set | module (wasip1) | [wasmtime/go/secret-scanner](wasmtime/go/secret-scanner) |
 | Email, URL, XSS validation | FastEdge CDN app (proxy-wasm) | Rust | individual | module (wasip1) | [fastedge/validate](fastedge/validate) |
@@ -39,6 +51,8 @@ time and case-folded across Unicode: `fastedge/script-detect` and
 | Homoglyph and hidden-character detection | Browser | JavaScript | set, **Unicode** | module | [browser/homoglyph](browser/homoglyph) |
 | Domain extraction from URLs | Node.js | TypeScript | individual | module | [node/domain-extract](node/domain-extract) |
 | SQL statement validation | Node.js | TypeScript | set | module | [node/sql-validator](node/sql-validator) |
+| Account activations in a log, read as a stream | Node.js | JavaScript | individual, **stream** | module | [node/log-accounts](node/log-accounts) |
+| Secret scanning of stdin as a stream (async, `futures`) | Node.js (jco) | Rust | set, **stream** | **component 🧩** (wasip2) | [node/secrets-stream](node/secrets-stream) |
 | Credential scanner edge API | Cloudflare Workers | JavaScript | individual | module | [workers](workers) |
 | Email extraction with captures | wasmtime | AssemblyScript | individual | module (wasip1) | [wasmtime/as/find-email](wasmtime/as/find-email) |
 | Injection scanner | wasmtime | AssemblyScript | 2 sets | module (wasip1) | [wasmtime/as/inject-scanner](wasmtime/as/inject-scanner) |

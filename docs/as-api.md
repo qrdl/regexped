@@ -59,7 +59,7 @@ export function <func>(input: ArrayBuffer): i32
 
 Tries to match the pattern at position 0 of `input`. Returns the **end position**
 (`>= 0`) if the full input matches from the start, `-1` if no match, or
-`RX_ERR_BT_OVERFLOW` (`-2`) when a Backtracking pattern ran out of memory and
+`RX_ERR_OUT_OF_MEMORY` (`-2`) when a Backtracking pattern ran out of memory and
 the answer is unknown.
 
 ```ts
@@ -80,7 +80,8 @@ if (end >= 0) {
 
 ```ts
 export class <func>_iter {
-  next(): i64;   // packed (start << 32 | end); -1 finished; RX_ERR_BT_OVERFLOW unknown
+  next(): i64;   // packed (start << 32 | end); -1 finished; RX_ERR_OUT_OF_MEMORY unknown
+  free(): void;  // MANDATORY once you are done with the iterator
 }
 export function <func>(input: ArrayBuffer, offset: u32): <func>_iter
 ```
@@ -96,10 +97,26 @@ while (packed >= 0) {
   // use input[start .. end]
   packed = iter.next();
 }
-if (packed == i64(RX_ERR_BT_OVERFLOW)) {
+iter.free();   // mandatory, on every exit path
+if (packed == i64(RX_ERR_OUT_OF_MEMORY)) {
   // the result is unknown, not "no more matches"
 }
 ```
+
+**`free()` is MANDATORY for every iterator** — `find_func`, `groups_func` and a
+set's `find` — on every exit path, a loop left early included. Every buffer an
+iterator hands the module (its search block, its slots, its notes, a memo, a
+set's gate array, tuple buffer and answer cache) is EXPLICIT memory, taken with
+`heap.alloc` at its first `next()` and given back only by `free()`: the garbage
+collector does not free it. An iterator never freed keeps its memory for good
+and, when the config sets
+[`max_memory`](cli.md#max_memory--a-cap-on-the-modules-memory), keeps its bytes
+on the count the stub keeps, so later searches answer out of memory although
+the memory is free. A second `free()` does nothing, and `next()` after it
+answers "finished". Under `--runtime stub` the runtime's `heap.free` gives back
+only the most recently allocated block, so there the memory of an iterator
+freed out of order comes back only when the blocks above it are freed; the
+count is given back either way.
 
 The iterator owns the advance past a zero-length match and Go's `FindAllIndex` rule — an empty match beginning exactly where the previous reported match ended is not reported. Both used to be your job, copied from this document.
 
@@ -112,6 +129,7 @@ Nothing is allocated per match: `next()` returns a number, not an object. Assemb
 ```ts
 export class <func>_iter {
   next(): u32;   // slot pointer; 0 finished; RX_ITER_ERROR unknown
+  free(): void;  // MANDATORY once you are done with the iterator
 }
 export function <func>(input: ArrayBuffer, offset: u32): <func>_iter
 export function <func>_capture(input: ArrayBuffer, slots: u32, groupNum: i32): string | null
@@ -120,7 +138,7 @@ export const <FUNC_UPPER>_GROUPS: i32
 
 `next()` returns a pointer to **this iterator's** slot buffer. Slot layout is `[g0_start, g0_end, g1_start, g1_end, …]` as `i32`, absolute offsets; group 0 is the whole match, and a group that did not participate has `start == -1`.
 
-The pointer is valid only until the next `next()` call — the buffer is reused.
+The pointer is valid only until the next `next()` call — the buffer is reused — and until `free()`.
 
 ```ts
 const iter = parse_url(input, 0);
@@ -130,12 +148,14 @@ while (slots != 0 && slots != RX_ITER_ERROR) {
   if (host != null) { /* decoded text */ }
   slots = iter.next();
 }
+iter.free();   // mandatory, as for every iterator
 if (slots == RX_ITER_ERROR) {
   // the result is unknown, not "no more matches"
 }
 ```
 
-The buffer lives **inside the iterator**. It used to be module-level, which was not re-entrant: two interleaved scans clobbered each other, and the returned pointer was silently invalidated by the next call.
+The buffer belongs to **the iterator**: explicit memory it takes at its first
+`next()` and gives back in `free()`. It used to be module-level, which was not re-entrant: two interleaved scans clobbered each other, and the returned pointer was silently invalidated by the next call.
 
 ---
 
@@ -171,16 +191,16 @@ export const <SET>_ID_SPACE: i32 = 12;
 class SetMatch { constructor(public patternId: i32, public start: u32, public end: u32) {} }
 
 // anchored: the pattern must match the WHOLE input
-export function <match_any>(input: ArrayBuffer): i32              // id, -1, or RX_ERR_BT_OVERFLOW
+export function <match_any>(input: ArrayBuffer): i32              // id, -1, or RX_ERR_OUT_OF_MEMORY
 export function <match_all>(input: ArrayBuffer): Array<i32> | null   // null = unknown
 
 // non-anchored: each takes an offset bounding the search
-export function <scan_any>(input: ArrayBuffer, offset: u32): i32  // id, -1, or RX_ERR_BT_OVERFLOW; NO position
+export function <scan_any>(input: ArrayBuffer, offset: u32): i32  // id, -1, or RX_ERR_OUT_OF_MEMORY; NO position
 export function <scan_all>(input: ArrayBuffer, offset: u32): Array<i32> | null
 
 // AssemblyScript has no generators, so `find` is an explicit iterator object.
 export function <find>(input: ArrayBuffer, offset: u32): <Find>Iter
-class <Find>Iter { next(): SetMatch | null }
+class <Find>Iter { next(): SetMatch | null; err(): i32; free(): void }  // free() MANDATORY
 
 // per set, only if it sets emit_name_map: true
 export function <set>PatternName(id: i32): string
@@ -188,7 +208,10 @@ export function <set>PatternName(id: i32): string
 
 The iterator is caller-owned: two scans can be in flight at once, and creating
 a new one restarts the scan. It owns its tuple buffer and its gate array —
-both overlap policies take one — so neither ever appears here.
+both overlap policies take one — so neither ever appears here. Both are
+explicit memory, given back by its MANDATORY `free()`, as for every iterator
+(see `find_func` above). A wide `<match_all>` / `<scan_all>` takes its bitmap
+for the call alone.
 
 `<match_all>`/`<scan_all>` return an `Array<i32>` of pattern ids, **not** a
 boolean. `<scan_any>` decomposes the engine's packed `i64` for you.
@@ -205,9 +228,9 @@ regexps are numbered per set ([sets.md](sets.md#pattern-ids-and-the-two-emitted-
 
 | Config field | Generated function | Returns |
 |---|---|---|
-| `match_func` | `<func>(input: ArrayBuffer): i32` | end position `≥ 0`, `-1`, or `RX_ERR_BT_OVERFLOW` |
-| `find_func` | `<func>(input: ArrayBuffer, offset: u32): <func>_iter` | an iterator whose `next(): i64` returns packed `(absStart << 32 \| absEnd)`, `-1` when finished, or `RX_ERR_BT_OVERFLOW` |
-| `groups_func` | `<func>(input: ArrayBuffer, offset: u32): <func>_iter` | an iterator whose `next(): u32` returns the `dataStart` pointer to the slot buffer, `0` when finished, or `RX_ITER_ERROR` |
+| `match_func` | `<func>(input: ArrayBuffer): i32` | end position `≥ 0`, `-1`, or `RX_ERR_OUT_OF_MEMORY` |
+| `find_func` | `<func>(input: ArrayBuffer, offset: u32): <func>_iter` | an iterator whose `next(): i64` returns packed `(absStart << 32 \| absEnd)`, `-1` when finished, or `RX_ERR_OUT_OF_MEMORY`; `free()` mandatory |
+| `groups_func` | `<func>(input: ArrayBuffer, offset: u32): <func>_iter` | an iterator whose `next(): u32` returns the pointer to its slot buffer, `0` when finished, or `RX_ITER_ERROR`; `free()` mandatory |
 | `groups_func` | `<FUNC>_GROUPS: i32` | how many groups the slot buffer holds, group 0 included |
 | `groups_func` | `<func>_capture(input, slots: u32, g: i32): string \| null` | the decoded text of group `g` |
 
@@ -238,6 +261,46 @@ stub is compiled to wasm and merged, so its call into the module is a direct
 call inside one module with no boundary to amortise. There is no `find_batch`
 function; `find` is the whole positional surface.
 
+## Streams
+
+An entry with [`streaming:`](streaming.md) gets a stream class per streamable
+export instead of the whole-input function:
+
+```ts
+export function error_lines(): error_linesStream | null   // null: out of memory under max_memory
+
+class error_linesStream {
+  push(chunk: ArrayBuffer): i32     // bytes taken, PUSH_COMPLETE, or a negative error
+  step(): i32                       // STEP_MATCH | STEP_NEED_INPUT | STEP_DONE | an error
+  get start(): u32                  // the answer of the last step(), read from the stream
+  get end(): u32
+  get keep(): u32
+  finish(): i32
+  rebase(y: u32): i32
+  close(): void                     // MANDATORY
+}
+```
+
+`step()` returns `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, or a negative
+error, and allocates nothing: what it found is read from the stream until the
+next `step()` — after `STEP_MATCH`, `start` / `end` for a find stream (plus
+`id` for a set's), `end` for `match_func`, `id` for `scan_*` / `match_*`;
+after `STEP_NEED_INPUT`, `keep`, a find stream's keep count:
+
+```ts
+for (let k = s.step(); k == STEP_MATCH; k = s.step()) {
+  record(s.start, s.end);
+}
+```
+
+`push` returns the bytes taken — fewer than the chunk when the
+input buffer is at `max_input_buffer`: step, then push the rest — or
+`PUSH_COMPLETE` (negative and NOT an error: test it first). The errors are
+`RX_ERR_OUT_OF_MEMORY`, `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`,
+`RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`,
+`RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`. The stream's buffers come
+from `heap.alloc`; `close()` frees them.
+
 ## Notes
 
 - The `batch-find` hint ([`hints:`](cli.md#hints--likelymode-and-batch-find-compile-hints)) is a no-op for AssemblyScript: it's effective for the JS and TS generators only. Setting it does not change the generated stub or its performance.
@@ -249,12 +312,13 @@ function; `find` is the whole positional surface.
 A pattern such as `a*b|a` makes each `find` call read to the end of the input
 before settling for a short match, so a whole scan over `aaaa…` is quadratic.
 Each iterator for a pattern that can do this carries a 128-byte **search block**
-(a private `StaticArray<u64>`) and hands it to the module before every call; when
+(explicit memory, like every buffer the stub holds) and hands it to the module before every call; when
 the module reports that the scan has started re-reading, the iterator allocates
 its notes — `(len + 1) × ⌈R / 8⌉` bytes, one bit per position for each of the R states the pattern notes — which the module uses to stop at
 ground it has already covered (see [wasm.md](wasm.md), "The search block"). A
 scan that never re-reads never allocates. A failed allocation traps, as every
-AssemblyScript allocation does.
+AssemblyScript allocation does; notes that would pass `max_memory` make `next()`
+answer out of memory, after the match of the call that asked for them.
 A Backtracking pattern's iterator uses the same block for its work budget,
 which then lasts the whole scan rather than one call; once it runs out, every
 later call goes straight to the fallback body, with a memo —
@@ -263,9 +327,9 @@ for the rest of the scan, so a (state, position) one call ruled out stays ruled
 out. The module carries a second copy of its fallback body that reads the memo
 from this merged build's own memory, which is what lets it keep one.
 
-## Backtracking stack overflow
+## Out of memory
 
-A pattern compiled to the Backtracking engine hands any call its ordinary body cannot finish — too much backtracking, or an input past its compile-time frame stack or memo — to a fallback body that sizes that memory from the input. Only when the memory cannot be had (linear memory cannot grow any further: WASM32's 4 GiB, or a lower limit the host set) does the engine give up. It then cannot say whether the input matches, so the WASM returns a distinct `-2` sentinel rather than "no match".
+A search sometimes needs memory that grows with the input: a Backtracking pattern's frame stack and memo, a search's notes, a set's answer cache. When that memory cannot be had — the allocator fails, or linear memory cannot grow any further (WASM32's 4 GiB, the config's `max_memory`, or a lower limit the host set) — the search stops unfinished. It then cannot say whether the input matches, so it answers a distinct `-2` sentinel rather than "no match". The error is named after what happened, out of memory, and not after the engine that was running. In a merged build the stub answers it too when a buffer it would allocate for a search — notes, a memo, a search block — would pass `max_memory`: it counts what its iterators hold (see [cli.md](cli.md#max_memory--a-cap-on-the-modules-memory), "What it counts"); an iterator whose own buffers do not fit answers it at its first step.
 
 The generated function **returns a sentinel**. It used to throw, and that was wrong: verified against this repo's own `asc` (0.28.13), `try { } catch { }` is rejected outright —
 
@@ -276,14 +340,14 @@ ERROR AS100: Not implemented: Exceptions
 — and a `throw` compiles to a call to the imported `abort`, a one-way trap the AS caller cannot handle. A throw here was strictly *worse* than a sentinel, not equivalent to one. So AssemblyScript follows C:
 
 ```ts
-export const RX_ERR_BT_OVERFLOW: i32 = -2;      // scalar and i64 returns
+export const RX_ERR_OUT_OF_MEMORY: i32 = -2;      // scalar and i64 returns
 export const RX_ITER_ERROR: u32 = 0xFFFFFFFF;   // pointer returns, where 0 already means "finished"
 ```
 
-| Function shape | Value on overflow |
+| Function shape | Value on out of memory |
 |---|---|
-| `match_func`, `match_any`, `scan_any` (`i32`) | `RX_ERR_BT_OVERFLOW` |
-| `find_func` iterator (`i64`) | `RX_ERR_BT_OVERFLOW` |
+| `match_func`, `match_any`, `scan_any` (`i32`) | `RX_ERR_OUT_OF_MEMORY` |
+| `find_func` iterator (`i64`) | `RX_ERR_OUT_OF_MEMORY` |
 | `groups_func` iterator (`u32`) | `RX_ITER_ERROR` |
 | `match_all`, `scan_all` | `null` — `Array` is a reference type, so it can be nullable |
 | set `find` iterator | `next()` returns `null`; `err()` after the loop distinguishes it from exhaustion |
@@ -298,7 +362,7 @@ The real sentinel cannot reach that form at all: a set with a Backtracking
 member is compiled to the WIDE `_all` ABI, where the return is a COUNT and
 `-2` is unambiguous.
 
-This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough to pass the budget. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
+This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough that the memory it needs cannot be had. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
 
 ### When the answer cache is allocated
 
@@ -307,7 +371,9 @@ the region — at the call where it would sweep, which most drives never reach �
 and allocates it then.
 
 The allocation is infallible here: a region memory cannot grow for is a fatal
-out-of-memory error, not a result the stub sees. So the stub cannot fall back,
+out-of-memory error, not a result the stub sees. A region that would pass
+`max_memory` is refused by the stub's count instead, and the drive walks — the
+same answers, slower. So the stub cannot fall back,
 as the C, Rust, JS/TS stubs and the component do, to the cache's part alone
 when a program sweep's part makes the whole region too large for the memory
 left (see [wasm.md](wasm.md)) — this is a LIMITATION of this stub. Set
@@ -318,7 +384,7 @@ left (see [wasm.md](wasm.md)) — this is a LIMITATION of this stub. Set
 An `overlapping: true` set's `find` reads a caller-owned region — the answer
 cache — and returns a distinct **`-4`** when its header contradicts itself: a
 stride below 1, or a layout that is not one a sweep would have written. Like the
-backtracking sentinel it means UNKNOWN, not finished: the drive stopped without
+out-of-memory sentinel it means UNKNOWN, not finished: the drive stopped without
 knowing what remained.
 
 The generated iterator cannot produce it: it sizes the region and writes the stride
@@ -326,7 +392,7 @@ from one formula when it is created, so seeing it means something outside the
 stub wrote into the region.
 
 `err()` returns **`RX_ERR_MALFORMED_CACHE`** (`-4`) beside
-`RX_ERR_BT_OVERFLOW`; AssemblyScript cannot throw, so check it after the loop.
+`RX_ERR_OUT_OF_MEMORY`; AssemblyScript cannot throw, so check it after the loop.
 
 ### A scan that goes backwards
 

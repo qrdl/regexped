@@ -822,7 +822,7 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	b = append(b, 0x41, 0x00)
 	b = append(b, 0x48) // i32.lt_s
 	b = append(b, 0x04, 0x40)
-	// The error-code discriminant: 0 backtrack-overflow, 1 malformed-cache,
+	// The error-code discriminant: 0 out-of-memory, 1 malformed-cache,
 	// 2 out-of-order. Computed once and used twice — written into the result
 	// area now, and stored as repDone state 2, 3 or 4 so a later call can
 	// re-report it.

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp/syntax"
 
+	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/ownership"
 )
@@ -96,7 +97,40 @@ func CmdGenerateStub(cfg config.BuildConfig, out string) error {
 	case stubType == "rust" && cfg.RustModuleName() == "":
 		return errors.New("generate: rust_module (or import_module) is required in config for Rust stubs: it names the generated `pub mod`")
 	}
+	if err := streamSizesProblem(cfg); err != nil {
+		return err
+	}
 	return generateStub(cfg, stubType, out)
+}
+
+// streamSizesProblem refuses a config with a streaming export the compile
+// gives no stream sizes — the compile failed —, naming the first: a stub
+// written without them would call exports the module does not have.
+func streamSizesProblem(cfg config.BuildConfig) error {
+	if !cfg.AnyStreaming() {
+		return nil
+	}
+	sizes := searchSizesFor(cfg)
+	var names []string
+	for _, re := range cfg.Patterns {
+		if re.Streaming.On {
+			names = append(names, re.MatchFunc, re.FindFunc)
+		}
+	}
+	for _, s := range cfg.Sets {
+		if s.Streaming.On {
+			for _, c := range s.Capabilities() {
+				names = append(names, c.Name)
+			}
+		}
+	}
+	for _, n := range names {
+		if n != "" && sizes[n].Stream == nil {
+			_, err := compile.SearchSizes(cfg)
+			return fmt.Errorf("generate: %q: no stream sizes: %w", n, err)
+		}
+	}
+	return nil
 }
 
 // generateStub dispatches a RESOLVED stub type.

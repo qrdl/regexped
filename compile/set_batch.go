@@ -1025,7 +1025,7 @@ func (cs *compiledSet) emitBatchWalk(b []byte, cache overlapCacheCtx, x batchWal
 	}
 
 	// The worker can return abi.BTStackOverflow instead of a count when a
-	// Backtracking bucket exhausted its frame budget. Both exits below treat a
+	// Backtracking bucket's memory could not grow. Both exits below treat a
 	// small total as "nothing more to find", so without this guard "I don't
 	// know" would be delivered to the caller as "the scan finished" — the exact
 	// silent-wrong-answer this sentinel exists to prevent.

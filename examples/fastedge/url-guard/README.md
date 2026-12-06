@@ -89,9 +89,9 @@ continues to the origin.
 
 **There are three outcomes, not two, and the third is why the return type is a
 `Result`.** `Err` means the engine could not ANSWER — a Backtracking member of
-the set exhausted its frame budget — which is neither "clean" nor "attack".
-Treating it as clean fails OPEN, letting an attack through on an input crafted
-to exhaust the budget, so a guard must fail closed. `lib.rs` matches all three
+the set needed more memory than the module could grow to (`max_memory`, or the
+host's own limit) — which is neither "clean" nor "attack". Treating it as clean fails OPEN, letting an attack through on an
+input crafted to need that memory, so a guard must fail closed. `lib.rs` matches all three
 arms and answers 500 on the third.
 
 The calling code is minimal — the generated `stubs.rs` hides all WASM FFI details:

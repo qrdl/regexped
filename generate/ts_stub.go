@@ -47,7 +47,7 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 	sb.WriteString("let _bump = 0;      // next free byte; regions are carved from here up\n")
 	// Only generators keep regions; a stub with none would declare it unused.
 	// See the JS generator's "Regions" note for the allocator.
-	if hasSuspendableExports(cfg) {
+	if needsRegions(cfg) {
 		sb.WriteString("const _regs: { at: number; top: number; free: boolean; owner?: number }[] = []; // live iterator regions, in allocation order\n")
 	}
 	sb.WriteString("const _enc = new TextEncoder();\n")
@@ -102,7 +102,9 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 	// lib.dom.d.ts declares TextEncoderEncodeIntoResult.read/written as
 	// optional, so strict TypeScript needs the non-null assertions; both are
 	// always present at runtime per the Encoding spec.
-	sb.WriteString(`function _write(input: string | Uint8Array, at: number): number {
+	// _write serves _stage, _open and a one-shot stream's push.
+	if usesJSWrite(cfg) {
+		sb.WriteString(`function _write(input: string | Uint8Array, at: number): number {
     // Writes the input at ` + "`at`" + `, growing memory for it as it goes, and
     // returns the bytes it took. encodeInto writes straight into WASM memory,
     // avoiding both the array TextEncoder.encode allocates and the copy
@@ -128,6 +130,7 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 }
 
 `)
+	}
 	// Emitted only when something uses them: a stub is a file the caller
 	// compiles, and TypeScript under --noUnusedLocals rejects a declared
 	// helper nothing calls. A match-only config has no generator, and a
@@ -213,6 +216,10 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 		sb.WriteString(jsSearchHelpers(true, sizes))
 	}
 	for _, re := range cfg.Patterns {
+		if re.Streaming.On {
+			// Its match_func and find_func are streams (js_stream.go).
+			re.MatchFunc, re.FindFunc = "", ""
+		}
 		if re.MatchFunc != "" {
 			sb.WriteString(genTSMatchFunc(re.MatchFunc))
 		}
@@ -231,6 +238,11 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 	}
 
 	sb.WriteString(genTSSetSection(cfg, sizes))
+	streams, err := jsStreams(cfg, sizes, true)
+	if err != nil {
+		return "", err
+	}
+	sb.WriteString(streams)
 	return addOffsetChecks(sb.String(), true), nil
 }
 
@@ -281,6 +293,10 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
 
 		fmt.Fprintf(&out, "// Number of patterns in set %q. Sizes the match buffer: the find generator\n// can receive at most this many matches at one position.\nexport const %s: number = %d;\n\n", s.Name, konst, n)
 		fmt.Fprintf(&out, "// One past the largest pattern id set %q can report. Pattern ids index\n// patterns: (then the set's own regexps:), so a set holding a few late-declared patterns has a\n// small count and a large id space. Everything indexed BY an id \u2014 the gate\n// array, the _all bitmask \u2014 is sized from this.\nexport const %s: number = %d;\n\n", s.Name, idKonst, idN)
+		if s.Streaming.On {
+			// Its capabilities are streams (js_stream.go).
+			continue
+		}
 
 		if s.BatchFind() {
 			fmt.Fprintf(&out, "// Largest batchSize %s accepts for set %q. It is the cursor layout's\n// limit, not a policy: one i64 carries the resume position in its top 32\n// bits and splits the low 32 between the intra-position index and the count.\n// It never binds in practice — this many tuples is a multi-megabyte buffer.\nexport const %s: number = %d;\n\n",
@@ -297,7 +313,7 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
     if (id === %d) throw new Error("%s");
     return id < 0 ? null : id;
 }
-`, s.MatchAny, s.MatchAny, args("match_any"), btOverflow, btOverflowMsg(s.MatchAny))
+`, s.MatchAny, s.MatchAny, args("match_any"), outOfMemory, outOfMemoryMsg(s.MatchAny))
 		}
 		if s.MatchAll != "" {
 			if wide {
@@ -321,7 +337,7 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
     }
     return out;
 }
-`, s.MatchAll, reserve, bitmapBase, idKonst, s.MatchAll, args("match_all"), btOverflow, btOverflowMsg(s.MatchAll), idKonst, idKonst)
+`, s.MatchAll, reserve, bitmapBase, idKonst, s.MatchAll, args("match_all"), outOfMemory, outOfMemoryMsg(s.MatchAll), idKonst, idKonst)
 			} else {
 				// No overflow check in the narrow form, and none is possible: the
 				// i64 return IS the bitmask, so every value is a legal answer —
@@ -361,7 +377,7 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
     if (id === %d) throw new Error("%s");
     return id < 0 ? null : id;
 }
-`, s.ScanAny, s.ScanAny, args("scan_any"), btOverflow, btOverflowMsg(s.ScanAny))
+`, s.ScanAny, s.ScanAny, args("scan_any"), outOfMemory, outOfMemoryMsg(s.ScanAny))
 		}
 		if s.ScanAll != "" {
 			if wide {
@@ -385,7 +401,7 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
     }
     return out;
 }
-`, s.ScanAll, reserve, bitmapBase, idKonst, s.ScanAll, args("scan_all"), btOverflow, btOverflowMsg(s.ScanAll), idKonst, idKonst)
+`, s.ScanAll, reserve, bitmapBase, idKonst, s.ScanAll, args("scan_all"), outOfMemory, outOfMemoryMsg(s.ScanAll), idKonst, idKonst)
 			} else {
 				// Narrow form: see match_all above — the i64 return IS the
 				// bitmask, so there is no value left to spend on a sentinel.
@@ -475,7 +491,7 @@ func genTSSetSection(cfg config.BuildConfig, sizes map[string]compile.SearchSize
 						gate: "scratchBase", tuple: "_outBase", outCap: konst,
 					}),
 					jsLazyWanted(plainCacheArgs, "n === "+strconv.Itoa(abi.OverlapCacheWanted)),
-					btOverflow, btOverflowMsg(s.Find),
+					outOfMemory, outOfMemoryMsg(s.Find),
 					malformedCache, malformedCacheMsg(s.Find),
 					outOfOrder, outOfOrderMsg(s.Find), konst, konst, jsLazyFinally(plainCacheArgs))
 			} else {
@@ -568,7 +584,7 @@ export function* %s(input: string | Uint8Array, offset: number = 0, batchSize: n
 					camelSet(s.Name)+"BatchMaxSize", cachePre, cacheDest, batchGateRegion, cacheReserve,
 					batchGateSetup, cachePost,
 					config.SetBatchExportName(s.Find), gateArg, cacheArgs, cursorCountMask(s, cfg),
-					config.SetCursorOverflowPos, btOverflowMsg(s.Find),
+					config.SetCursorOverflowPos, outOfMemoryMsg(s.Find),
 					config.SetCursorMalformedPos, malformedCacheMsg(s.Find),
 					config.SetCursorOutOfOrderPos, outOfOrderMsg(s.Find), batchFinally)
 			}
@@ -599,7 +615,7 @@ export function %s(input: string | Uint8Array): number | null {
     return r < 0 ? null : r;
 }
 
-`, funcName, funcName, funcName, btOverflow, btOverflowMsg(funcName))
+`, funcName, funcName, funcName, outOfMemory, outOfMemoryMsg(funcName))
 }
 
 // genTSFindFunc generates a TS generator for non-anchored find.
@@ -668,7 +684,7 @@ export function* %[1]s(input: string | Uint8Array, offset: number = 0): Generato
     } finally { _close(_inBase); }
 }
 
-`, funcName, lm2BatchCap, btOverflow, btOverflowMsg(funcName))
+`, funcName, lm2BatchCap, outOfMemory, outOfMemoryMsg(funcName))
 }
 
 // genTSGroupsFunc generates a TS generator for capture groups.
@@ -766,7 +782,7 @@ export function* %[1]s(input: string | Uint8Array, offset: number = 0): Generato
     } finally { _close(_inBase); }
 }
 
-`, funcName, lm2BatchCap, recSize, recBytes, numGroups, slotCount, btOverflow, btOverflowMsg(funcName), (slotCount*4+7)&^7)
+`, funcName, lm2BatchCap, recSize, recBytes, numGroups, slotCount, outOfMemory, outOfMemoryMsg(funcName), (slotCount*4+7)&^7)
 }
 
 // genTSGroupIndices emits the name→index object for a groups function.

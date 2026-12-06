@@ -175,6 +175,10 @@ func toCompilePatternResources(in map[string]generate.PatternResourceNames) map[
 			Dtor:           n.Dtor,
 			ResourceImport: n.ResourceImport,
 			ResourceNew:    n.ResourceNew,
+			Stream:         n.Stream,
+			Push:           n.Push,
+			Finish:         n.Finish,
+			Rebase:         n.Rebase,
 		}
 	}
 	return out

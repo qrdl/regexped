@@ -1781,7 +1781,7 @@ export function tuples(): i32 {
     while (it.next() != null) n++;
     if (it.err() != 0) return it.err();
     // The tuple count, or -1000 less a ready word other than 1.
-    const ready = <i32>it.cache[2];
+    const ready = load<i32>(it.cache, 8);
     return ready == 1 ? n : -1000 - ready;
 }
 `)

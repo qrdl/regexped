@@ -708,7 +708,7 @@ func TestGenASFindStub(t *testing.T) {
 
 func TestGenASGroupsStub(t *testing.T) {
 	out := genASGroupsStub("mymod", "parse_url", "parse_url", 3)
-	for _, sub := range []string{`@external("mymod", "parse_url")`, "_ffi_parse_url", "export function parse_url", "offset: u32", "Int32Array(6)", "dataStart"} {
+	for _, sub := range []string{`@external("mymod", "parse_url")`, "_ffi_parse_url", "export function parse_url", "offset: u32", "heap.alloc(24)", "free(): void"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("genASGroupsStub: missing %q", sub)
 		}
@@ -726,7 +726,7 @@ func TestGenASStubFileGroupsFunc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("genASStubFile: %v", err)
 	}
-	for _, sub := range []string{"Auto-generated", "find_email", "offset: u32", "Int32Array", "dataStart"} {
+	for _, sub := range []string{"Auto-generated", "find_email", "offset: u32", "heap.alloc(", "free(): void"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("genASStubFile groups_func: missing %q", sub)
 		}
@@ -1080,6 +1080,30 @@ func TestCmdGenerateStub_GroupsWithoutCaptures(t *testing.T) {
 	err := CmdGenerateStub(cfg, "-")
 	if err == nil || !strings.Contains(err.Error(), config.NoCaptureGroupProblem) {
 		t.Fatalf("CmdGenerateStub(groups_func on a*) = %v, want the no-capture-group refusal", err)
+	}
+}
+
+// TestCmdGenerateStubWritesStreams: every stub type writes a streaming
+// pattern and a streaming set, in both output kinds it supports.
+func TestCmdGenerateStubWritesStreams(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	ext := map[string]string{"rust": "rs", "c": "h", "go": "go", "js": "js", "ts": "ts", "as": "ts", "wit": "wit"}
+	for _, k := range []struct {
+		st        string
+		component bool
+	}{{"rust", false}, {"c", false}, {"go", false}, {"js", false}, {"ts", false}, {"as", false},
+		{"rust", true}, {"c", true}, {"wit", true}} {
+		cfg := config.BuildConfig{StubType: k.st, ImportModule: "m", WasmFile: "m.wasm",
+			Patterns: []config.PatternEntry{{Regexp: `a+`, Name: "p", FindFunc: "f", Streaming: on}},
+			Sets:     []config.SetConfig{{Name: "s", Find: "sf", ScanAll: "sa", Patterns: config.PatternSelector{All: true}, Streaming: on}},
+		}
+		if k.component {
+			cfg.WasmFormat = "component"
+		}
+		out := filepath.Join(t.TempDir(), "stub."+ext[k.st])
+		if err := CmdGenerateStub(cfg, out); err != nil {
+			t.Errorf("%s (component %v): %v", k.st, k.component, err)
+		}
 	}
 }
 
@@ -1491,7 +1515,10 @@ func TestNamespacePrefixesOnlySharedSymbols(t *testing.T) {
 			{Name: "sec", Find: "scan_secrets", Patterns: config.PatternSelector{All: true}, EmitNameMap: true},
 		},
 	}
-	body, needsIter := genGoSetBody(cfg, newSetShapes(cfg))
+	body, needsIter, err := genGoSetBody(cfg, newSetShapes(cfg))
+	if err != nil {
+		t.Fatalf("genGoSetBody: %v", err)
+	}
 	single, _, err := genGoStubsBody(cfg.Patterns, cfg.ImportModule)
 	if err != nil {
 		t.Fatalf("genGoStubsBody: %v", err)
@@ -1499,7 +1526,7 @@ func TestNamespacePrefixesOnlySharedSymbols(t *testing.T) {
 	_ = needsIter
 	out := applyNamespace(cfg, "go", goErrorPreamble(cfg, true)+single+body)
 
-	for _, want := range []string{"acme_Span", "acme_ErrBacktrackOverflow", "acme_SetMatch"} {
+	for _, want := range []string{"acme_Span", "acme_ErrOutOfMemory", "acme_SetMatch"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("namespace: missing %q", want)
 		}
@@ -1798,8 +1825,29 @@ func TestSearchSplicersAssertTheirAnchors(t *testing.T) {
 		{"js set, unterminated generator", func() { jsSetWithBlocks("export function* f(", "f", blocks, false) }},
 		{"js set, no descriptor", func() { jsSetWithBlocks("export function* f(\n}\n", "f", blocks, false) }},
 		{"js set, no call", func() { jsSetWithBlocks("export function* f(x, scratchBase, 4).set([1]);\n}\n", "f", blocks, false) }},
+		{"js set, the cache call twice", func() {
+			jsSetWithBlocks("export function* f(x, scratchBase, 4).set([1]);\n_lazy(cacheBase, cacheBytes, scratchBase, 1);\n_lazy(cacheBase, cacheBytes, scratchBase, 2);\n}\n", "f", blocks, false)
+		}},
 		{"go set, no iterator", func() { goSetWithBlocks("nothing", "f", blocks) }},
 		{"go set, no scratch", func() { goSetWithBlocks("type fIter struct {\n}\n", "f", blocks) }},
+		{"rust count", func() { rustWithCount("nothing", "f", "FIter", 8, blk, &memCount{}, false) }},
+		{"rust count, no memo call", func() {
+			rustWithCount("    done: bool,\nprev_end: None, done: false        if self.done || self.offset > self.input.len() {\n            return None;\n        }\n",
+				"f", "FIter", 8, compile.SearchSize{BTMemoBytes: 1}, &memCount{}, false)
+		}},
+		{"rust cache count", func() { rustCountCache("nothing") }},
+		{"go count", func() { goIterClose("nothing", "f", 8, blk, &memCount{}) }},
+		{"go set close, no iterator", func() { goSetClose("nothing", "f", 8, false, nil) }},
+		{"go set close, no Err", func() { goSetClose("type fIter struct {\n}\n", "f", 8, false, nil) }},
+		{"go set close, no cache plan", func() {
+			goSetClose("type fIter struct {\n\tconsumed int32\n\tcache      []uint32\n\t\tif iter.done {\n\t\t\treturn\n\t\t}\n", "f", 8, false, &memCount{})
+		}},
+		{"c count", func() { cWithCount("nothing", "nothing", "f", "f_iter_t", 8, blk, &memCount{}) }},
+		{"c count, no memo call", func() {
+			cWithCount("} f_iter_t;", "    if (!iter) return RX_ERR_NULL_ARG;\n    iter->scratch[1] = 0;\n    return 0;\n}\n    if (!iter) return;\n    iter->done = 1;\n",
+				"f", "f_iter_t", 8, compile.SearchSize{BTMemoBytes: 1}, &memCount{})
+		}},
+		{"c cache count", func() { cCountSetCache("nothing", "nothing") }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			defer func() {
@@ -3149,5 +3197,14 @@ func TestCmdGenerateStubNeedsAModuleName(t *testing.T) {
 	err := CmdGenerateStub(config.BuildConfig{WasmFormat: "component", WitPackage: "p", StubFile: "s.rs", Patterns: pats}, filepath.Join(dir, "c.rs"))
 	if err == nil || !strings.Contains(err.Error(), "rust_module") {
 		t.Errorf("a Rust component stub with no module name: err = %v", err)
+	}
+}
+
+// addOffsetChecks puts its helper before the first export when the source has
+// no plain function to put it before.
+func TestAddOffsetChecksWithoutAPlainFunction(t *testing.T) {
+	got := addOffsetChecks("let x = 0;\nexport function f(input, from = 0) {\n}\n", false)
+	if !strings.HasPrefix(got, "let x = 0;\nfunction _offset(") {
+		t.Errorf("helper misplaced:\n%s", got)
 	}
 }

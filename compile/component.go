@@ -106,6 +106,8 @@ type componentAdapter struct {
 	// notes (search_notes.go): the search block lives in the representation,
 	// and `next` hands it over and gives it its notes once it arms.
 	notes resourceNotes
+	// stream: a stream resource's adapter (component_stream.go).
+	stream *streamExport
 }
 
 // resourceNotes is what a resource needs to keep per-search notes: the module's
@@ -141,6 +143,13 @@ const (
 	adapterPatFindNext
 	adapterPatGroupsNext
 	adapterPatDtor
+	// A STREAM resource's (component_stream.go).
+	adapterStreamCtor
+	adapterStreamPush
+	adapterStreamNext
+	adapterStreamFinish
+	adapterStreamRebase
+	adapterStreamDtor
 )
 
 // needsPost reports whether this adapter's export needs a `cabi_post_` alias of
@@ -152,7 +161,7 @@ const (
 // own state the moment it was built — and neither does the destructor, which
 // returns nothing at all.
 func (k adapterKind) needsPost() bool {
-	return k != adapterPatCtor && k != adapterPatDtor
+	return k != adapterPatCtor && k != adapterPatDtor && k != adapterStreamCtor && k != adapterStreamDtor
 }
 
 // Result-area sizes and the element size of a groups list. From the canonical
@@ -223,6 +232,10 @@ func componentAdapters(patterns []*compiledPattern, names map[string]string,
 		}
 	}
 	for _, r := range orderedPatternResources(patterns, resources, firstFuncIdx) {
+		if r.stream != nil {
+			out = append(out, streamAdapters(r, resIdx[r.funcName])...)
+			continue
+		}
 		nextKind := adapterPatFindNext
 		if r.res.Groups {
 			nextKind = adapterPatGroupsNext
@@ -248,6 +261,9 @@ type patternResource struct {
 	inner     int
 	numGroups int
 	notes     resourceNotes
+	// stream: a streaming export's resource, at its first core function's
+	// absolute index (component_stream.go).
+	stream *streamExport
 }
 
 // orderedPatternResources lists the iterating exports that have a resource
@@ -285,6 +301,12 @@ func orderedPatternResources(patterns []*compiledPattern, resources map[string]C
 				})
 			}
 		}
+		for _, e := range p.streamList() {
+			if r, ok := resources[e.export]; ok && r.Stream {
+				e.at += base
+				out = append(out, patternResource{funcName: e.export, res: r, stream: &e})
+			}
+		}
 	}
 	return out
 }
@@ -303,6 +325,9 @@ func buildPatternAdapterBody(a componentAdapter, reallocIdx, freeIdx int, callLi
 		return buildPatternGroupsNextBody(reallocIdx, freeIdx, a.funcIdx, a.numGroups, a.notes, callListGlobal)
 	case adapterPatDtor:
 		return buildPatternScannerDtorBody(freeIdx, a.numGroups, a.notes)
+	}
+	if a.stream != nil {
+		return buildStreamAdapterBody(a, reallocIdx, freeIdx, callListGlobal, heapGlobal, classHeadsBase)
 	}
 	panic("compile: not a pattern resource adapter kind")
 }
@@ -818,7 +843,7 @@ func buildMatchAdapterBody(reallocIdx, innerIdx int) []byte {
 	b = append(b, 0x20, lR, 0x41, 0x7E, 0x46) // r == -2
 	b = append(b, 0x04, 0x40)
 	b = storeDisc(b, lRet, 0, 1) // err
-	b = storeDisc(b, lRet, 4, 0) // enum index 0: backtrack-overflow
+	b = storeDisc(b, lRet, 4, 0) // enum index 0: out-of-memory
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 
@@ -1053,6 +1078,15 @@ type ComponentPatternResource struct {
 	// any iterating export offsets every defined function index.
 	ResourceImport string
 	ResourceNew    string
+
+	// Stream marks a STREAMING export's resource (component_stream.go),
+	// keyed by its configured name like the others: its constructor takes no
+	// argument, and it has Push and Finish, Next on a `find` stream, Rebase on
+	// a `find` stream and a match_func.
+	Stream bool
+	Push   string
+	Finish string
+	Rebase string
 }
 
 // Scanner representation for a single pattern's iterating export. Allocated by
@@ -1385,7 +1419,7 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	b = storeI32(b, patRepDone)
 	b = emitPatReleaseFinished(b, pRep, freeIdx, 0, notes, lTmp)
 	b = storeDisc(b, lRet, 0, 1)
-	b = storeDisc(b, lRet, 4, 0) // enum index 0: backtrack-overflow
+	b = storeDisc(b, lRet, 4, 0) // enum index 0: out-of-memory
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 

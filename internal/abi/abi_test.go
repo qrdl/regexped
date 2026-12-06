@@ -190,3 +190,23 @@ func TestSearchBlockLayout(t *testing.T) {
 		t.Errorf("block %d bytes, %d-aligned: the i64 fields need 8", SearchBlockBytes, SearchBlockAlign)
 	}
 }
+
+// TestStreamCodesAreDistinct: every stream status is negative and its own
+// value, and none is one of the module's other answers or internal sentinels
+// (-2 out of memory, -3 and -5 the C stubs' own, -4/-6/-7 the answer cache's,
+// -9 to -11 internal), so a stub can map each to its own error.
+func TestStreamCodesAreDistinct(t *testing.T) {
+	codes := []int{StreamComplete, StreamBlockTooSmall, StreamFinished, StreamBelowFloor, StreamPositionOverflow,
+		StreamUnboundedBufferCap, StreamRebaseNotNow, StreamAttemptTooOld}
+	seen := map[int]bool{BTStackOverflow: true, -3: true, OverlapCacheMalformed: true, -5: true,
+		OverlapCacheOutOfOrder: true, OverlapCacheWanted: true, -9: true, -10: true, -11: true}
+	for _, c := range codes {
+		if c >= 0 || seen[c] {
+			t.Errorf("stream code %d is not a fresh negative value", c)
+		}
+		seen[c] = true
+	}
+	if StreamOutMinBytes < StreamMatchEndBytes {
+		t.Errorf("the answer area (%d) cannot hold an end (%d)", StreamOutMinBytes, StreamMatchEndBytes)
+	}
+}
