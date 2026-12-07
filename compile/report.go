@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -127,6 +128,51 @@ type ReportPattern struct {
 	CodeBytes    int              `json:"code_bytes,omitempty"`
 	Ceilings     []ReportCeiling  `json:"memory_ceilings,omitempty"`
 	MaxInput     map[string]int64 `json:"max_input,omitempty"`
+
+	// Streams are the entry's streaming exports, at both levels.
+	Streams []ReportStream `json:"streams,omitempty"`
+}
+
+// ReportStream is one streaming export: its ABI shape, its automaton, and
+// the fixed memory one open stream holds — the state block and the answer
+// area, counted against max_memory per open stream.
+type ReportStream struct {
+	// Export is the export's config name, Of its key (match_func, find_func).
+	Export string `json:"export"`
+	Of     string `json:"of"`
+	// Shape is "one-shot" (push scans the chunk in place) or "find".
+	Shape string `json:"shape"`
+	// Automaton is what it walks, with its states and byte classes.
+	Automaton string `json:"automaton"`
+	States    int    `json:"states"`
+	Classes   int    `json:"byte_classes"`
+	// StateBytes is the state block's size, OutBytes the answer area's (the
+	// results buffer's, for a `find` stream).
+	StateBytes int `json:"state_block_bytes"`
+	OutBytes   int `json:"answer_bytes"`
+	// `find` streams: ReadPast is the most bytes read past a match before it
+	// is decided (K), InputMin the smallest input buffer (K + 4), and
+	// MaxInputBuffer the entry's limit on it (0: none).
+	ReadPast       int   `json:"read_past,omitempty"`
+	InputMin       int   `json:"input_min,omitempty"`
+	MaxInputBuffer int64 `json:"max_input_buffer,omitempty"`
+	// Unbounded: the read-past is unbounded and ReadPast is the
+	// unbounded_buffer cap; NotesRecordBytes are the notes per kept byte and
+	// NotesMaxBytes the largest notes buffer one stream asks for.
+	Unbounded        bool  `json:"unbounded,omitempty"`
+	NotesRecordBytes int   `json:"notes_record_bytes,omitempty"`
+	NotesMaxBytes    int64 `json:"notes_max_bytes,omitempty"`
+	// IdleSkip is how a find stream crosses input while no attempt is alive
+	// ("": byte by byte).
+	IdleSkip string `json:"idle_skip,omitempty"`
+	// LoopSkip is how a match_func stream crosses a run of bytes that keep
+	// it in one state, and a find stream one that keeps an attempt in a loop
+	// (stream_loop_skip.go) ("": byte by byte). A set's find: per lockstep
+	// product and per member run side by side.
+	LoopSkip string `json:"loop_skip,omitempty"`
+	// Window, a set's find stream: set_switch_window, or "no effect" when
+	// the find is one automaton.
+	Window string `json:"set_switch_window,omitempty"`
 }
 
 // ReportSet is one set. The embedded SetDiag (full only) carries everything
@@ -147,6 +193,8 @@ type ReportSet struct {
 	CodeBytes int              `json:"code_bytes,omitempty"`
 	Ceilings  []ReportCeiling  `json:"memory_ceilings,omitempty"`
 	MaxInput  map[string]int64 `json:"max_input,omitempty"`
+	// Streams are a streaming set's exports; such a set has no SetDiag.
+	Streams []ReportStream `json:"streams,omitempty"`
 	// AnswerCache is where under max_memory the overlapping find gets its
 	// answer cache (full only, with max_memory and a cache, in a standalone
 	// module or a component — an embedded module's cache is in the host's
@@ -1135,7 +1183,72 @@ func (r *Reporter) Report(level VerboseLevel) Report {
 		sm := r.setMem[d.Name]
 		rep.Sets = append(rep.Sets, buildSetReport(&d, sm, m, full))
 	}
+	rep.Sets = append(rep.Sets, r.streamSets...)
 	return rep
+}
+
+// noteSetStreams records a streaming set's exports.
+func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, idSpace int) {
+	if r == nil {
+		return
+	}
+	rs := ReportSet{Name: sc.Name, Members: members, Frontend: "streaming", Memory: "per open stream"}
+	for _, e := range st.oneShots {
+		rs.Capabilities = append(rs.Capabilities, e.field)
+		auto := "existence products"
+		if !e.kind.scan() {
+			auto = "anchored products, whole input"
+		}
+		states, classes := 0, 0
+		for _, p := range e.prods {
+			states += p.states
+			classes = max(classes, int(p.nc))
+		}
+		sz := e.size()
+		rs.Streams = append(rs.Streams, ReportStream{Export: e.export, Of: e.field, Shape: "one-shot",
+			Automaton: fmt.Sprintf("%s (%d)", auto, len(e.prods)), States: states, Classes: classes,
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes})
+	}
+	if f := st.find; f != nil {
+		rs.Capabilities = append(rs.Capabilities, "find")
+		prods, side, states, classes := 0, 0, 0, 0
+		unb, rec := false, 0
+		var loops []string
+		for _, s := range f.subs {
+			if s.prod != nil {
+				prods++
+				states += len(s.prod.p.tuples)
+				classes = max(classes, len(s.prod.p.reps))
+				if n := loopsNoteGrouped(s.prod.loops); n != "" {
+					loops = append(loops, fmt.Sprintf("product %d: %s", prods, n))
+				}
+				continue
+			}
+			side++
+			states += len(s.side.auto.states)
+			classes = max(classes, s.side.auto.nclass())
+			if n := s.side.loopSkipNote(); n != "" {
+				loops = append(loops, fmt.Sprintf("member %d: %s", s.side.sm.id, n))
+			}
+			if s.side.unbounded {
+				unb = true
+				rec += int(s.side.recBytes)
+			}
+		}
+		sz := f.size()
+		window := humanBytes(int64(f.window))
+		if len(f.subs) < 2 {
+			window = "no effect (one automaton)"
+		}
+		rs.Streams = append(rs.Streams, ReportStream{Export: f.export, Of: "find", Shape: "find",
+			Automaton: fmt.Sprintf("%d lockstep products + %d members side by side", prods, side), States: states, Classes: classes,
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: sz.InputMin - 4, InputMin: sz.InputMin,
+			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
+			Unbounded:      unb, NotesRecordBytes: rec, NotesMaxBytes: sz.NotesMax, Window: window,
+			LoopSkip: strings.Join(loops, " | ")})
+	}
+	_ = idSpace
+	r.streamSets = append(r.streamSets, rs)
 }
 
 func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPattern {
@@ -1143,7 +1256,7 @@ func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPatter
 	if name == "" {
 		name = p.Pattern
 	}
-	out := ReportPattern{Name: name, Exports: p.Exports}
+	out := ReportPattern{Name: name, Exports: p.Exports, Streams: p.Streams}
 	if out.Exports == nil {
 		out.Exports = []string{}
 	}
@@ -1276,7 +1389,11 @@ func writeBrief(w io.Writer, rep Report) {
 		if p.Scan != "" {
 			scan = "scan: " + p.Scan
 		}
-		rows = append(rows, []string{truncate(p.Name, 24), dash(strings.Join(p.Exports, ",")), p.Engine,
+		exports := slices.Clone(p.Exports)
+		for _, st := range p.Streams {
+			exports = append(exports, strings.TrimSuffix(st.Of, "_func")+"(stream)")
+		}
+		rows = append(rows, []string{truncate(p.Name, 24), dash(strings.Join(exports, ",")), p.Engine,
 			dash(find), dash(scan), "memory: " + p.Memory})
 	}
 	for _, s := range rep.Sets {
@@ -1369,6 +1486,9 @@ func writeFull(w io.Writer, rep Report) {
 			for _, l := range p.Limits {
 				fmt.Fprintf(w, "    limit:  %s\n", l)
 			}
+			for _, st := range p.Streams {
+				writeStream(w, "    ", st)
+			}
 			if p.TableBytes > 0 || p.CodeBytes > 0 {
 				fmt.Fprintf(w, "    size:   tables %d B, code %d B\n", p.TableBytes, p.CodeBytes)
 			}
@@ -1380,6 +1500,38 @@ func writeFull(w io.Writer, rep Report) {
 	}
 	for _, s := range rep.Sets {
 		writeSetFull(w, s)
+	}
+}
+
+// writeStream writes one streaming export's lines.
+func writeStream(w io.Writer, indent string, st ReportStream) {
+	fmt.Fprintf(w, "%sstream: %s %s — %s, %s, %d states, %d byte classes; per open stream: state block %d B, answer area %d B\n",
+		indent, st.Of, st.Export, st.Shape, st.Automaton, st.States, st.Classes, st.StateBytes, st.OutBytes)
+	if st.LoopSkip != "" {
+		fmt.Fprintf(w, "%s        in a looping state: %s\n", indent, st.LoopSkip)
+	}
+	if st.Shape != "find" {
+		return
+	}
+	more := indent + "        "
+	limit := "no limit of its own (max_memory)"
+	if st.MaxInputBuffer > 0 {
+		limit = "up to max_input_buffer " + humanBytes(st.MaxInputBuffer)
+	}
+	if st.Unbounded {
+		fmt.Fprintf(w, "%sreads past a match without bound, keeps at most %d B (unbounded_buffer, K); input buffer at least %d B, %s\n",
+			more, st.ReadPast, st.InputMin, limit)
+		fmt.Fprintf(w, "%snotes: %d B per kept byte, up to %s per open stream (asked for once a stream re-reads)\n",
+			more, st.NotesRecordBytes, humanBytes(st.NotesMaxBytes))
+	} else {
+		fmt.Fprintf(w, "%sreads up to %d B past a match (K); input buffer at least %d B, %s\n",
+			more, st.ReadPast, st.InputMin, limit)
+	}
+	if st.IdleSkip != "" {
+		fmt.Fprintf(w, "%swhile idle: %s\n", more, st.IdleSkip)
+	}
+	if st.Window != "" {
+		fmt.Fprintf(w, "%sset_switch_window: %s\n", more, st.Window)
 	}
 }
 
@@ -1425,6 +1577,15 @@ func humanBytes(n int64) string {
 func writeSetFull(w io.Writer, s ReportSet) {
 	d := s.SetDiag
 	fmt.Fprintf(w, "\nSet %q\n", s.Name)
+	if d == nil {
+		// A streaming set: its streams.
+		fmt.Fprintf(w, "  members:    %d\n", s.Members)
+		fmt.Fprintf(w, "  capabilities: %s (streams)\n", strings.Join(s.Capabilities, ", "))
+		for _, st := range s.Streams {
+			writeStream(w, "  ", st)
+		}
+		return
+	}
 	if s.Members > 0 {
 		fmt.Fprintf(w, "  members:    %d\n", s.Members)
 	}

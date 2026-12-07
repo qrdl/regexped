@@ -143,6 +143,11 @@ func contiguousRanges(set []byte) (rs [][2]int, ok bool) {
 // lanes. The nibble-table emission is identical either way — only the final
 // comparison against zero differs — so the two polarities cannot drift apart in
 // the table construction, which is the part that has to be exact.
+//
+// Every splatted constant is ONE v128.const (not i32.const + i8x16.splat), a
+// one-byte set is one i8x16.eq / ne against its byte, and a range from 0
+// subtracts nothing: up to −15% fuel where a probe is the hot path, for at
+// most a few dozen bytes of code per probe.
 func emitShuftiMask(b []byte, firstByteSet []byte, chunkLocal byte, stop bool) []byte {
 	if len(firstByteSet) == 0 {
 		// No candidates — push a trivial bitmask. With stop polarity every lane
@@ -154,6 +159,22 @@ func emitShuftiMask(b []byte, firstByteSet []byte, chunkLocal byte, stop bool) [
 		}
 		return append(b, 0x41, 0x00)
 	}
+	splat := func(v byte) {
+		b = append(b, 0xFD, 0x0C) // v128.const
+		for range 16 {
+			b = append(b, v)
+		}
+	}
+	if len(firstByteSet) == 1 {
+		b = append(b, 0x20, chunkLocal)
+		splat(firstByteSet[0])
+		if stop {
+			b = append(b, 0xFD, 0x24) // i8x16.ne: NOT the byte
+		} else {
+			b = append(b, 0xFD, 0x23) // i8x16.eq: the byte
+		}
+		return append(b, 0xFD, 0x64) // i8x16.bitmask
+	}
 
 	if rs, ok := contiguousRanges(firstByteSet); ok {
 		// One or two contiguous ranges: compare instead of nibble tables
@@ -161,13 +182,11 @@ func emitShuftiMask(b []byte, firstByteSet []byte, chunkLocal byte, stop bool) [
 		// unsigned is exactly membership of [lo, hi].
 		for i, r := range rs {
 			b = append(b, 0x20, chunkLocal)
-			b = append(b, 0x41)
-			b = utils.AppendSLEB128(b, int32(r[0]))
-			b = append(b, 0xFD, 0x0F) // splat lo
-			b = append(b, 0xFD, 0x71) // i8x16.sub
-			b = append(b, 0x41)
-			b = utils.AppendSLEB128(b, int32(r[1]-r[0]))
-			b = append(b, 0xFD, 0x0F) // splat (hi-lo)
+			if r[0] != 0 {
+				splat(byte(r[0]))
+				b = append(b, 0xFD, 0x71) // i8x16.sub
+			}
+			splat(byte(r[1] - r[0]))
 			if stop {
 				b = append(b, 0xFD, 0x28) // i8x16.gt_u: NOT in range
 			} else {
@@ -190,8 +209,7 @@ func emitShuftiMask(b []byte, firstByteSet []byte, chunkLocal byte, stop bool) [
 		b = append(b, 0xFD, 0x0C) // v128.const
 		b = append(b, tLo[:]...)
 		b = append(b, 0x20, chunkLocal)
-		b = append(b, 0x41, 0x0F)
-		b = append(b, 0xFD, 0x0F) // i8x16.splat(0x0F)
+		splat(0x0F)
 		b = append(b, 0xFD, 0x4E) // v128.and  → chunk & 0x0F
 		b = append(b, 0xFD, 0x0E) // i8x16.swizzle → T_lo[chunk & 0x0F]
 
@@ -214,8 +232,7 @@ func emitShuftiMask(b []byte, firstByteSet []byte, chunkLocal byte, stop bool) [
 
 	// Reduce to an i32 bitmask: lanes that matched (member polarity) or lanes
 	// that did not (stop polarity).
-	b = append(b, 0x41, 0x00) // i32.const 0
-	b = append(b, 0xFD, 0x0F) // i8x16.splat
+	splat(0)
 	if stop {
 		b = append(b, 0xFD, 0x23) // i8x16.eq → lane == 0, i.e. NOT a member
 	} else {

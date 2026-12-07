@@ -29,9 +29,13 @@ function findEmails(text: string): void {
     console.log("    domain: " + slice(buf, domStart, domEnd));
     slots = iter.next();
   }
+  // free() is mandatory: the iterator's memory is explicit (heap.alloc) and
+  // comes back only here. On every exit path, so before the test below.
+  iter.free();
   if (slots == RX_ITER_ERROR) {
-    // The engine gave up: what remains is UNKNOWN, not "no more emails".
-    console.log("  (cannot decide: backtracking budget exhausted)");
+    // The search could not get the memory it needed: what remains is
+    // UNKNOWN, not "no more emails".
+    console.log("  (cannot decide: out of memory)");
     return;
   }
   if (!found) {

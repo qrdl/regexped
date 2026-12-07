@@ -954,6 +954,9 @@ type SearchSize struct {
 	// nothing, a Backtracking bucket member's budget, the drive state of a
 	// counted sparse bucket). nil: the set takes none.
 	Blocks []SearchSize
+	// Stream, for a streaming export (keyed by its config name), is what a
+	// stub needs for its streams; nil for every other export.
+	Stream *StreamSize
 }
 
 // Block reports whether the export's searches use a per-search block at all.
@@ -993,6 +996,24 @@ func fillSearchSizes(patterns []*compiledPattern, into map[string]SearchSize) {
 		for _, name := range []string{p.findExport, p.groupsExport} {
 			if name != "" {
 				into[name] = sz
+			}
+		}
+		if p.stream != nil && p.stream.match != nil {
+			ss := p.stream.match.size()
+			into[p.stream.match.export] = SearchSize{Stream: &ss}
+		}
+		if p.stream != nil && p.stream.find != nil {
+			ss := p.stream.find.size()
+			into[p.stream.find.export] = SearchSize{Stream: &ss}
+		}
+		if p.stream != nil && p.stream.set != nil {
+			for _, e := range p.stream.set.oneShots {
+				ss := e.size()
+				into[e.export] = SearchSize{Stream: &ss}
+			}
+			if f := p.stream.set.find; f != nil {
+				ss := f.size()
+				into[f.export] = SearchSize{Stream: &ss}
 			}
 		}
 	}
@@ -1264,4 +1285,13 @@ func fillSetSearchSizes(sc config.SetConfig, cs *compiledSet, into map[string]Se
 	}
 	into[sc.Find] = SearchSize{Blocks: blocks}
 	into[config.SetBatchExportName(sc.Find)] = SearchSize{Blocks: blocks}
+}
+
+// CompileFileWithSearchSizes is CompileFile plus SearchSizes for the same
+// compile, for harnesses that drive a config's raw exports — a set's streams
+// among them.
+func CompileFileWithSearchSizes(cfg config.BuildConfig) ([]byte, int64, map[string]SearchSize, error) {
+	m := map[string]SearchSize{}
+	w, top, _, err := compileFileComponentReport(cfg, cfg.Output, CompileSetOptions{searchSizes: m}, nil, asmOpts{})
+	return w, top, m, err
 }

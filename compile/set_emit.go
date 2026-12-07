@@ -2315,8 +2315,20 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 	var prefixPool, suffixPool dfaPool
 	var compiledSets []*compiledSet
 	setTableBase := lastTableEnd // each set's tables start after all preceding data
+	var streamPats []*compiledPattern
 	for _, sc := range cfg.Sets {
 		rep.progressSubject("set %q", sc.Name)
+		if sc.Streaming.On {
+			// A streaming set's exports are all streams: a pattern carries
+			// them (stream_set_emit.go), its functions after the patterns'.
+			p, err := setStreamPattern(cfg, sc, setTableBase, rep)
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			setTableBase = p.tableEnd
+			streamPats = append(streamPats, p)
+			continue
+		}
 		// Build PatternInfos, one per member: selected and inline.
 		infos, globalIDs, err := setPatternInfos(sc, sc.Members(cfg), cfg, &prefixPool, &suffixPool, rep.progress())
 		if err != nil {
@@ -2401,6 +2413,8 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 		}
 	}
 
+	fillSearchSizes(streamPats, over.searchSizes)
+	compiled = append(compiled, streamPats...)
 	// Compute required memory pages from the largest data address used.
 	// setTableBase already holds the end of all set data (per-set accumulation above).
 	dataTop := lastTableEnd
@@ -2677,6 +2691,26 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		typeSection[0] = numSetTypesBase + 1
 		typeSection = append(typeSection, 0x60, 0x01, 0x7F, 0x00)
 	}
+	// ()→i32 — a stream resource's constructor (component_stream.go).
+	streamCtorTypeIdx := -1
+	if anyStreamAdapter(patAdapters) {
+		streamCtorTypeIdx = int(typeSection[0])
+		typeSection[0]++
+		typeSection = append(typeSection, 0x60, 0x00, 0x01, 0x7F)
+	}
+	// The stream types a pattern's streams need, after every other type.
+	st := streamTypesFor(patterns)
+	streamPushTypeIdx, streamI32TypeIdx := -1, -1
+	if st.oneShotPush {
+		streamPushTypeIdx = int(typeSection[0])
+		typeSection[0]++
+		typeSection = append(typeSection, 0x60, 0x04, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7E) // (i32×4)→i64
+	}
+	if st.find {
+		streamI32TypeIdx = int(typeSection[0])
+		typeSection[0]++
+		typeSection = append(typeSection, 0x60, 0x01, 0x7F, 0x01, 0x7F) // (i32)→i32
+	}
 	out = appendSection(out, 1, typeSection)
 
 	// Import section. A module build imports the host memory when embedded; a
@@ -2751,10 +2785,26 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		slotSABTFallbackMemo: setTypeI32I32ToI64,
 		// The batch wrappers share the set match body's
 		// (i32×5)→i32 shape rather than needing a type of their own.
-		slotBatchFind:         setMatchTypeMatch,
-		slotBatchGroups:       setMatchTypeMatch,
-		slotFindWrapper:       setTypeI32x3ToI64, // 7 here, 3 there
-		slotGroupsFromWrapper: setTypeI32x4ToI32, // (i32×4)→i32
+		slotBatchFind:             setMatchTypeMatch,
+		slotBatchGroups:           setMatchTypeMatch,
+		slotFindWrapper:           setTypeI32x3ToI64, // 7 here, 3 there
+		slotGroupsFromWrapper:     setTypeI32x4ToI32, // (i32×4)→i32
+		slotStreamMatchOpen:       setTypeI32I32ToI32,
+		slotStreamMatchPush:       byte(streamPushTypeIdx),
+		slotStreamMatchFinish:     setTypeI32I32ToI64,
+		slotStreamMatchRebase:     setTypeI32I32ToI32,
+		slotStreamFindOpen:        setTypeI32I32ToI32,
+		slotStreamFindDiscardable: byte(streamI32TypeIdx),
+		slotStreamFindPush:        setTypeI32x3ToI32,
+		slotStreamFindNext:        setTypeI32x6ToI32,
+		slotStreamFindFinish:      byte(streamI32TypeIdx),
+		slotStreamFindRebase:      setTypeI32I32ToI32,
+		slotStreamSubOpen:         setTypeI32I32ToI32,
+		slotStreamSubDiscardable:  byte(streamI32TypeIdx),
+		slotStreamSubPush:         setTypeI32x3ToI32,
+		slotStreamSubNext:         setTypeI32x6ToI32,
+		slotStreamSubFinish:       byte(streamI32TypeIdx),
+		slotStreamSubRebase:       setTypeI32x3ToI32,
 	}
 	var fs []byte
 	// `total` counts every function index INCLUDING the imported builtins; the
@@ -2852,6 +2902,8 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 				fs = append(fs, byte(setTypeCompNext)) // (rep) → retptr
 			case adapterPatDtor:
 				fs = append(fs, byte(setTypeCompVoid)) // (rep) → ()
+			case adapterStreamCtor, adapterStreamPush, adapterStreamNext, adapterStreamFinish, adapterStreamRebase, adapterStreamDtor:
+				fs = append(fs, byte([]int{streamCtorTypeIdx, setTypeI32x3ToI32, setTypeCompNext, setTypeI32I32ToI32, setTypeCompVoid}[a.kind.streamType()]))
 			default:
 				// find and groups alike: (ptr, len, start) → retptr.
 				fs = append(fs, byte(setTypeI32x3ToI32))
@@ -2939,6 +2991,8 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		if p.batchGroupsExport != "" && batchGroupsOff >= 0 {
 			numExports++
 		}
+		names, _ := p.streamExports()
+		numExports += len(names)
 	}
 	for _, cs := range sets {
 		if !cs.internal {
@@ -3008,6 +3062,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			es = append(es, 0x00)
 			es = utils.AppendULEB128(es, uint32(base+batchGroupsOff))
 		}
+		es = p.appendStreamExports(es, base)
 	}
 	for si, cs := range sets {
 		if cs.internal {
@@ -3147,6 +3202,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			assertGroupsFromWrapperMode(p, anchoredOnly)
 			cs_bytes = appendGroupsFromWrapperCodeEntry(cs_bytes, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
+		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base)
 	}
 	// Set function bodies: find fn (if any), anchored match fn (if any), suffix DFA fns, prefix DFA fns.
 	tableMemIdx := 0

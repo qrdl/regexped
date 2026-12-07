@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,16 +13,12 @@ import (
 
 // ── Verbose compile reporting ──────────────────────────
 //
-// Every interesting decision this compiler makes is otherwise invisible. Two
-// of them are outcomes a user has to act on and cannot currently see:
-//
-//   - a pattern over max_dfa_states silently becomes a BACKTRACKING pattern,
-//     which carries a frame budget and is the only engine that can return the
-//     "result unknown" sentinel a host must handle. The remedy — raise the
-//     limit — requires knowing it happened;
-//   - a pattern whose fallback DFA exceeds max_fallback_states is DROPPED from
-//     its set, and a set that does not contain a pattern does not report its
-//     matches.
+// Every interesting decision this compiler makes is otherwise invisible. One
+// of them is an outcome a user has to act on and cannot otherwise see: a
+// pattern over max_dfa_states becomes a BACKTRACKING pattern, the only engine
+// that can return the "result unknown" sentinel a host must handle (its
+// search memory could not grow under max_memory). The remedy — raise the
+// limit — requires knowing it happened.
 //
 // This is deliberately NOT --debug. That flag raises the slog level and exists
 // to diagnose the COMPILER; this reports on the user's PATTERNS, and its output
@@ -77,6 +74,8 @@ type PatternReport struct {
 	TableBytes           int64
 	CodeBytes            int
 	tableStart, tableEnd int64
+	// Streams are the entry's streaming exports (stream_emit.go).
+	Streams []ReportStream
 }
 
 // Reporter accumulates per-pattern decisions and per-set diagnostics.
@@ -84,6 +83,8 @@ type Reporter struct {
 	cur      *PatternReport
 	Patterns []PatternReport
 	Sets     []SetDiag
+	// streamSets are the streaming sets' report entries (noteSetStreams).
+	streamSets []ReportSet
 	// Backtracking: the assembled module carries Backtracking code — a
 	// pattern on that engine, a find whose switch hands over to it, or a set
 	// member on it — whose memory grows with the input (WarnUnboundedMemory).
@@ -118,13 +119,47 @@ func (r *Reporter) noteModule(g *moduleGlobals) {
 	}
 }
 
-// WarnUnboundedMemory warns, once, when the module carries Backtracking code
-// and the config sets no max_memory: that engine's frame stacks and fallback
-// memo grow with the input, so without a cap an adversarial input can grow
-// the module's memory until the host runs out of it. With a cap the search
-// answers "unknown" (-2) instead. rep is the Reporter the compile filled.
+// WarnUnboundedMemory warns when the config sets no max_memory and something
+// in it grows memory without one. Once when the module carries Backtracking
+// code: that engine's frame stacks and fallback memo grow with the input, so
+// without a cap an adversarial input can grow the module's memory until the
+// host runs out of it; with a cap the search answers "unknown" (-2) instead.
+// And once per streaming find with unbounded_buffer: each of its streams
+// keeps up to that many bytes, plus their notes, and nothing caps the streams
+// of an instance together. rep is the Reporter the compile filled.
 func WarnUnboundedMemory(cfg config.BuildConfig, rep *Reporter) {
-	if rep == nil || !rep.Backtracking || cfg.MaxMemory.IsSet() {
+	if cfg.MaxMemory.IsSet() || rep == nil {
+		return
+	}
+	// Only a find whose read-past the compile found UNBOUNDED keeps up to
+	// unbounded_buffer: a bounded one ignores the key.
+	unbounded := map[string]bool{}
+	for _, p := range rep.Patterns {
+		for _, st := range p.Streams {
+			unbounded[st.Export] = unbounded[st.Export] || st.Unbounded
+		}
+	}
+	for _, rs := range rep.streamSets {
+		for _, st := range rs.Streams {
+			unbounded[st.Export] = unbounded[st.Export] || st.Unbounded
+		}
+	}
+	warnStream := func(owner string, st config.StreamingConfig) {
+		slog.Warn(fmt.Sprintf("%s keeps up to %s per stream (unbounded_buffer) and max_memory is not set: nothing limits the memory of all its open streams together",
+			owner, st.UnboundedBuffer),
+			"hint", "set max_memory (for example `max_memory: 64MiB`): a stream that would need more answers the out-of-memory error instead of growing memory")
+	}
+	for _, re := range cfg.Patterns {
+		if re.Streaming.On && re.FindFunc != "" && unbounded[re.FindFunc] {
+			warnStream(re.Owner(), re.Streaming)
+		}
+	}
+	for _, sc := range cfg.Sets {
+		if sc.Streaming.On && sc.Find != "" && unbounded[sc.Find] {
+			warnStream("set "+strconv.Quote(sc.Name), sc.Streaming)
+		}
+	}
+	if !rep.Backtracking {
 		return
 	}
 	slog.Warn("Backtracking engine selected and max_memory is not set: memory is not limited, possible out-of-memory on adversarial input",

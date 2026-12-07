@@ -35,7 +35,14 @@ const (
 	witKindMatch witKind = iota
 	witKindFind
 	witKindGroups
+	// A STREAMING match_func / find_func: a resource with no constructor
+	// argument, its methods push, finish, rebase and (find) next.
+	witKindStreamMatch
+	witKindStreamFind
 )
+
+// stream reports whether this export is a stream resource.
+func (k witKind) stream() bool { return k == witKindStreamMatch || k == witKindStreamFind }
 
 // iterates reports whether this export is a resource rather than a function.
 func (k witKind) iterates() bool { return k != witKindMatch }
@@ -104,15 +111,16 @@ func renderWit(cfg config.BuildConfig, pkg, world string, funcs []witFunc, sets 
 		// Emitted whenever the interface has any function: every return type
 		// carries it, DFA-only patterns included. A uniform ABI beats a
 		// per-pattern one and the adapter costs one compare.
-		b.WriteString("    /// Why an answer is unknown. backtrack-overflow: the Backtracking engine\n")
-		b.WriteString("    /// exhausted its frame budget. malformed-cache and out-of-order are never\n")
+		b.WriteString("    /// Why an answer is unknown. out-of-memory: the search could not get the\n")
+		b.WriteString("    /// memory it needed. malformed-cache and out-of-order are never\n")
 		b.WriteString("    /// returned by these functions — they belong to a set's overlapping find —\n")
 		b.WriteString("    /// and are listed so both interfaces share one error type.\n")
 		// A single-pattern export cannot return the second or third case — the
 		// answer cache belongs to sets — but the two interfaces share the error type's
 		// NAME, and a consumer that used both would see one enum with two
 		// different shapes. One spelling, both interfaces.
-		b.WriteString("    enum error-code { backtrack-overflow, malformed-cache, out-of-order }\n")
+		b.WriteString(errorCodeEnum(cfg))
+		b.WriteString(witMatcherStreamTypes(funcs))
 		for _, f := range funcs {
 			b.WriteString("\n")
 			for _, line := range strings.Split(f.doc, "\n") {
@@ -124,6 +132,10 @@ func renderWit(cfg config.BuildConfig, pkg, world string, funcs []witFunc, sets 
 			}
 			if !f.kind.iterates() {
 				fmt.Fprintf(&b, "    %s: %s;\n", f.kebab, f.sig)
+				continue
+			}
+			if f.kind.stream() {
+				b.WriteString(f.sig)
 				continue
 			}
 			// An iterating export is a RESOURCE: the constructor takes the
@@ -140,7 +152,7 @@ func renderWit(cfg config.BuildConfig, pkg, world string, funcs []witFunc, sets 
 		}
 		b.WriteString("}\n\n")
 	}
-	b.WriteString(renderWitSets(sets))
+	b.WriteString(renderWitSets(cfg, sets))
 
 	// The world exports only the interfaces that exist. A config with sets and
 	// no single-pattern funcs gets no empty `matcher`, and vice versa.
@@ -163,6 +175,7 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 	claimed := map[string]witFunc{}
 
 	for _, re := range cfg.Patterns {
+		streamMatch, streamFind := re.Streaming.On && re.MatchFunc != "", re.StreamsFind()
 		for _, c := range []struct {
 			field, name, doc, sig string
 			kind                  witKind
@@ -180,12 +193,21 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 			if c.name == "" {
 				continue
 			}
+			switch {
+			case c.field == "match_func" && streamMatch:
+				c.kind, c.doc = witKindStreamMatch, streamDoc("match_func")
+			case c.field == "find_func" && streamFind:
+				c.kind, c.doc = witKindStreamFind, streamDoc("find_func")
+			}
 			kebab, err := config.KebabIdent(c.name)
 			if err != nil {
 				return nil, fmt.Errorf("%s %q cannot be used as a WIT function name (%v): rename it, or use wasm_format: module",
 					c.field, c.name, err)
 			}
 			f := witFunc{kebab: kebab, origin: c.name, field: c.field, kind: c.kind, doc: c.doc, sig: c.sig}
+			if c.kind.stream() {
+				f.sig = streamResource(kebab, c.field, "find-step")
+			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
 					prev.field, prev.origin, c.field, c.name, kebab)
@@ -268,10 +290,22 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 		return "", nil, nil, nil, "", err
 	}
 	prefix = interfacePrefix(pkg, cfg.WitVersion)
+	resources := resourceNamesFrom(prefix, funcs)
+	// A streaming set's capabilities are stream resources too, keyed by
+	// their configured names, in the sets interface.
+	setsPrefix := setsInterfacePrefix(pkg, cfg.WitVersion)
+	for _, s := range sets {
+		for _, c := range s.streams {
+			if resources == nil {
+				resources = map[string]PatternResourceNames{}
+			}
+			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field)
+		}
+	}
 	return renderWit(cfg, pkg, world, funcs, sets),
 		exportNamesFrom(prefix, funcs),
-		resourceNamesFrom(prefix, funcs),
-		setExportNames(setsInterfacePrefix(pkg, cfg.WitVersion), sets),
+		resources,
+		setExportNames(setsPrefix, sets),
 		prefix, nil
 }
 
@@ -325,6 +359,15 @@ type PatternResourceNames struct {
 	// of the resource.new builtin within it.
 	ResourceImport string
 	ResourceNew    string
+	// Stream marks a STREAMING export's resource (a pattern's match_func or
+	// find_func, or a streaming set's capability): Push and Finish, Next on a
+	// `find` stream, Rebase on a `find` stream and a match_func; Field is its
+	// config key.
+	Stream bool
+	Field  string
+	Push   string
+	Finish string
+	Rebase string
 }
 
 // resourceNamesFrom builds the per-resource name table for the iterating
@@ -337,6 +380,10 @@ func resourceNamesFrom(prefix string, funcs []witFunc) map[string]PatternResourc
 		}
 		if out == nil {
 			out = map[string]PatternResourceNames{}
+		}
+		if f.kind.stream() {
+			out[f.origin] = streamResourceNames(prefix, f.kebab, f.field)
+			continue
 		}
 		out[f.origin] = PatternResourceNames{
 			Groups:         f.kind == witKindGroups,
@@ -376,4 +423,98 @@ func interfacePrefix(pkg, version string) string {
 		prefix += "@" + version
 	}
 	return prefix
+}
+
+// errorCodeEnum is an interface's error type: the three cases every
+// interface has, and the stream cases only when the config streams (D13 (1):
+// a config without streaming keeps its WIT byte for byte).
+func errorCodeEnum(cfg config.BuildConfig) string {
+	if !cfg.AnyStreaming() {
+		return "    enum error-code { out-of-memory, malformed-cache, out-of-order }\n"
+	}
+	return "    /// The stream cases: stream-finished — push or finish after finish;\n" +
+		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
+		"    /// position would pass 2^32 - 1 (rebase first); unbounded-buffer-cap — more\n" +
+		"    /// kept bytes than unbounded_buffer allows, the stream is dead; rebase-not-now —\n" +
+		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
+		"    /// attempt alive for more than 2 GiB, the stream is dead.\n" +
+		"    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old }\n"
+}
+
+// witMatcherStreamTypes are the types the matcher interface's streams use.
+func witMatcherStreamTypes(funcs []witFunc) string {
+	for _, f := range funcs {
+		if f.kind == witKindStreamFind {
+			return "\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
+				"    /// max_input_buffer is full: step, then push the rest), or complete —\n" +
+				"    /// nothing more can be reported, nothing taken.\n" +
+				"    variant push-result { taken(u32), complete }\n" +
+				"\n    /// One step of a find stream: matches, as stream positions; need-input with\n" +
+				"    /// the keep count (the last bytes pushed a match not reported yet can\n" +
+				"    /// still start in); done.\n" +
+				"    variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }\n"
+		}
+	}
+	return ""
+}
+
+// streamDoc is a stream resource's doc comment.
+func streamDoc(field string) string {
+	switch field {
+	case "match_func":
+		return "A STREAM of the input, pushed in chunks: finish answers whether the whole\ninput matched, with its end as a stream position. push answers true once\nno continuation can match."
+	case "find_func", "find":
+		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, need-input when every byte pushed has been\nread, done at the end. Positions count from rebase's origin."
+	case "scan_any":
+		return "A STREAM of the input: some(id) of a pattern that matches somewhere, from\nthe push that found it, or from finish."
+	case "match_any":
+		return "A STREAM of the input: finish answers some(id) of a pattern that matches\nthe WHOLE input. push answers true once none can."
+	}
+	return "A STREAM of the input: the ids found, from each push and from finish,\nascending within each answer."
+}
+
+// streamResource is a stream resource's WIT; step is the find stream's step
+// type.
+func streamResource(kebab, field, step string) string {
+	var push, finish string
+	rebase := false
+	switch field {
+	case "find_func", "find":
+		push, finish, rebase = "result<push-result, error-code>", "result<_, error-code>", true
+	case "match_func":
+		push, finish, rebase = "result<bool, error-code>", "result<option<u32>, error-code>", true
+	case "match_any":
+		push, finish = "result<bool, error-code>", "result<option<u32>, error-code>"
+	case "scan_any":
+		push, finish = "result<scan-push, error-code>", "result<option<u32>, error-code>"
+	default: // scan_all, match_all
+		push, finish = "result<ids-push, error-code>", "result<list<u32>, error-code>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+	if field == "find_func" || field == "find" {
+		fmt.Fprintf(&b, "        next: func() -> result<%s, error-code>;\n", step)
+	}
+	fmt.Fprintf(&b, "        finish: func() -> %s;\n", finish)
+	if rebase {
+		b.WriteString("        rebase: func(origin: u32) -> result<_, error-code>;\n")
+	}
+	b.WriteString("    }\n")
+	return b.String()
+}
+
+// streamResourceNames is a stream resource's canonical names.
+func streamResourceNames(prefix, kebab, field string) PatternResourceNames {
+	n := PatternResourceNames{Stream: true, Field: field,
+		Constructor: prefix + "#[constructor]" + kebab,
+		Push:        prefix + "#[method]" + kebab + ".push",
+		Finish:      prefix + "#[method]" + kebab + ".finish",
+		Dtor:        prefix + "#[dtor]" + kebab, ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + kebab}
+	if field == "find_func" || field == "find" {
+		n.Next = prefix + "#[method]" + kebab + ".next"
+	}
+	if field == "find_func" || field == "find" || field == "match_func" {
+		n.Rebase = prefix + "#[method]" + kebab + ".rebase"
+	}
+	return n
 }

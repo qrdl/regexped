@@ -19,6 +19,9 @@ func main() {
 
 	count := 0
 	scanIter := scan_secrets(input, 0)
+	// Close is mandatory: it gives the iterator's memory back to max_memory's
+	// count at once.
+	defer scanIter.Close()
 	for match := range scanIter.Matches() {
 		matched := string(input[match.Start:match.End])
 		fmt.Printf("[%s] at %d..%d: %s\n", ScannerPatternName(match.PatternID), match.Start, match.End, matched)

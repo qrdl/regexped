@@ -94,6 +94,9 @@ func TestGeneratedStubsCompile(t *testing.T) {
 			// hands over to the Backtracking find): the C iterator slices one
 			// caller buffer into the two.
 			{Name: "notes_memo", Regexp: `(?:\ba|b\B)*c|a`, FindFunc: "notes_memo_find"},
+			// A groups iterator with no search block: under max_memory it
+			// still counts its slots.
+			{Name: "plain_groups", Regexp: `(x)y`, GroupsFunc: "plain_groups"},
 		},
 		Sets: []config.SetConfig{{
 			Name:     "split",
@@ -232,10 +235,22 @@ func TestGeneratedStubsCompile(t *testing.T) {
 		}
 	}
 
+	// Each again under max_memory: the merged stubs then COUNT every buffer
+	// (memcount.go), which is code no other variant generates.
+	capped := func(c config.BuildConfig) config.BuildConfig {
+		mm, err := config.ParseMemorySize("512MiB")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.MaxMemory = mm
+		return c
+	}
 	for _, variant := range []struct {
 		suffix string
 		cfg    config.BuildConfig
-	}{{"", cfg}, {"-sets-only", setsOnly}, {"-sets-only-bt", setsOnlyBT}, {"-sweep-only", sweepOnly}} {
+	}{{"", cfg}, {"-sets-only", setsOnly}, {"-sets-only-bt", setsOnlyBT}, {"-sweep-only", sweepOnly},
+		{"-max-memory", capped(cfg)}, {"-sets-only-max-memory", capped(setsOnly)},
+		{"-sets-only-bt-max-memory", capped(setsOnlyBT)}, {"-sweep-only-max-memory", capped(sweepOnly)}} {
 		for _, lang := range []struct {
 			name     string
 			file     string
@@ -515,6 +530,81 @@ func TestGeneratedCLinksFreestanding(t *testing.T) {
 	run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-DRX_SET_CACHE=0",
 		"-Wl,--no-entry", "-Wl,--export=run", "-o", filepath.Join(dir, "out.wasm"),
 		filepath.Join(dir, "main.c"), filepath.Join(dir, "stubs.c"))
+}
+
+// TestGeneratedCLinksEveryFunctionNoLibc links EVERY function a C stub
+// defines (--export-all keeps each one) with no libc and no bulk memory, at
+// every optimisation level, for both output kinds, with and without
+// max_memory. clang turns the stub's zeroing loops into memset calls from -O2
+// (a find's <f>_init, <f>_set_notes) and -Os (a stream's <f>_open), which only
+// the stub's weak memset can resolve here.
+func TestGeneratedCLinksEveryFunctionNoLibc(t *testing.T) {
+	if testing.Short() {
+		t.Skip("compiling generated stubs is slow; skipped in -short")
+	}
+	clang := wasiClang(t)
+	if clang == "" {
+		t.Skip("no clang that targets wasm32-wasi: the no-libc link is unchecked here")
+	}
+	kb, err := config.ParseMemorySize("64KiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm, err := config.ParseMemorySize("64MiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unb := config.StreamingConfig{On: true, UnboundedBuffer: kb}
+	every := func(component, capped bool) config.BuildConfig {
+		cfg := config.BuildConfig{
+			ImportModule: "every",
+			Patterns: []config.PatternEntry{
+				{Name: "mail", Regexp: `(?<user>[a-z]+)@(?<host>[a-z.]+)`, MatchFunc: "mail_match",
+					FindFunc: "mail_find", GroupsFunc: "mail_groups", Streaming: config.StreamingConfig{On: true}},
+				{Name: "bt", Regexp: `^(aa|a)*b`, FindFunc: "bt_find", GroupsFunc: "bt_groups"},
+				{Name: "notes", Regexp: `a*b|a`, FindFunc: "notes_find"},
+				{Name: "unb", Regexp: `a\w*z|a`, FindFunc: "unb_find", Streaming: unb},
+				{Name: "digits", Regexp: `[0-9]+`},
+			},
+			Sets: []config.SetConfig{
+				{Name: "gated", Patterns: config.PatternSelector{Names: []string{"mail", "digits"}},
+					MatchAny: "g_match_any", MatchAll: "g_match_all", ScanAny: "g_scan_any", ScanAll: "g_scan_all",
+					Find: "g_find"},
+				{Name: "ovl", Patterns: config.PatternSelector{Names: []string{"digits"}}, Regexps: []string{`[a-z]+`},
+					Find: "o_find", Overlapping: true},
+				{Name: "streamed", Regexps: []string{`[0-9]+`, `x\w*y|x`}, MatchAny: "s_match_any", MatchAll: "s_match_all",
+					ScanAny: "s_scan_any", ScanAll: "s_scan_all", Find: "s_find", Streaming: unb},
+			},
+		}
+		if component {
+			cfg.WasmFormat = "component"
+			cfg.WasmFile = "every.wasm"
+		} else {
+			cfg.Output = "merged.wasm"
+			cfg.Sets[0].Hints = []string{"batch-find"}
+		}
+		if capped {
+			cfg.MaxMemory = mm
+		}
+		return cfg
+	}
+	for _, component := range []bool{false, true} {
+		for _, capped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("component=%v max_memory=%v", component, capped), func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := every(component, capped)
+				cfg.StubFile = "stubs.h"
+				if err := cStub(cfg, filepath.Join(dir, "stubs.h")); err != nil {
+					t.Fatalf("generate C stub: %v", err)
+				}
+				for _, o := range []string{"-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"} {
+					run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-DRX_SET_CACHE=0", "-mno-bulk-memory",
+						o, "-Wall", "-Werror", "-Wl,--no-entry", "-Wl,--export-all",
+						"-o", filepath.Join(dir, "out"+o+".wasm"), filepath.Join(dir, "stubs.c"))
+				}
+			})
+		}
+	}
 }
 
 // freestandingCfg is a cache-eligible overlapping set and nothing else: the

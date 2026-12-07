@@ -603,7 +603,7 @@ func TestBTFallbackScratchComponent(t *testing.T) {
 				ret := h.call(n.Next, handle)
 				data := h.mem.UnsafeData(h.store)
 				if data[ret] == 1 {
-					t.Fatalf("next reported an error (backtrack-overflow): the search did not get its memory")
+					t.Fatalf("next reported an error (out-of-memory): the search did not get its memory")
 				}
 				ptr := int32(h.u32(ret + 4))
 				loc := regexp.MustCompile(pattern).FindStringSubmatchIndex(input)

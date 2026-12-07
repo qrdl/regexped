@@ -92,8 +92,8 @@ const (
 //
 //	(ptr, len[, start]) → retptr
 //
-// Inner: the same parameters → i32, a pattern id, -1 for no match, or -2 for a
-// Backtracking frame-budget overflow. nParams is 2 for match_any and 3 for
+// Inner: the same parameters → i32, a pattern id, -1 for no match, or -2 when a
+// Backtracking search's memory could not grow. nParams is 2 for match_any and 3 for
 // scan_any, whose `start` is a real parameter of the raw export.
 //
 // The shape is the single-pattern match adapter's, and the two are NOT shared
@@ -822,7 +822,7 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	b = append(b, 0x41, 0x00)
 	b = append(b, 0x48) // i32.lt_s
 	b = append(b, 0x04, 0x40)
-	// The error-code discriminant: 0 backtrack-overflow, 1 malformed-cache,
+	// The error-code discriminant: 0 out-of-memory, 1 malformed-cache,
 	// 2 out-of-order. Computed once and used twice — written into the result
 	// area now, and stored as repDone state 2, 3 or 4 so a later call can
 	// re-report it.

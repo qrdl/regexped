@@ -52,7 +52,7 @@ const (
 	// distinction no caller can act on.
 	//
 	// Hosts must surface it as an error, never as "no match". See
-	// docs/engines.md ("Frame budget and the -2 sentinel").
+	// docs/engines.md ("Out of memory: the -2 sentinel").
 	BTStackOverflow = -2
 
 	// OverlapCacheMalformed is returned when an overlapping `find` is handed an
@@ -397,4 +397,72 @@ const (
 	FindScratchBlocksCountOff = 20
 	// FindScratchBlocksBytes is the size of a descriptor that names blocks.
 	FindScratchBlocksBytes = 24
+)
+
+// ── Streams ─────────────────────────────────────────────────────────────────
+//
+// A streaming export's raw ABI (docs/wasm.md). Every stream call takes the
+// address of the stream's STATE BLOCK, which the caller of the export holds —
+// in memory 0 in every build, the host's in an embedded one — and whose size
+// the stub learns from compile.StreamSize. The module stores offsets in it,
+// never an address, and allocates nothing for a stream.
+//
+// A ONE-SHOT stream (match_func; the set capabilities but `find`) scans each
+// chunk in place: `<f>_push(a, ptr, len, out)` and `<f>_finish(a, out)`
+// return an i64, the STATUS in the high 32 bits (signed) and the number of
+// answers written to `out` in the low 32. A match_func stream is a
+// whole-input match: its answer comes from finish, and its rebase floor is 0.
+const (
+	// StreamComplete is a push's status when the stream is finished — its
+	// answer cannot change any more. NOT an error: nothing is taken.
+	StreamComplete = -1
+	// StreamBlockTooSmall: `<f>_open` was handed a state block smaller than
+	// the module needs (a stub built from another config).
+	StreamBlockTooSmall = -8
+	// StreamFinished: `push` or `finish` after `finish`.
+	StreamFinished = -12
+	// StreamBelowFloor: `rebase(y)` with y below the stream's floor; nothing
+	// changed.
+	StreamBelowFloor = -13
+	// StreamPositionOverflow: a push whose bytes would take a position past
+	// 2³² − 1; nothing taken. Rebase first.
+	StreamPositionOverflow = -14
+	// StreamUnboundedBufferCap: a `find` stream would keep more bytes than its
+	// unbounded_buffer allows. FATAL: the stream is dead.
+	StreamUnboundedBufferCap = -15
+	// StreamRebaseNotNow: `rebase` on a `find` stream other than on a new
+	// stream or after NEED INPUT with no byte taken since; nothing changed.
+	StreamRebaseNotNow = -16
+	// StreamAttemptTooOld: a `find` stream's attempt has been alive for more
+	// than 2³¹ bytes (its keep count would pass 2 GiB), answered by next in
+	// place of NEED INPUT. FATAL: the stream is dead.
+	StreamAttemptTooOld = -17
+)
+
+// A `find` stream's next (<f>_next(a, i, n, n_size, out, cap) -> i32): n ≥ 1
+// results written to out, 0 NEED INPUT with the keep count (u32) in out,
+// StreamNextDone when nothing more will come, StreamNextWantNotes when the
+// stream needs its notes buffer (the size it wants, u32, in out), < 0 an
+// error.
+const (
+	StreamNextDone      = 0x40000000
+	StreamNextWantNotes = 0x40000001
+	// StreamFindEntryBytes is one `find_func` result in out: start, end (u32).
+	StreamFindEntryBytes = 8
+	// StreamSetFindEntryBytes is one set `find` result in out: id, start, end
+	// (u32).
+	StreamSetFindEntryBytes = 12
+	// StreamFindFlagsOff is the offset of a `find` stream's flags word in its
+	// state block, and StreamFindArmed the flag that arms its notes. Only a
+	// harness writes it, after open, to have notes from the first byte (the
+	// notes-armed drives); a stub never does.
+	StreamFindFlagsOff = 32
+	StreamFindArmed    = 8
+)
+
+// StreamMatchEndBytes is a match_func stream's answer in `out`: its end, a
+// u32. A stream's answer area is at least StreamOutMinBytes.
+const (
+	StreamMatchEndBytes = 4
+	StreamOutMinBytes   = 8
 )

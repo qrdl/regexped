@@ -33,7 +33,7 @@ Unlike the Rust stubs, no `mod` wrapping is needed. Each stub file is a standalo
 func <match_func>(input []byte) (end uint, ok bool, err error)
 ```
 
-Tries to match the pattern at position 0 of `input`. Returns the **end position** (exclusive), `ok=false` if the input does not match, or a non-nil `err` if the engine could not answer — see [Backtracking stack overflow](#backtracking-stack-overflow).
+Tries to match the pattern at position 0 of `input`. Returns the **end position** (exclusive), `ok=false` if the input does not match, or a non-nil `err` if the engine could not answer — see [Out of memory](#out-of-memory).
 
 The position is unsigned: it cannot be negative, and the comma-ok bool already carries "no match", so nothing here needs a `-1`.
 
@@ -53,14 +53,18 @@ if end, ok, err := url_match(input); err != nil {
 func <find_func>(input []byte, offset uint) *<find_func>Iter
 func (iter *<find_func>Iter) Matches() iter.Seq2[uint, uint]
 func (iter *<find_func>Iter) Err() error
+func (iter *<find_func>Iter) Close()
 ```
 
 Yields all non-overlapping matches as absolute `(start, end)` byte positions. After a zero-length match the iterator advances by one byte to avoid infinite loops, and — following Go's `FindAllIndex` — an empty match beginning exactly where the previous reported match ended is not reported.
 
 **Check `Err()` after the loop.** `iter.Seq2`'s two slots are already spent on `(start, end)`, so the error cannot ride on the item the way Rust's does. This is `database/sql`'s shape, and it carries `sql.Rows`' hazard: an unchecked `Err()` means a silently truncated match list.
 
+**`Close()` is MANDATORY** for every iterator — `find_func`, `groups_func` and a set's `find` — typically with `defer` right after creating it. The garbage collector frees the iterator's memory either way; `Close()` takes its bytes off the [`max_memory`](cli.md#max_memory--a-cap-on-the-modules-memory) count the stub keeps in a merged build. **An iterator not closed may lead to false `ErrOutOfMemory` errors when `max_memory` is set**: its bytes stay counted, and later searches are refused memory that is in fact free. A second `Close()` does nothing; ranging a closed iterator yields nothing.
+
 ```go
 findIter := find_token(input, 0)
+defer findIter.Close()
 for start, end := range findIter.Matches() {
     fmt.Printf("match at %d..%d: %q\n", start, end, input[start:end])
 }
@@ -77,6 +81,7 @@ if err := findIter.Err(); err != nil {
 func <groups_func>(input []byte, offset uint) *<groups_func>Iter
 func (iter *<groups_func>Iter) Matches() iter.Seq[[]Span]
 func (iter *<groups_func>Iter) Err() error
+func (iter *<groups_func>Iter) Close()
 
 type Span struct {
     Start, End uint
@@ -90,6 +95,7 @@ Iterates the non-overlapping **matches** at or after `offset` — one step per m
 
 ```go
 groupsIter := parse_groups(input, 0)
+defer groupsIter.Close()
 for match := range groupsIter.Matches() {
     if host := match[parse_groups_host]; host.Ok {
         fmt.Printf("host: %q\n", input[host.Start:host.End])
@@ -138,8 +144,8 @@ Duplicate or colliding group names are rejected at **config load**: `regexp/synt
 | Config field | Generated function | Return type |
 |---|---|---|
 | `match_func` | `<func>(input []byte)` | `(end uint, ok bool, err error)` |
-| `find_func` | `<func>(input []byte, offset uint)` | `*<func>Iter` — `Matches() iter.Seq2[uint, uint]`, `Err() error` |
-| `groups_func` | `<func>(input []byte, offset uint)` | `*<func>Iter` — `Matches() iter.Seq[[]Span]`, `Err() error` |
+| `find_func` | `<func>(input []byte, offset uint)` | `*<func>Iter` — `Matches() iter.Seq2[uint, uint]`, `Err() error`, `Close()` (mandatory) |
+| `groups_func` | `<func>(input []byte, offset uint)` | `*<func>Iter` — `Matches() iter.Seq[[]Span]`, `Err() error`, `Close()` (mandatory) |
 
 `named_groups_func` is **retired**; `groups_func` carries names through generated index constants plus `<func>_index` and `<func>_names`.
 
@@ -194,6 +200,7 @@ func <scan_all>(input []byte, offset uint) (iter.Seq[int], error)
 func <find>(input []byte, offset uint) *<find>Iter
 func (iter *<find>Iter) Matches() iter.Seq[SetMatch]
 func (iter *<find>Iter) Err() error
+func (iter *<find>Iter) Close()
 ```
 
 `<match_all>` and `<scan_all>` are iterators rather than slices: the ABI hands
@@ -206,6 +213,7 @@ what makes it cheap.
 
 ```go
 scanIter := scan_secrets(input, 0)
+defer scanIter.Close() // mandatory, as for every iterator
 for match := range scanIter.Matches() {
     fmt.Println(match.PatternID, match.Start, match.End)
 }
@@ -294,7 +302,7 @@ one: a FastEdge HTTP app, with a Makefile for every step.
 
 The API is the WIT's, in Go: every call returns a `witTypes.Result`, and
 `ErrorCode` is the engine's "answer unknown"
-([Backtracking stack overflow](#backtracking-stack-overflow)), never "no
+([Out of memory](#out-of-memory)), never "no
 match". For a pattern with `match_func: is_url`, `find_func: find_urls`,
 `groups_func: url_parts`, and a set `s` declaring every capability:
 
@@ -326,6 +334,41 @@ hello-world `wasi:http` app, built with Go 1.27.3, has 1.58 MB of code.
 `encoding/json` took the `ua-parser` example's from 1.74 MB to 3.09 MB, which
 is why it writes its JSON by hand.
 
+## Streams
+
+An entry with [`streaming:`](streaming.md) gets a STREAM per streamable export
+instead of the whole-input function:
+
+```go
+func error_lines() (*error_linesStream, error)   // find_func; also a set's find
+func word() (*wordStream, error)                 // match_func; also scan_*/match_*
+
+func (s *error_linesStream) Push(chunk []byte) (n uint, complete bool, err error)
+func (s *error_linesStream) Step() (Step[StreamSpan], error)
+func (s *error_linesStream) Finish() error
+func (s *error_linesStream) Rebase(y uint) error
+func (s *error_linesStream) Close()              // MANDATORY
+
+type Step[M any] struct {
+	Kind  StepKind // StepMatch, StepNeedInput, StepDone
+	Match M
+	Keep  uint     // StepNeedInput on a find stream: the keep count
+}
+```
+
+`Step`'s `Match` is a `StreamSpan{Start, End}` for `find_func`, a `SetMatch`
+for a set's `find`, a `uint` (the input's end, or a member's id) for the
+others. `Push` returns the bytes it took — fewer than the chunk when the input
+buffer is at `max_input_buffer`: step, then push the rest — and `complete` once
+nothing more can be reported. It copies the chunk, so the slice is free when it
+returns. `Close` is mandatory: it gives the stream's buffers back, and with
+`max_memory` set, their bytes to the count. The stream errors are `ErrOutOfMemory`, `ErrStreamFinished`,
+`ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`,
+`ErrRebaseNotNow`, `ErrAttemptTooOld` — test with `errors.Is`. A stream behind
+goroutines and channels is [csv-stream](../examples/wasmtime/go/csv-stream);
+one stopped at its first answer, its reader cancelled, is
+[secrets-gate](../examples/wasmtime/go/secrets-gate).
+
 ## Notes
 
 - The `unsafe` FFI call is hidden inside the generated stub; your application code only sees safe Go functions.
@@ -354,14 +397,14 @@ for the rest of the scan, so a (state, position) one call ruled out stays ruled
 out. The module carries a second copy of its fallback body that reads the memo
 from this merged build's own memory, which is what lets it keep one.
 
-## Backtracking stack overflow
+## Out of memory
 
-A pattern compiled to the Backtracking engine hands any call its ordinary body cannot finish — too much backtracking, or an input past its compile-time frame stack or memo — to a fallback body that sizes that memory from the input. Only when the memory cannot be had (linear memory cannot grow any further: WASM32's 4 GiB, or a lower limit the host set) does the engine give up. It then cannot say whether the input matches, so the WASM returns a distinct `-2` sentinel rather than "no match".
+A search sometimes needs memory that grows with the input: a Backtracking pattern's frame stack and memo, a search's notes, a set's answer cache. When that memory cannot be had — the allocator fails, or linear memory cannot grow any further (WASM32's 4 GiB, the config's `max_memory`, or a lower limit the host set) — the search stops unfinished. It then cannot say whether the input matches, so it answers a distinct `-2` sentinel rather than "no match". The error is named after what happened, out of memory, and not after the engine that was running. In a merged build the stub answers it too when a buffer it would allocate for a search — notes, a memo, a search block — would pass `max_memory`: it counts what its iterators hold (see [cli.md](cli.md#max_memory--a-cap-on-the-modules-memory), "What it counts"); an iterator whose own buffers do not fit answers it at its first step.
 
 The generated wrapper **returns it**. It used to panic; a panic unwinding out of an FFI wrapper is a poor fit for a library, and Go reports failure by returning it.
 
 ```go
-var ErrBacktrackOverflow = errors.New("regexped: backtracking stack overflow — ...")
+var ErrOutOfMemory = errors.New("regexped: out of memory — ...")
 var ErrMalformedCache = errors.New("regexped: the overlapping answer cache's header is malformed — ...")
 ```
 
@@ -375,9 +418,9 @@ Test for it with `errors.Is`. Where it appears depends on when the failure can o
 
 **`Err()` can be skipped, and skipping it truncates silently.** That is the same hazard `sql.Rows` and `bufio.Scanner` carry — `golangci-lint` ships `rowserrcheck` for the `sql.Rows` case specifically, and there is no equivalent for these types. Go offers no un-skippable option: `for match := range seq2` legally drops the error variable too, so the choice was between two ignorable designs and this is the one Go programmers already know.
 
-The iterators also stop for good once they record an error. That is required rather than tidy: the overflow is deterministic and the failing call does not advance the offset, so an iterator that kept going would re-run the identical call forever.
+The iterators also stop for good once they record an error. That is required rather than tidy: the error is deterministic and the failing call does not advance the offset, so an iterator that kept going would re-run the identical call forever.
 
-This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough to pass the budget. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
+This is rare: it needs a pattern that keeps an untried alternation branch live as input is consumed (for example `(?:ab|cd)*?x`), and an input long enough that the memory it needs cannot be had. But when it happens the honest answer is "unknown", and treating it as "no match" would be an input-length-dependent false negative. See [engines.md](engines.md) for the budget formula and which pattern shapes can reach it.
 
 ### When the answer cache is allocated
 
@@ -397,7 +440,7 @@ left (see [wasm.md](wasm.md)) — this is a LIMITATION of this stub. Set
 An `overlapping: true` set's `find` reads a caller-owned region — the answer
 cache — and returns a distinct **`-4`** when its header contradicts itself: a
 stride below 1, or a layout that is not one a sweep would have written. Like the
-backtracking sentinel it means UNKNOWN, not finished: the drive stopped without
+out-of-memory sentinel it means UNKNOWN, not finished: the drive stopped without
 knowing what remained.
 
 The generated iterator cannot produce it: it sizes the region and writes the stride
@@ -405,7 +448,7 @@ from one formula when it is created, so seeing it means something outside the
 stub wrote into the region.
 
 The `find` iterator records **`ErrMalformedCache`** and stops; read it with
-`Err()` after the loop, exactly as for the backtracking sentinel.
+`Err()` after the loop, exactly as for `ErrOutOfMemory`.
 
 ### A scan that goes backwards
 

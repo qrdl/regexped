@@ -281,7 +281,7 @@ func FuzzCorrectness(f *testing.F) {
 		expected := ref.FindStringIndex(input)
 		span, ok, hang, runErr := runWasmFind(wasmBytes, input)
 		if errors.Is(runErr, errBTOverflow) {
-			t.Skip("backtracking frame budget exhausted")
+			t.Skip("backtracking memory could not grow (-2)")
 		}
 		if runErr != nil {
 			t.Fatalf("wasm error: pat=%q input=%q: %v", pat, input, runErr)
@@ -545,8 +545,8 @@ func skipPattern(pat, input string) string {
 
 // isResourceCeiling reports whether a compile error is a legitimate, documented
 // resource ceiling rather than a bug. These are surfaced as typed errors on
-// purpose (contrast the Backtracking frame budget, whose *runtime* ceiling was
-// silent until it got its own sentinel).
+// purpose (contrast Backtracking running out of search memory, a *runtime*
+// ceiling that was silent until it got its own sentinel).
 func isResourceCeiling(err error) bool {
 	return errors.Is(err, errCompileTooSlow) ||
 		errors.Is(err, compile.ErrBTProgramTooLarge) ||
@@ -627,7 +627,7 @@ func FuzzMatch(f *testing.F) {
 
 		end, ok, hang, runErr := runWasmMatch(wasmBytes, input)
 		if errors.Is(runErr, errBTOverflow) {
-			t.Skip("backtracking frame budget exhausted")
+			t.Skip("backtracking memory could not grow (-2)")
 		}
 		if runErr != nil {
 			t.Fatalf("wasm error: pat=%q input=%q: %v", pat, input, runErr)
@@ -690,7 +690,7 @@ func FuzzGroups(f *testing.F) {
 		want := ref.FindStringSubmatchIndex(input)
 		got, ok, hang, runErr := runWasmGroupsPath(wasmBytes, input, numGroups)
 		if errors.Is(runErr, errBTOverflow) {
-			t.Skip("backtracking frame budget exhausted")
+			t.Skip("backtracking memory could not grow (-2)")
 		}
 		if runErr != nil {
 			t.Fatalf("wasm error: pat=%q input=%q: %v", pat, input, runErr)
@@ -877,7 +877,7 @@ func FuzzGroupsBothEngines(f *testing.F) {
 				// answers fine, so the cross-engine comparison below is not
 				// meaningful for this input — skip the whole case, not just
 				// this engine.
-				t.Skip("backtracking frame budget exhausted")
+				t.Skip("backtracking memory could not grow (-2)")
 			}
 			if runErr != nil {
 				t.Fatalf("wasm error (engine=%v): pat=%q input=%q: %v", eng, pat, input, runErr)
@@ -976,7 +976,7 @@ func checkSetFindAllStarts(t *testing.T, pats []string, refs []*regexp.Regexp, i
 			pat1, pat2, input, runErr)
 	}
 	if errors.Is(runErr, errBTOverflow) {
-		t.Skip("backtracking frame budget exhausted")
+		t.Skip("backtracking memory could not grow (-2)")
 	}
 	if runErr != nil {
 		t.Fatalf("wasm error: pats=%q,%q input=%q: %v", pat1, pat2, input, runErr)

@@ -1709,3 +1709,121 @@ __attribute__((export_name("drive"))) int drive(void) {
 		t.Fatalf("drive(): %v\n%s (the number is the failing check)", err, out)
 	}
 }
+
+// streamParityCfg streams every kind of export: a pattern's match_func and
+// find_func, and a set with all five capabilities.
+func streamParityCfg() config.BuildConfig {
+	on := config.StreamingConfig{On: true}
+	return config.BuildConfig{
+		WasmFormat:   "component",
+		ImportModule: "streams",
+		WasmFile:     "streams.wasm",
+		Patterns: []config.PatternEntry{
+			{Name: "tok", Regexp: `ghp_[A-Za-z0-9]{4}`, FindFunc: "findTok", MatchFunc: "matchTok", Streaming: on},
+			{Name: "lower", Regexp: `[a-z]+`},
+			{Name: "digits", Regexp: `[0-9]+`},
+		},
+		Sets: []config.SetConfig{{
+			Name: "runs", Patterns: config.PatternSelector{Names: []string{"lower", "digits"}},
+			MatchAny: "runs_match_any", MatchAll: "runs_match_all", ScanAny: "runs_scan_any",
+			ScanAll: "runs_scan_all", Find: "scan_runs", Streaming: on,
+		}},
+	}
+}
+
+// The streams' public API is the same in both formats, Rust and C.
+func TestComponentStreamStubsHaveIdenticalAPI(t *testing.T) {
+	component := streamParityCfg()
+	module := component
+	module.WasmFormat = ""
+
+	componentRust, err := genRustComponentStubFile(component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "m.rs")
+	if err := rustStub(module, p); err != nil {
+		t.Fatal(err)
+	}
+	moduleRust, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := publicAPI(componentRust), publicAPI(string(moduleRust))
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("Rust public API differs between formats.\n--- component ---\n%s\n--- module ---\n%s",
+			strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if !strings.Contains(strings.Join(got, "\n"), "scan_runs") {
+		t.Fatal("the extracted API has no stream; the extractor is broken, not the stub")
+	}
+
+	componentH, componentC, err := genCComponentStubFiles(component, "stub.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleH, _, err := genCStubFilesWithSets(module, "stub.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const anchor = "#ifndef REGEXPED_TYPES_DEFINED"
+	ci, mi := strings.Index(componentH, anchor), strings.Index(moduleH, anchor)
+	if ci < 0 || mi < 0 {
+		t.Fatal("could not locate the shared preamble in one of the headers")
+	}
+	if g, w := stripCFFIImports(componentH[ci:]), stripCFFIImports(moduleH[mi:]); g != w {
+		t.Errorf("C headers differ below the lead comment.\n--- component ---\n%s\n--- module ---\n%s", g, w)
+	}
+	for _, want := range []string{`__import_name__("[constructor]scan-runs")`, `__import_name__("[method]find-tok.next")`,
+		"rx_stream_err_", "cabi_realloc"} {
+		if !strings.Contains(componentC, want) {
+			t.Errorf("component .c lacks %s", want)
+		}
+	}
+}
+
+// A stream with no list-returning resource needs no allocator; the error map
+// rides with any stream.
+func TestCComponentStreamAllocatorOnlyForLists(t *testing.T) {
+	cfg := config.BuildConfig{WasmFormat: "component", ImportModule: "m", WasmFile: "m.wasm",
+		Patterns: []config.PatternEntry{{Regexp: `a+`, MatchFunc: "am", Streaming: config.StreamingConfig{On: true}}}}
+	_, c, err := genCComponentStubFiles(cfg, "stub.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(c, "cabi_realloc") || !strings.Contains(c, "rx_stream_err_") {
+		t.Errorf("match_func stream: allocator %v, error map %v", strings.Contains(c, "cabi_realloc"), strings.Contains(c, "rx_stream_err_"))
+	}
+}
+
+func TestWitSetStreamKebabPanicsOnDisagreement(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic for a stream with no WIT name")
+		}
+	}()
+	witSetStreamKebab(witSet{}, "nope")
+}
+
+// Every stream resource gets its canonical names: rebase where the kind has
+// one, next for a find stream.
+func TestComponentArtifactsNameStreams(t *testing.T) {
+	_, _, res, _, _, err := ComponentArtifactsWithSets(streamParityCfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][2]bool{"findTok": {true, true}, "matchTok": {false, true}, "scan_runs": {true, true},
+		"runs_scan_all": {false, false}, "runs_match_any": {false, false}} {
+		r, ok := res[name]
+		if !ok || !r.Stream || (r.Next != "") != want[0] || (r.Rebase != "") != want[1] || r.Push == "" || r.Finish == "" {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	// A sets-only config: the streams are the only resources.
+	sets := streamParityCfg()
+	sets.Patterns = sets.Patterns[1:]
+	_, _, res, _, _, err = ComponentArtifactsWithSets(sets)
+	if err != nil || !res["scan_runs"].Stream {
+		t.Errorf("sets only: %v %+v", err, res)
+	}
+}

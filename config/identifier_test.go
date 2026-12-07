@@ -384,7 +384,7 @@ func TestValidateExports_HelperCollisions(t *testing.T) {
 		{"c", "url_match", false},
 		// Go declares Span and the error value for every stub.
 		{"go", "Span", true},
-		{"go", "ErrBacktrackOverflow", true},
+		{"go", "ErrOutOfMemory", true},
 		// The out-of-order sentinel, declared beside the other two.
 		{"go", "ErrOutOfOrder", true},
 		{"c", "RX_ERR_OUT_OF_ORDER", true},
@@ -789,6 +789,28 @@ func TestValidateExports_GeneratorHelperCollisions(t *testing.T) {
 		{"x.as", "_ffi_m", []PatternEntry{{Name: "m", Regexp: "a", MatchFunc: "m"}}, nil},
 		{"x.as", "ffi_scan", nil, set},
 		{"x.as", "ffi_ova", nil, []SetConfig{{Name: "ov", MatchAny: "ova", Regexps: []string{`foo\w+`}}}},
+		// What a streaming stub declares (PR #45 review): private helpers,
+		// the stream errors, the names derived from a stream's exports, and
+		// the max_memory count's names.
+		{"x.js", "_resize", nil, nil},
+		{"x.ts", "_RxFindStream", nil, nil},
+		{"x.go", "ErrStreamFinished", nil, nil},
+		{"x.go", "StreamSpan", nil, nil},
+		{"x.as", "RX_ERR_STREAM_FINISHED", nil, nil},
+		{"x.as", "_rxMemTake", nil, nil},
+		{"x.as", "ffi_f_open", []PatternEntry{{Name: "f", Regexp: "a*b|a", FindFunc: "f"}}, nil},
+		{"x.as", "ffi_scan_next", nil, set},
+		{"x.as", "KV_GROUPS", kv, nil},
+		{"x.as", "kv_capture", kv, nil},
+		{"x.h", "rx_stream_copy_", nil, nil},
+		{"x.h", "RX_STREAM_MOVE_", nil, nil},
+		{"x.h", "rx_mem_take_", nil, nil},
+		{"x.h", "_ffi_f_push", []PatternEntry{{Name: "f", Regexp: "a*b|a", FindFunc: "f"}}, nil},
+		{"x.h", "_ffi_scan_discardable", nil, set},
+		{"x.rs", "rx_take", nil, nil},
+		{"x.rs", "rx_stream_error", nil, nil},
+		{"x.rs", "f_INPUT_LIMIT", []PatternEntry{{Name: "f", Regexp: "a*b|a", FindFunc: "f"}}, nil},
+		{"x.rs", "scan_NOTES_MAX", nil, set},
 	} {
 		cfg := &BuildConfig{
 			ImportModule: "m", StubFile: c.stub, Output: "out.wasm",

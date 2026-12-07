@@ -418,7 +418,7 @@ func runWasmSetFind(wasmBytes []byte, input string, numPatterns int) (matches []
 		n := int(res.(int32))
 		// A set CAN reach this now: a member whose fallback DFA exceeded
 		// max_fallback_states is admitted on the Backtracking engine
-		//, and an exhausted frame budget answers "unknown"
+		//, and a search whose memory could not grow answers "unknown"
 		// rather than "no match". Tested BEFORE the n <= 0 check below, which
 		// would otherwise read the sentinel as "no matches" and end the scan
 		// reporting success.

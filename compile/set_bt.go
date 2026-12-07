@@ -326,8 +326,8 @@ func allocAnchoredBTRegions(regions *btSharedRegions, anchored []*bucket, budget
 //	gated   (type 9): ... , gate_ptr                                       -> i32
 //
 // Returns the number of matches found (0 or 1 — a BT bucket holds one pattern
-// and answers about one position), or a NEGATIVE value when BT exhausted its
-// frame budget, which propagates outward as "result unknown".
+// and answers about one position), or a NEGATIVE value when BT's memory could
+// not grow (max_memory), which propagates outward as "result unknown".
 //
 // Params are positional; the locals follow.
 const (
@@ -401,7 +401,7 @@ func buildSetBTSuffixBody(regions *btSharedRegions,
 	// end = bt(ptr, len, 0): a member's body is slotless and writes no slots
 	b = call.emitCall(b, regions, btSufPtr, btSufLen, btSufEnd)
 
-	// Frame budget exhausted: the engine abandoned part of the search space and
+	// Memory could not grow: the engine abandoned part of the search space and
 	// does NOT know whether this pattern matched. Propagate it as a negative
 	// count — the convention `find` already uses for the same condition on the
 	// single-pattern batch path — rather than reporting a non-match, which

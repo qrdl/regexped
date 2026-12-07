@@ -49,6 +49,9 @@ func main() {
 
 	fmt.Println("\n=== find_sqli: find injection byte ranges in application log ===")
 	findIter := find_sqli([]byte(appLog), 0)
+	// Close is mandatory for every iterator: it gives the iterator's memory
+	// back to max_memory's count at once.
+	defer findIter.Close()
 	for start, end := range findIter.Matches() {
 		snippet := appLog[start:end]
 		if len(snippet) > 60 {
@@ -64,6 +67,7 @@ func main() {
 	fmt.Println("\n=== parse_sqli: extract injection type and payload ===")
 	// Named groups are generated index constants now, not a per-match map.
 	parseIter := parse_sqli([]byte(appLog), 0)
+	defer parseIter.Close()
 	for match := range parseIter.Matches() {
 		injectionType := match[parse_sqli_type]
 		payloadSpan := match[parse_sqli_payload]
@@ -83,10 +87,10 @@ func main() {
 	// and memo sized from the value — and the config's max_memory, 1 MiB, is
 	// barely above the module's own tables. The engine then stops and answers
 	// "unknown" instead of growing the module's memory further, and the stub
-	// reports that as ErrBacktrackOverflow. Unknown is NOT clean: a checker
+	// reports that as ErrOutOfMemory. Unknown is NOT clean: a checker
 	// should reject such a value.
 	hostile := "UNION" + strings.Repeat(" ", 64<<10)
-	if _, _, err := is_sqli([]byte(hostile)); errors.Is(err, ErrBacktrackOverflow) {
+	if _, _, err := is_sqli([]byte(hostile)); errors.Is(err, ErrOutOfMemory) {
 		fmt.Printf("  [unknown  ] %d-byte value: rejected, the search needed more than max_memory\n", len(hostile))
 	} else {
 		fmt.Fprintf(os.Stderr, "is_sqli: the hostile value was answered (err = %v); is max_memory set?\n", err)

@@ -73,6 +73,7 @@ Go's convention.
 
 ```go
 scanIter := scan_secrets(input, 0)
+defer scanIter.Close() // mandatory: gives its memory back to max_memory's count
 for m := range scanIter.Matches() {
     fmt.Printf("[%s] at %d..%d: %s\n",
         ScannerPatternName(m.PatternID), m.Start, m.End,

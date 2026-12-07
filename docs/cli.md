@@ -31,7 +31,8 @@ wit_version: "1.2.0"       # optional; component only. UNSET MEANS NO VERSION �
 stub_file: "src/stubs.rs"  # stub output file; extension determines type: .rs, .js, .ts, .go, .h, .wit
 stub_type: "rust"          # optional; overrides extension-based type inference: rust, js, ts, go, c, as, wit
 namespace:      "acme"     # optional; prefixes the fixed symbols a stub declares — Span, SetMatch,
-                           #   the error type, C's rx_match_t, rx_group_t and rx_set_match_t — so
+                           #   the error type, C's rx_match_t, rx_group_t and rx_set_match_t, and in
+                           #   Go, C and AssemblyScript a stream's step, push and error names — so
                            #   two stubs can share one package. It does NOT prefix names you choose:
                            #   func and capability names, or what a set's NAME derives
                            #   (<SET>_PATTERN_COUNT, <SET>_ID_SPACE, rx_<set>_scanner_t,
@@ -76,6 +77,7 @@ patterns:                  # optional when every regexp lives inside sets (their
     anchor_literal: '/api/v1/' # optional; the literal the find scans for — see "anchor_literal:" below
     byte_mode: false           # optional; see "byte_mode:" below
     # unicode: true            # optional (one or the other of these two); see "unicode:" below
+    streaming: true            # optional; match_func / find_func become STREAMS — see "streaming:" below
 
 sets:
   - name: "my_set"             # unique set name
@@ -91,6 +93,7 @@ sets:
     regexps: ['xox[bp]-\d+']   # optional; bare regexps private to this set (needs this or patterns:)
     hints: [batch-find]        # optional; see "hints:" below
     unicode: false             # optional; the set's mode — see "unicode:" below
+    # streaming: {max_input_buffer: 64KiB}   # optional; every capability becomes a STREAM
 ```
 
 > **Three set keys were retired and are now load errors.**
@@ -185,9 +188,9 @@ compile-only config (no `stub_type` and no `stub_file`), which generates no sour
 | `import_module` must not contain `"`, `\`, or control characters | `c`, `as` | Emitted only inside a quoted import attribute; a `"` closes the string early. This is the ONLY rule that applies to `import_module` itself: it is a wire string, so a keyword or a hyphen in it is fine. |
 | `wit_package` / `wit_world` must be WIT identifiers — `[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*` | every `wasm_format: component` config, and `stub_type: wit` | Emitted as the WIT package and world. Unset, they derive from `import_module` by kebab-casing; a name that cannot be represented (`_x`, `x__y`, `9x`, `my.mod`) is an error telling you to set `wit_package`, never a silent rename. |
 | Export names must not collide with a generator helper (`init`, `_exp`, `_mem`, `_staticTop`, `_bump`, `_regs`, `_enc`, `_align`, `_grow`, `_write`, `_stage`, `_open`, `_close`, `_att`, `_notes`, `_btmemo`, `_lazy`, `_offset`, `_u32`, plus `SetMatch` and `SetAnchor` for TS) | `js`, `ts` | These are declared by the generated module itself; a collision is a duplicate declaration. |
-| Export names must not collide with a generator helper (`Span`, `ErrBacktrackOverflow`, `ErrMalformedCache`, `ErrOutOfOrder`, `SetMatch`, `init`) | `go` | Same reason. `init` is reserved by the LANGUAGE: `func init` takes no arguments and returns nothing, so a stub function named `init` does not compile. |
-| Export names must not collide with a generator helper (`rx_match_t`, `rx_group_t`, `rx_set_match_t`, `RX_ERR_BT_OVERFLOW`, `RX_ERR_MALFORMED_CACHE`, `RX_ERR_OUT_OF_ORDER`, `RX_ERR_NULL_ARG`, `RX_ERR_RANGE`, `REGEXPED_TYPES_DEFINED`, and the component stub's `cabi_realloc`, `regexped_cabi_mark`, `regexped_cabi_release`, `regexped_cabi_foreign_allocator`, `rx_cabi_heap`, `rx_cabi_used`, `rx_cabi_copy`, `rx_cabi_u32`, `RX_CABI_EXPECT_OURS`, and the header's `rx_sqrt_` macro) | `c` | Same reason. The component stub's allocator helpers are deliberately NOT namespaced: every regexped stub in one guest shares them by name. |
-| Export names must not collide with a generator helper (`SetMatch`, `RX_ERR_BT_OVERFLOW`, `RX_ERR_MALFORMED_CACHE`, `RX_ERR_OUT_OF_ORDER`, `RX_ITER_ERROR`, `Span`) | `as` | Same reason. |
+| Export names must not collide with a generator helper (`Span`, `ErrOutOfMemory`, `ErrMalformedCache`, `ErrOutOfOrder`, `SetMatch`, `init`) | `go` | Same reason. `init` is reserved by the LANGUAGE: `func init` takes no arguments and returns nothing, so a stub function named `init` does not compile. |
+| Export names must not collide with a generator helper (`rx_match_t`, `rx_group_t`, `rx_set_match_t`, `RX_ERR_OUT_OF_MEMORY`, `RX_ERR_MALFORMED_CACHE`, `RX_ERR_OUT_OF_ORDER`, `RX_ERR_NULL_ARG`, `RX_ERR_RANGE`, `REGEXPED_TYPES_DEFINED`, and the component stub's `cabi_realloc`, `regexped_cabi_mark`, `regexped_cabi_release`, `regexped_cabi_foreign_allocator`, `rx_cabi_heap`, `rx_cabi_used`, `rx_cabi_copy`, `rx_cabi_u32`, `RX_CABI_EXPECT_OURS`, and the header's `rx_sqrt_` macro) | `c` | Same reason. The component stub's allocator helpers are deliberately NOT namespaced: every regexped stub in one guest shares them by name. |
+| Export names must not collide with a generator helper (`SetMatch`, `RX_ERR_OUT_OF_MEMORY`, `RX_ERR_MALFORMED_CACHE`, `RX_ERR_OUT_OF_ORDER`, `RX_ITER_ERROR`, `Span`) | `as` | Same reason. |
 | Export names must not collide with a package the stub imports (`errors`, `iter`, `unsafe`) | `go` | `func errors` beside `import "errors"` is a redeclaration, so the file does not build. |
 | Export names must not collide with a name from `<stddef.h>` (`size_t`, `ptrdiff_t`, `wchar_t`, `max_align_t`, `NULL`, `offsetof`) or `<stdlib.h>` (`malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`, `qsort`, … every function, type and macro it declares) | `c` | The header includes `<stddef.h>` always and `<stdlib.h>` when the answer cache is enabled; refused either way, so adding an overlapping set later does not break a config that builds today. |
 | Export names must not collide with a symbol DERIVED from a set's name: its pattern-count, id-space and batch-size constants and its name lookup — for a set `scanner`, `SCANNER_PATTERN_COUNT` / `scanner_pattern_name` in Rust, `SCANNER_PATTERN_COUNT` / `rx_scanner_pattern_name` / `rx_scanner_scanner_t` in C, `ScannerPatternCount` / `ScannerPatternName` in Go, `scannerPatternCount` / `scannerPatternName` in JS and TS, `SCANNER_PATTERN_COUNT` / `scannerPatternName` in AssemblyScript | all | The generator declares them beside the set's exports. All are reserved whether or not the set asks for batching or `emit_name_map`, or (C's scanner type) declares `find`, so turning any of them on never breaks a working config. |
@@ -198,7 +201,10 @@ compile-only config (no `stub_type` and no `stub_file`), which generates no sour
 | An export must not collide with a group-index constant: `<groups_func>_<group>` for each named capture group, in the `groups_func` name's casing style (`kv` + `k` → `kv_k`, `kvParse` + `k` → `kvParseK`) | `c`, `rust`, `go`, `as` | Each named group gets an index constant beside the exports. JS and TS key the groups' names in one object instead, so they declare none. |
 | An export must not collide with a helper named after another export: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`; `<func>_init`, `_next`, `_free`, `_notes_bytes`, `_set_notes` and `rx_<func>_iter_t` for every `find_func` and `groups_func`; `<FUNC>_GROUPS` for every `groups_func`; `<find>_init`, `_free`, `_notes_bytes`, `_set_notes`, `_cache_bytes`, `_set_cache`, `rx_<find>_cache_plan_`, `rx_<find>_cache_head_`, `rx_<find>_given_at_` for a set's `find` | `c` | The C stub declares them beside the exports, with these affixes whatever the name's casing. |
 | An export must not be named `rx_<find>_cache_plan_` for a set's `find` | `rust` | The Rust stub's answer-cache sizing function. |
-| An export must not collide with an import: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`, `ffi_<cap>` for every set capability | `as` | The AssemblyScript stub declares each import under that name beside the export. |
+| An export must not collide with an import: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`, `ffi_<cap>` for every set capability; nor with `<FUNC>_GROUPS` and `<func>_capture` for a `groups_func` | `as` | The AssemblyScript stub declares each import under that name beside the export, and a `groups_func`'s group count and capture accessor. |
+| Export names must not collide with a name a STREAMING stub declares for itself: the step and push names (`Step`, `Pushed` in Rust; `Step`, `StepKind`, `StepMatch`, `StepNeedInput`, `StepDone`, `StreamSpan` in Go; `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, `PUSH_COMPLETE` in JS, TS and AssemblyScript; `RX_STEP_MATCH`, `RX_STEP_NEED_INPUT`, `RX_STEP_DONE`, `RX_PUSH_COMPLETE` in C), the stream errors (Go's `ErrStreamFinished`, `ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`, `ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrStreamStatus`; `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD` in C and AssemblyScript, plus C's `RX_ERR_BLOCK_TOO_SMALL`), and the stub's private helpers (JS and TS: `_ex`, `_streamError`, `_streamErrors`, `_region`, `_resize`, `_drop`, `_units`, `_RxFindStream`, `_RxOneShotStream`, `_RxMatchStream`; C: `RX_STREAM_DEFINED`, `RX_STREAM_ALLOC`, `rx_stream_copy_`, `RX_STREAM_COPY_`, `RX_STREAM_MOVE_`; Rust: `rx_stream_error`; Go: `rxStreamError`) | all | Declared by a stub with a `streaming:` entry. Refused whether or not the config streams today, so turning streaming on never breaks a working config. |
+| Export names must not collide with a name the `max_memory` count declares: `rx_take`, `rx_give`, `RX_HELD`, `RX_MAX_MEMORY`, `RX_MODULE_MEMORY` (Rust); `rxMemHeld`, `rxMemTake`, `rxMemGive`, `rxMaxMemory`, `rxModuleMemory` (Go); `rx_mem_held_`, `rx_mem_take_`, `rx_mem_give_`, `rx_max_memory_`, `rx_module_memory_` (C); `_rxMemHeld`, `_rxMemTake`, `_rxMemGive`, `_RX_MAX_MEMORY`, `_RX_MODULE_MEMORY`, `_rxZeroed`, `_RX_REFUSED` (AssemblyScript) | `rust`, `go`, `c`, `as` | A merged build with `max_memory:` counts what its iterators and streams hold under these names. Refused whether or not `max_memory` is set. |
+| An export must not collide with a name a stream derives from another export that can stream (`match_func`, `find_func`, every set capability): the module exports `<f>_open`, `_push`, `_finish`, `_rebase`, `_discardable`, `_next`; the stream type `<f>Stream` (Go, TS; PascalCase in AssemblyScript) or `rx_<f>_stream_t` (C); C's `<f>_step`, `<f>_close`, `<f>_set_input`, `<f>_set_notes`, `<f>_input_min`, `<f>_notes_max` and its imports `_ffi_<f>_open` …; AssemblyScript's imports `ffi_<f>_open` …; Rust's `<f>_INPUT_LIMIT` and `<f>_NOTES_MAX` for a find stream | all | Reserved for every export that CAN stream, for the same reason. |
 | `namespace:` must be a valid identifier and not a reserved word | all | It is interpolated verbatim into generated identifiers in Go/JS/TS/AS/C. |
 | An export must not be the blank identifier `_` | all | Shape-legal, but `pub fn _` is invalid Rust and `func _()` is invalid Go. |
 | Capture group names must be usable as identifiers, unique, and not collide after sanitising | all, when `groups_func` is set | Group names become generated constants and a name→index lookup. `regexp/syntax` accepts `(?<a>x)(?<a>y)` and `(?<host>x)(?<Host>y)`; both would collapse to one generated symbol, so this check is ours. |
@@ -231,7 +237,7 @@ is ever left out of `find` or the scan pair to make a build succeed.
 | `max_set_bucket_size` | 128 bytes per `max_dfa_states` state | one set bucket's table | the member goes to another bucket (more buckets, a dearer walk) |
 | `max_split_table_size` | 4 MB (64 MB in Unicode mode) | the tables of one set's split members, in total | the rest of them take the Backtracking search |
 | `max_union_states` | 4,096 (16,384 in Unicode mode) | a set's union automata, while being built | a slower scan / probe route |
-| `max_memory` | none | the module's whole memory | a search answers `-2`; tables over it, or no page left for the Backtracking stack, is a compile error |
+| `max_memory` | none | the module's whole memory, plus what a merged build's stubs hold for searches | a search answers out of memory (`-2`); tables over it, or no page left for the Backtracking stack, is a compile error |
 | `max_regexp_size` | 1 MiB | every regexp, once its [references](references.md) expand | a load error naming the regexp, its size and the size to raise the key to |
 
 **`0` means off** for `max_dfa_states` and `max_bt_instructions`:
@@ -285,6 +291,10 @@ that would need more answers "unknown" (`-2`) instead, and every other search
 is unaffected; `examples/wasmtime/go/sql-injection` sets one. See
 [complexity.md](complexity.md) for every per-input-byte memory cost.
 
+It warns too, once per entry, for a [streaming](streaming.md) find with
+`unbounded_buffer` when no cap is set: each stream keeps at most that many
+bytes plus their notes, but nothing limits all the open streams together.
+
 ```yaml
 max_memory: 100MB    # 100,000,000 bytes → 1,525 pages of 64 KiB
 ```
@@ -296,18 +306,48 @@ case does not matter. A bare number is bytes. The value is rounded **down** to
 whole 64 KiB pages, the unit a memory is declared in. Anything else — a sign,
 an exponent, another unit — is a line-numbered load error.
 
-**What it counts:** all of the module's own memory — its tables, the buffers a
-JS/TS stub copies each input into and reads answers from, and a search's
-working memory (the Backtracking engine's frame stacks and memo, and the
-default search state a standalone module keeps for a raw caller). In a merged
-Rust/Go/C build the input lives in the host's memory, so there the cap covers
-the tables and the search's working memory only.
+**What it counts:** ONE limit for everything the config defines. In a
+standalone module (JS/TS) and in a component that is all of the module's own
+memory — its tables, the buffers a stub copies each input into and reads
+answers from, and a search's working memory (the Backtracking engine's frame
+stacks and memo, notes, an overlapping set's answer cache, and the default
+search state a standalone module keeps for a raw caller) — and the engine
+enforces it.
+
+In a MERGED build (Rust, Go, C, AssemblyScript) the stubs keep a search's
+buffers in the program's own memory: the search block, a set's gate array and
+tuple buffer, the slots of a groups call, a wide `_all` bitmap, notes, a
+Backtracking memo, the answer cache. The module's maximum does not cover that
+memory, so the generated stub COUNTS it: one number per stub, added to when an
+iterator takes a buffer and given back when the iterator ends, and checked
+before every take against
+
+    the module's own memory at load (its tables) + what the stub holds + the new bytes ≤ max_memory
+
+A take that does not fit is the stub's out-of-memory error (an answer cache,
+which is optional, is refused instead, and the drive walks — the same answers,
+slower). The input is the caller's memory and is not counted, nor is a buffer
+the caller hands over itself (C's `<func>_set_notes`). Two consequences:
+
+- **Every iterator must be ended**, or its bytes stay counted and later
+  searches answer out of memory although the memory is free: Rust's `Drop`
+  does it; Go needs `Close()`, C `<func>_free`, AssemblyScript `free()` — all
+  three MANDATORY. See [go-api.md](go-api.md), [c-api.md](c-api.md),
+  [as-api.md](as-api.md).
+- **Not exact with Backtracking code.** A Backtracking search grows the
+  module's own memory at run time (frame stack, fallback memo), outside the
+  stub's count; the engine still limits the module's own memory to
+  `max_memory`, so with Backtracking code the total can reach up to twice
+  `max_memory`. With no Backtracking code the count is exact.
+
+With `max_memory` unset there is nothing to count, and the stubs carry no
+count.
 
 **What happens at the cap:**
 
-- A search that needs more memory than the cap leaves answers "gave up" (`-2`),
-  which every stub reports as an error rather than as "no match" — never a
-  wrong answer.
+- A search that needs more memory than the cap leaves answers out of memory
+  (`-2`), which every stub reports as an error rather than as "no match" —
+  never a wrong answer.
 - In JS/TS, an input that does not fit under the cap by itself makes the call
   **throw** a `RangeError` ("Maximum memory size exceeded") before any search
   runs — for every pattern, whatever its engine. `init()` grows memory by two
@@ -644,6 +684,40 @@ is in fact common makes every hit pay a walk backwards over the part before it.
   `literal` shows it; a set keys a bucket on it only when the part before it
   has a fixed length.
 
+### `streaming:` — read the input in chunks
+
+On a `patterns:` or `sets:` entry, `streaming:` turns the entry's streamable
+exports — a pattern's `match_func` and `find_func`, every capability of a set —
+into STREAMS: the input is pushed in chunks and each match reported as soon as
+it is decided ([streaming.md](streaming.md) is the contract). It acts only on
+the entry it is written on.
+
+```yaml
+streaming: true                  # on, every setting at its default ({} is the same)
+streaming:
+  unbounded_buffer: 64KiB        # allows a pattern whose read-past is unbounded; the per-stream cap
+  max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes, at most 4 GiB − 1)
+  results_per_call: 16           # results one step collects (default 1; the results area at most 2 GiB − 1)
+  max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode; at most 65,536)
+  set_switch_window: 4KiB        # a set's find: how far one automaton may read ahead (default 4 KiB)
+```
+
+Load errors, each naming the entry and line: an unknown setting; `true` or a
+size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes or over 4 GiB − 1; `max_states` over 65,536;
+`results_per_call` over 268,435,455 on a pattern or 178,956,970 on a set (its
+results area, 8 or 12 bytes a result, over 2 GiB − 1);
+`set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
+`max_input_buffer`, `results_per_call` without a find stream,
+`set_switch_window` outside a set's `find`); `streaming:` on a pattern with no
+`match_func` or `find_func`; `overlapping: true`, `hints: [batch-find]`, or a
+set's `prefer-match` / `prefer-no-match` on a streaming entry; `anchor_literal:`
+where no export would scan for it. Compile errors: an automaton over
+`max_states`; a find stream whose state block and results area together pass
+2 GiB − 1; a pattern whose read-past is unbounded with no
+`unbounded_buffer`; `max_input_buffer` under K + 4 (K is what `compile
+--verbose` reports as "reads up to K B past a match"). A `groups_func` on a
+streaming pattern keeps its whole-input export.
+
 ### Pattern support
 
 Regexped uses RE2 syntax, and accepts every spelling Go's `regexp` package
@@ -784,7 +858,7 @@ Wraps every entry in one `pub mod <rust_module> { … }` block (`rust_module` de
 | `find_func` | `<func>(input, offset)` | `<Func>Iter` — yields `Result<(usize, usize)>` |
 | `groups_func` | `<func>(input, offset)` | `<Func>Iter` — yields `Result<Vec<Option<Span>>>` |
 
-Every export reports a Backtracking overflow as `Err(Error::BacktrackOverflow)`;
+Every export reports out of memory as `Err(Error::OutOfMemory)`;
 the iterators are fused. See [rust-api.md](rust-api.md).
 
 #### Go stubs (`GOOS=wasip1`)
@@ -814,7 +888,7 @@ A single ES module. `init(wasm)` must be awaited before any matcher is used.
 | `find_func` | `function* <func>(input, offset)` | `[start, end]` per match |
 | `groups_func` | `function* <func>(input, offset)` | `Array<[start, end] \| null>` per match |
 
-Overflow **throws**, which is JS's own error channel. TS is the same surface
+Out of memory **throws**, which is JS's own error channel. TS is the same surface
 with type annotations. See [js-api.md](js-api.md) and [ts-api.md](ts-api.md).
 
 #### C stubs
@@ -823,8 +897,8 @@ A `#pragma once` header plus a `.c`. No libc or sysroot required.
 
 | Config field | Generated functions | Notes |
 |---|---|---|
-| `match_func` | `ptrdiff_t <func>(input, len)` | end position, `-1`, or `RX_ERR_BT_OVERFLOW` |
-| `find_func` | `<func>_init` + `<func>_next(iter, &match)` | caller-owned iterator; `1` / `0` / `RX_ERR_BT_OVERFLOW` |
+| `match_func` | `ptrdiff_t <func>(input, len)` | end position, `-1`, or `RX_ERR_OUT_OF_MEMORY` |
+| `find_func` | `<func>_init` + `<func>_next(iter, &match)` | caller-owned iterator; `1` / `0` / `RX_ERR_OUT_OF_MEMORY` |
 | `groups_func` | `<func>_init` + `<func>_next(iter, groups)` | fills the caller's `rx_group_t[]` |
 
 C returns sentinels — it has no unwinding, and its return types were already
@@ -838,8 +912,8 @@ TypeScript. Input is `ArrayBuffer`.
 
 | Config field | Generated function | Returns |
 |---|---|---|
-| `match_func` | `<func>(input): i32` | end position, `-1`, or `RX_ERR_BT_OVERFLOW` |
-| `find_func` | `<func>(input, offset): <func>_iter` | `next(): i64` — packed pair, `-1`, or `RX_ERR_BT_OVERFLOW` |
+| `match_func` | `<func>(input): i32` | end position, `-1`, or `RX_ERR_OUT_OF_MEMORY` |
+| `find_func` | `<func>(input, offset): <func>_iter` | `next(): i64` — packed pair, `-1`, or `RX_ERR_OUT_OF_MEMORY` |
 | `groups_func` | `<func>(input, offset): <func>_iter` | `next(): u32` — slot pointer, `0`, or `RX_ITER_ERROR` |
 
 AssemblyScript returns sentinels, not exceptions: `asc` cannot `catch`, and a
@@ -885,7 +959,7 @@ A compile under 5 seconds prints nothing, and the module is the same either way.
 - **Standalone** (no `output` field in config) — the module owns its memory, DFA/TDFA tables start at address 0. Load directly in JS/TS without merging.
 - **Embedded** (`output` field present) — the module imports memory from a `"main"` host module. Use `regexped merge` to combine with a Rust/Go/C host binary.
 
-**`wasm_format: component`** produces a Component Model component plus a sibling `.wit` (the same path as `wasm_file` with the extension replaced), by wrapping the core module through `wasm-tools`. Standalone memory is **forced** — a component owns and exports its own memory — so the standalone-vs-embedded choice above is not made here, and `output:` does not drive it. `output:` still means what it means for a module: the `regexped merge` target. Requires `wasm-tools` (`wasm_tools_path:`, else `$PATH`) to build and to merge, and `wac` (`wac_path:`, else `$PATH`) to merge.
+**`wasm_format: component`** produces a Component Model component plus a sibling `.wit` (the same path as `wasm_file` with the extension replaced), by wrapping the core module through `wasm-tools`. Standalone memory is **forced** — a component owns and exports its own memory — so the standalone-vs-embedded choice above is not made here, and `output:` does not drive it. `output:` still means what it means for a module: the `regexped merge` target. Requires `wasm-tools` (`wasm_tools_path:`, else `$PATH`) to build and to merge, and `wac` (`wac_path:`, else `$PATH`) to merge. A composed component copies every input it is passed into its own memory, where a merged module reads the app's memory in place — for large inputs, read [component.md](component.md#module-or-component-the-input-copy) before choosing.
 
 The `.wit` is written BEFORE the component, so a `.wit` that cannot be written leaves no fresh `.wasm` behind. `--output -` streams the component to stdout and writes no `.wit`, since there is no path beside it; a line on stderr says so. Get the interface text with `regexped generate` and `stub_type: wit`.
 
@@ -1110,6 +1184,14 @@ fields — a set every field of its composition (`buckets`, `union_scan`,
 `when`, `formula`, and `bytes` keyed `1KiB`, `64KiB`, `1MiB`, `16MiB`),
 `max_input` (bytes per export) and a set's `answer_cache`. A brief report is the full one with those
 fields left out, so a script written against `brief` works on `full`.
+
+A streaming export shows as `find(stream)` / `match(stream)` in the brief
+report. The full report gives each stream a `stream:` line (`streams` in JSON):
+its shape (one-shot or find), its automaton's states and byte classes, the
+state block and answer area per open stream, and for a find stream the bytes it
+reads past a match (K), the smallest input buffer (K + 4), its
+`max_input_buffer`, and with `unbounded_buffer` the notes per kept byte and the
+largest notes buffer one stream asks for.
 
 `schema` is the structure's version. It changes only on a BREAKING change — a
 field renamed or removed, or a field's meaning or values changed — and a new

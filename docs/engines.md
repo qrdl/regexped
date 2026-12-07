@@ -578,7 +578,7 @@ Backtracking bodies used to reserve their stacks in the module — `numAlts × 4
 
 Inside a set, the members' fallback memos last a whole host call (see below), so a body run from a set starts its stack above every memo already placed in that call rather than at the base. Every exported entry of a set marks the start of a new call — a split set's `find` included, which can run a split member without calling the buckets at all — so a region placed in an earlier call, which the host may have reused since, is never taken for one of this call's.
 
-### Frame budget and the `-2` sentinel
+### Out of memory: the `-2` sentinel
 
 The stack a search needs scales with **input length**: a pattern that leaves one live backtrack frame per input byte needs one frame per byte. When the fast body's stack cannot grow, it does not give up: it arms its work budget to trip on the next frame pop, and the trip hands the call to the fallback body (see [Work budget and the fallback body](#work-budget-and-the-fallback-body)). Only a build with `compile.BTWorkBudgetOff`, a test knob, stops there.
 
@@ -597,10 +597,10 @@ The engine gives up only when it cannot get the memory a search needs — linear
 
 | stub | behaviour |
 |---|---|
-| Rust | `Err(Error::BacktrackOverflow)` — the iterators put it on the item and are fused |
+| Rust | `Err(Error::OutOfMemory)` — the iterators put it on the item and are fused |
 | Go | an `error` return; `Err()` after the loop for the lazy iterators |
 | JS, TS | `throw` |
-| C, AssemblyScript | return the sentinel: `RX_ERR_BT_OVERFLOW`, or `RX_ITER_ERROR` where a pointer return has no negative value to spend |
+| C, AssemblyScript | return the sentinel: `RX_ERR_OUT_OF_MEMORY`, or `RX_ITER_ERROR` where a pointer return has no negative value to spend |
 
 Each is that **language's own** way of saying "this call cannot be answered". Two shapes that look inconsistent across languages are correct if each is right at home.
 

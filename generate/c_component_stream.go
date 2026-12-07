@@ -1,0 +1,401 @@
+package generate
+
+// The C COMPONENT stub's streams: the module stub's header (c_stream.go),
+// unchanged, over the stream RESOURCES the component exports
+// (compile/component_stream.go). The component holds the stream's memory —
+// state block, input and notes buffers — so the struct keeps only the
+// resource handle (a[0]) and what step has not given yet; <f>_set_input and
+// <f>_set_notes are accepted and unused, and a find stream hands the
+// component at most max_input_buffer bytes per push.
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/internal/abi"
+)
+
+// cComponentStreamErr maps the WIT error-code (generate/wit.go's order) to the
+// module stub's values, so a caller tests the same constants in both formats.
+const cComponentStreamErr = `/* The WIT error-code, as the module stub's value: the stream cases follow
+   out-of-memory, malformed-cache and out-of-order in the enum. */
+static int rx_stream_err_(unsigned char code) {
+    switch (code) {
+    case 0: return RX_ERR_OUT_OF_MEMORY;
+    case 1: return RX_ERR_MALFORMED_CACHE;
+    case 2: return RX_ERR_OUT_OF_ORDER;
+    case 3: return RX_ERR_STREAM_FINISHED;
+    case 4: return RX_ERR_BELOW_FLOOR;
+    case 5: return RX_ERR_POSITION_OVERFLOW;
+    case 6: return RX_ERR_UNBOUNDED_BUFFER_CAP;
+    case 7: return RX_ERR_REBASE_NOT_NOW;
+    default: return RX_ERR_ATTEMPT_TOO_OLD;
+    }
+}
+
+`
+
+// cComponentStreamListed reports whether a stream's resource returns a list
+// (lowered into the consumer's memory through cabi_realloc).
+func cComponentStreamListed(field string) bool {
+	return field == "find_func" || field == "find" || field == "scan_all" || field == "match_all"
+}
+
+// genCComponentStream is one streaming export's .c body; field is the config
+// field (match_func, find_func, or a set capability).
+func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize) string {
+	ffi := "ffi_" + f + "__st_"
+	r := strings.NewReplacer("{F}", f, "{T}", cStreamType(f), "{NEW}", ffi+"new", "{PUSH}", ffi+"push",
+		"{NEXT}", ffi+"next", "{FIN}", ffi+"finish", "{REB}", ffi+"rebase", "{DROP}", ffi+"drop",
+		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
+	var b strings.Builder
+	fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
+extern int %snew(void);
+
+`, module, kebab, ffi)
+	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
+		"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
+	if field == "find_func" || field == "find" {
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".next", ffi+"next", "int handle, unsigned char *ret"))
+	}
+	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".finish", ffi+"finish", "int handle, unsigned char *ret"))
+	if field == "find_func" || field == "find" || field == "match_func" {
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".rebase", ffi+"rebase",
+			"int handle, unsigned int origin, unsigned char *ret"))
+	}
+	b.WriteString(cComponentImportDecl(module, "[resource-drop]"+kebab, ffi+"drop", "int handle"))
+	switch field {
+	case "find_func", "find":
+		b.WriteString(r.Replace(cComponentFindStream(field == "find", sz)))
+	case "match_func":
+		b.WriteString(r.Replace(cComponentMatchStream))
+	default:
+		b.WriteString(r.Replace(cComponentIDStream(field, sz)))
+	}
+	b.WriteString(r.Replace(`/* The handle is cleared, so a second close does nothing. */
+void {F}_close({T} *s) {
+    if (s->a[0] != 0) {DROP}((int)s->a[0]);
+    s->a[0] = 0;
+}
+
+`))
+	return b.String()
+}
+
+// The rebase body every stream with one shares: result<_, error-code> is
+// @0 disc, @1 code.
+const cComponentStreamRebase = `int {F}_rebase({T} *s, size_t y) {
+    if (y > 0xFFFFFFFFu) return RX_ERR_POSITION_OVERFLOW;
+    __attribute__((aligned(4))) unsigned char area[4] = {0};
+    {REB}((int)s->a[0], (unsigned int)y, area);
+    if (area[0] != 0) return rx_stream_err_(area[1]);
+    return 0;
+}
+
+`
+
+const cComponentMatchStream = `int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    s->answered = 0;
+    s->complete = 0;
+    s->finished = 0;
+    s->held = 0;
+    s->a[0] = (unsigned long long)(unsigned int){NEW}();
+    return 0;
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
+    /* result<bool, error-code>: @0 disc, @1 complete or the code. */
+    __attribute__((aligned(4))) unsigned char area[4] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[1]);
+    if (area[1] != 0) {
+        s->complete = 1;
+        return RX_PUSH_COMPLETE;
+    }
+    return (int)len;
+}
+
+int {F}_finish({T} *s) {
+    /* result<option<u32>, error-code>: @0 disc, @4 option disc or the code, @8 end. */
+    __attribute__((aligned(4))) unsigned char area[12] = {0};
+    {FIN}((int)s->a[0], area);
+    if (area[0] != 0) return rx_stream_err_(area[4]);
+    if (area[4] != 0) {
+        s->answer = (size_t)rx_cabi_u32(area + 8);
+        s->answered = 1;
+    }
+    s->finished = 1;
+    return 0;
+}
+
+` + cComponentStreamRebase + `int {F}_step({T} *s, rx_match_t *m) {
+    if (s->answered) {
+        m->start = 0;
+        m->end = s->answer;
+        s->answered = 0;
+        return RX_STEP_MATCH;
+    }
+    if (s->complete || s->finished) return RX_STEP_DONE;
+    m->start = 0;
+    return RX_STEP_NEED_INPUT;
+}
+
+`
+
+// cComponentIDStream is a set's one-shot stream: the same struct and step as
+// the module stub's (genCIDStream), its ids from the resource's answers.
+func cComponentIDStream(field string, sz *compile.StreamSize) string {
+	idw := max((sz.IDSpace+63)/64, 1)
+	one := sz.Answer == compile.StreamAnswerID
+	keepOne := `static void {F}_one_({T} *s, unsigned int id) {
+    if (!s->found) {
+        s->found = 1;
+        s->any = 1;
+        s->pending[0] = id;
+    }
+}
+
+`
+	keepIDs := `static void {F}_ids_({T} *s, const unsigned char *ids, unsigned int count) {
+    for (unsigned int k = 0; k < count; k++) {
+        unsigned int id = rx_cabi_u32(ids + 4 * k);
+        if (id < 64u * {IDW}) s->pending[id / 64] |= 1ull << (id % 64);
+    }
+}
+
+`
+	var push, finish, keep string
+	switch field {
+	case "match_any":
+		keep = keepOne
+		push = `    /* result<bool, error-code>: @0 disc, @1 complete or the code. */
+    __attribute__((aligned(4))) unsigned char area[4] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[1]);
+    int complete = area[1] != 0;`
+	case "scan_any":
+		keep = keepOne
+		push = `    /* result<scan-push, error-code>: @0 disc, @4 found's disc or the code,
+       @8 id, @12 complete. */
+    __attribute__((aligned(4))) unsigned char area[16] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[4]);
+    if (area[4] != 0) {F}_one_(s, rx_cabi_u32(area + 8));
+    int complete = area[12] != 0;`
+	default: // scan_all, match_all
+		keep = keepIDs
+		push = `    /* result<ids-push, error-code>: @0 disc, @4 list ptr or the code,
+       @8 list len, @12 complete. The list is in OUR memory: rewound here. */
+    __attribute__((aligned(4))) unsigned char area[16] = {0};
+    unsigned mark = regexped_cabi_mark();
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) {
+        regexped_cabi_release(mark);
+        return rx_stream_err_(area[4]);
+    }
+    unsigned int count = rx_cabi_u32(area + 8);
+    RX_CABI_EXPECT_OURS(mark, count);
+    {F}_ids_(s, (const unsigned char *)(size_t)rx_cabi_u32(area + 4), count);
+    regexped_cabi_release(mark);
+    int complete = area[12] != 0;`
+	}
+	if one {
+		finish = `    /* result<option<u32>, error-code>: @0 disc, @4 option disc or the code, @8 id. */
+    __attribute__((aligned(4))) unsigned char area[12] = {0};
+    {FIN}((int)s->a[0], area);
+    if (area[0] != 0) return rx_stream_err_(area[4]);
+    if (area[4] != 0) {F}_one_(s, rx_cabi_u32(area + 8));`
+	} else {
+		finish = `    /* result<list<u32>, error-code>: @0 disc, @4 list ptr or the code, @8 list len. */
+    __attribute__((aligned(4))) unsigned char area[12] = {0};
+    unsigned mark = regexped_cabi_mark();
+    {FIN}((int)s->a[0], area);
+    if (area[0] != 0) {
+        regexped_cabi_release(mark);
+        return rx_stream_err_(area[4]);
+    }
+    unsigned int count = rx_cabi_u32(area + 8);
+    RX_CABI_EXPECT_OURS(mark, count);
+    {F}_ids_(s, (const unsigned char *)(size_t)rx_cabi_u32(area + 4), count);
+    regexped_cabi_release(mark);`
+	}
+	step := `    for (int w = 0; w < {IDW}; w++) {
+        if (s->pending[w]) {
+            int b = __builtin_ctzll(s->pending[w]);
+            s->pending[w] &= ~(1ull << b);
+            *id = w * 64 + b;
+            return RX_STEP_MATCH;
+        }
+    }`
+	if one {
+		step = `    if (s->any) {
+        s->any = 0;
+        *id = (int)s->pending[0];
+        return RX_STEP_MATCH;
+    }`
+	}
+	return strings.NewReplacer("{IDW}", fmt.Sprint(idw)).Replace(keep + `int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    for (int w = 0; w < {IDW}; w++) s->pending[w] = 0;
+    s->found = 0;
+    s->any = 0;
+    s->complete = 0;
+    s->finished = 0;
+    s->held = 0;
+    s->a[0] = (unsigned long long)(unsigned int){NEW}();
+    return 0;
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
+` + push + `
+    if (complete) {
+        s->complete = 1;
+        return RX_PUSH_COMPLETE;
+    }
+    return (int)len;
+}
+
+int {F}_finish({T} *s) {
+` + finish + `
+    s->finished = 1;
+    return 0;
+}
+
+int {F}_step({T} *s, int *id) {
+` + step + `
+    if (s->complete || s->finished) return RX_STEP_DONE;
+    return RX_STEP_NEED_INPUT;
+}
+
+`)
+}
+
+// cComponentFindStream is a find stream (a pattern's, or a set's when set).
+func cComponentFindStream(set bool, sz *compile.StreamSize) string {
+	entry, mtype := 2, "rx_match_t"
+	first := "    m->start = (size_t)s->b[0];\n    m->end = (size_t)s->b[1];"
+	kth := "        m->start = (size_t)s->b[2 * s->at];\n        m->end = (size_t)s->b[2 * s->at + 1];"
+	if set {
+		entry, mtype = 3, "rx_set_match_t"
+		first = "    m->pattern_id = (int)s->b[0];\n    m->start = (size_t)s->b[1];\n    m->end = (size_t)s->b[2];"
+		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
+	}
+	limit := "0x7FFFFFFFu"
+	if sz.MaxInputBuffer.IsSet() {
+		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0x7FFFFFFF))
+	}
+	return strings.NewReplacer("{RES}", fmt.Sprint(sz.ResultsPerCall), "{ENTRY}", fmt.Sprint(entry), "{MT}", mtype,
+		"{FIRSTM}", first, "{KTHM}", kth, "{LIMIT}", limit,
+		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax)).Replace(`size_t {F}_input_min(void) { return {INMIN}; }
+size_t {F}_notes_max(void) { return {NOTESMAX}; }
+
+int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    s->i = 0;
+    s->i_len = 0;
+    s->i_cap = 0;
+    s->n = 0;
+    s->n_cap = 0;
+    s->started = 0;
+    s->own_i = 0;
+    s->own_n = 0;
+    s->done = 0;
+    s->dead = 0;
+    s->batch = 0;
+    s->at = 0;
+    s->held = 0;
+    s->a[0] = (unsigned long long)(unsigned int){NEW}();
+    return 0;
+}
+
+/* The component keeps its own input and notes buffers: these check their
+   arguments as the module stub's do, and the buffers go unused. */
+int {F}_set_input({T} *s, unsigned char *buf, size_t bytes) {
+    if (!s || !buf) return RX_ERR_NULL_ARG;
+    if (s->started || bytes < {INMIN}) return RX_ERR_RANGE;
+    return 0;
+}
+
+int {F}_set_notes({T} *s, unsigned char *buf, size_t bytes) {
+    if (!s || !buf) return RX_ERR_NULL_ARG;
+    if (s->n_cap) return RX_ERR_RANGE;
+    s->n_cap = bytes ? bytes : 1;
+    return 0;
+}
+
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (s->dead) return s->dead;
+    s->started = 1;
+    /* At most max_input_buffer bytes cross: more could not be taken. */
+    if (len > {LIMIT}) len = {LIMIT};
+    /* result<push-result, error-code>: @0 disc, @4 taken (0) / complete (1)
+       or the code, @8 the bytes taken. */
+    __attribute__((aligned(4))) unsigned char area[12] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[4]);
+    if (area[4] != 0) return RX_PUSH_COMPLETE;
+    return (int)rx_cabi_u32(area + 8);
+}
+
+int {F}_finish({T} *s) {
+    if (s->dead) return s->dead;
+    /* result<_, error-code>: @0 disc, @1 code. */
+    __attribute__((aligned(4))) unsigned char area[4] = {0};
+    {FIN}((int)s->a[0], area);
+    if (area[0] != 0) return rx_stream_err_(area[1]);
+    return 0;
+}
+
+` + cComponentStreamRebase + `int {F}_step({T} *s, {MT} *m) {
+    if (s->at < s->batch) {
+{KTHM}
+        s->at++;
+        return RX_STEP_MATCH;
+    }
+    if (s->dead) return s->dead;
+    if (s->done) return RX_STEP_DONE;
+    /* result<step, error-code>: @0 disc, @4 results (0) / need-input (1) /
+       done (2) or the code, @8 list ptr or the keep count, @12 list len. The
+       list is in OUR memory: rewound once copied. */
+    __attribute__((aligned(4))) unsigned char area[16] = {0};
+    unsigned mark = regexped_cabi_mark();
+    {NEXT}((int)s->a[0], area);
+    if (area[0] != 0) {
+        regexped_cabi_release(mark);
+        s->dead = rx_stream_err_(area[4]);
+        return s->dead;
+    }
+    if (area[4] == 2) {
+        regexped_cabi_release(mark);
+        s->done = 1;
+        return RX_STEP_DONE;
+    }
+    if (area[4] == 1) {
+        regexped_cabi_release(mark);
+        m->start = (size_t)rx_cabi_u32(area + 8);
+        m->end = 0;
+        return RX_STEP_NEED_INPUT;
+    }
+    unsigned int count = rx_cabi_u32(area + 12);
+    RX_CABI_EXPECT_OURS(mark, count);
+    if (count > {RES}) count = {RES};
+    const unsigned char *raw = (const unsigned char *)(size_t)rx_cabi_u32(area + 8);
+    for (unsigned int k = 0; k < count * {ENTRY}; k++) s->b[k] = rx_cabi_u32(raw + 4 * k);
+    regexped_cabi_release(mark);
+    if (count == 0) {
+        m->start = 0;
+        m->end = 0;
+        return RX_STEP_NEED_INPUT;
+    }
+    s->batch = count;
+    s->at = 1;
+{FIRSTM}
+    return RX_STEP_MATCH;
+}
+
+`)
+}

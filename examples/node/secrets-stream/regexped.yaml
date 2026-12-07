@@ -1,0 +1,20 @@
+# A COMPONENT: the guest (Rust, wasm32-wasip2) and the regexp component are
+# composed with `regexped merge` (wac) and run on Node.js through jco.
+wasm_format:   component
+import_module: secrets
+output:        composed.wasm
+wasm_file:     secrets.wasm
+stub_file:     stubs.rs
+
+sets:
+  - name: secrets
+    # A set's find, as a STREAM: every member's matches, as the input is
+    # pushed in chunks. max_input_buffer is the flow control: a push takes at
+    # most what fits in 64 KiB, and the matcher pushes the rest after the next
+    # step.
+    find: secrets_find
+    regexps:
+      - 'AKIA[0-9A-Z]{16}'
+      - 'ghp_[A-Za-z0-9]{36}'
+      - 'xox[bp]-[0-9]{10,13}-[0-9A-Za-z-]{20,40}'
+    streaming: {max_input_buffer: 64KiB}

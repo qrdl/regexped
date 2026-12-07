@@ -49,6 +49,10 @@ func genRustComponentSetInner(cfg config.BuildConfig, wsets []witSet) string {
 		fmt.Fprintf(&out, "/// Number of patterns in set %q. `find` can report at most this many\n/// matches at one position.\npub const %s: usize = %d;\n\n", s.Name, konst, n)
 		fmt.Fprintf(&out, "/// One past the largest pattern id set %q can report. Pattern ids index\n/// `patterns:` (then the set's own `regexps:`), so a set holding a few late-declared\n/// patterns has a small count and a large id space.\npub const %s: usize = %d;\n\n", s.Name, idKonst, idN)
 
+		if s.Streaming.On {
+			// Its capabilities are streams (rust_component_stream.go).
+			continue
+		}
 		for _, c := range s.Capabilities() {
 			kebab := witSetKebab(ws, c)
 			switch c.Field {
@@ -88,8 +92,7 @@ func genRustComponentSetAny(field, funcName, witName string) string {
 /// A set is unordered, so which id you get is unspecified when several match.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) if a member pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget: the engine
+/// Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine
 /// cannot tell whether the input matches, so Ok(None) — a definite "no" —
 /// would be a lie.
 pub fn %s(input: &[u8]) -> Result<Option<i32>> {
@@ -107,8 +110,7 @@ pub fn %s(input: &[u8]) -> Result<Option<i32>> {
 /// names a genuinely matching pattern, and no position is reported.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) if a member pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget: the
+/// Err(Error::OutOfMemory) if the search could not get the memory it needed: the
 /// engine cannot tell whether the input matches, so Ok(None) — a definite
 /// "no" — would be a lie.
 pub fn %s(input: &[u8], offset: usize) -> Result<Option<i32>> {
@@ -220,8 +222,7 @@ impl std::iter::FusedIterator for %[1]s<'_> {}
 /// Starts a scan at `+"`offset`"+`. Each step yields one match.
 ///
 /// # Errors
-/// An item is Err(Error::BacktrackOverflow) if a member pattern compiled to
-/// the Backtracking engine and the input exhausted its frame budget: the
+/// An item is Err(Error::OutOfMemory) if the search could not get the memory it needed: the
 /// engine cannot tell whether more matches exist, so simply ending
 /// iteration would be a lie. The iterator is fused, so it yields nothing
 /// after that.

@@ -14,7 +14,7 @@ fn main() {
         Ok(Some(end)) => println!("Valid URL (matched {} bytes)", end),
         Ok(None)      => println!("Not a valid URL"),
         // The engine could not answer — NOT the same as "no match". See
-        // docs/engines.md, "Backtracking stack overflow".
+        // docs/engines.md, "Frame budget and the `-2` sentinel".
         Err(err)      => {
             eprintln!("cannot decide: {err}");
             std::process::exit(2);

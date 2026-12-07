@@ -1,12 +1,27 @@
 WASM_TARGET := wasm32-wasip1
 
-.PHONY: run run-sets harnesses baseline perftest-check baseline-sets sets-check clean
+.PHONY: run run-sets stream-fuel stream-column baseline-stream stream-check harnesses baseline perftest-check baseline-sets sets-check clean
 
 run: harnesses
 	go run .
 
 run-sets: harnesses
 	go run . --sets
+
+# Every find case's drive through its streaming find_func at chunks of
+# 64 B … 64 KB against the whole-input find drive, fuel. No harness needed.
+stream-fuel:
+	go run . -stream-fuel
+
+# The STREAM COLUMN: every find case's stream drive at 4 KB chunks beside its
+# whole-input drive, fuel. baseline-stream captures it — only when asked —
+# and stream-check compares exactly.
+stream-column:
+	go run . -stream
+baseline-stream:
+	go run . -stream 2>/dev/null > baseline_stream.txt
+stream-check:
+	go run . -compare-stream baseline_stream.txt
 
 harnesses:
 	cargo build --manifest-path regex_bench/Cargo.toml --target $(WASM_TARGET) --release

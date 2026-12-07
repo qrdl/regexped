@@ -34,6 +34,7 @@ bounded by program size × input length.
 | a set's scan pair over such members | work counter, then a union automaton | [Sets](#sets) |
 | `overlapping: true` over long overlapping matches | the answer cache, the program sweep | [Overlapping sets](#overlapping-sets) |
 | unbounded memory for any of the above | sizes per byte, call-time growth, square-root regions, `max_memory`, declining | [Memory](#memory) |
+| a STREAM re-reading the bytes kept past an undecided match (`a\w*z\|a` over `a`×N) | notes over the kept bytes, the `unbounded_buffer` cap | [Streams](#streams) |
 
 ## Engines: one call
 
@@ -272,6 +273,42 @@ matches.
   131,456 → 795 instructions per byte (non-greedy), 124,939 → 1,052
   (Backtracking).
 
+## Streams
+
+A [stream](streaming.md) is a drive the module runs itself, chunk by chunk, so
+the same two questions apply: does it re-read, and what does it keep.
+
+- **Read-past.** To decide a match's end a find stream may read past it; the
+  search then restarts at the end and reads those bytes again. A pattern whose
+  read-past is BOUNDED (K bytes, reported by `--verbose`) re-reads at most K
+  bytes per match: linear. An UNBOUNDED one (`a\w*z|a` over `a`×N: the first
+  `a` is decided only when no `z` follows, and the next attempt re-reads the
+  whole tail) would be quadratic. It compiles only with `unbounded_buffer`,
+  and keeps NOTES over the kept bytes, as the whole-input per-search notes
+  do: a stream ARMS when its re-read bytes pass 4 × its progress + 64, and
+  from then a second copy of the walk stops at every (state, position) it has
+  already passed. An unarmed stream pays nothing per byte for this. Notes
+  grow in ONE request to what the re-read needs, rounded to a power of two
+  (growing ×2 per request re-walked the stretch each time: n · log n).
+- **Memory.** A find stream keeps in its input buffer the bytes it may still
+  read again: at most K, or with `unbounded_buffer`, at most that many — past
+  it the stream answers its own error and is dead, so ONE hostile stream
+  cannot take the memory of the others. The notes add about ⌈rows / 8⌉ bytes
+  per kept byte. `max_input_buffer` caps the buffer outright: a push takes
+  what fits. A one-shot stream keeps no input at all.
+- **A set's find stream** runs its members in lockstep products where they fit
+  and side by side where they do not; an automaton reads at most
+  `set_switch_window` bytes ahead of the one furthest behind, so the bytes the
+  set must keep for the slowest stay bounded by it plus the members' read-past.
+- **The caller's keep count is not bounded by regexped.** The bytes a caller
+  keeps to print a match — a line never ended, a quote never closed — grow up
+  to 2 GiB on adversarial input, past which the stream answers
+  attempt-too-old. That memory is the caller's: set a limit
+  ([streaming.md](streaming.md), "Positions, the keep count and `rebase`").
+
+`tools/advbench`'s `stream/` rows measure each of these, in byte and Unicode
+mode: all ×2.00 per doubling.
+
 ## Memory
 
 Every mechanism above that needs memory per input byte names its size, takes
@@ -287,6 +324,8 @@ cannot have it.
 | answer cache | a row per position (mask + one end per member) up to 64 MiB, then the square root of the input | allocated by the stub only when the drive asks for it — the call where it would sweep; a drive that never sweeps holds the 48-byte header alone |
 | program sweep | 4 bytes per position per swept member, checkpointed the same way | the end of the same region, after the cache |
 | default state (standalone, raw callers) | what a stub would allocate | grown on first use, reused, regrown to at least twice the size only when a drive needs more |
+| a find stream's input buffer | up to `max_input_buffer`; else the largest chunk pushed plus the kept bytes (≤ K, or ≤ `unbounded_buffer`) | per open stream, held by the stub (a component: by itself) |
+| a find stream's notes | about ⌈rows / 8⌉ per kept byte | once the stream arms |
 
 - **Call-time growth.** The fallback's memory and every frame stack are placed
   at a scratch base and grown with `memory.grow` when they do not fit — nothing
@@ -298,6 +337,15 @@ cannot have it.
   Memo rows are cleared lazily as the search reaches them.
 - **`max_memory`** is declared as the memory's maximum, so the engine refuses
   every grow past it ([cli.md](cli.md#max_memory--a-cap-on-the-modules-memory)).
+  It is ONE limit for the whole config: in a merged build (Rust, Go, C,
+  AssemblyScript) the stubs keep a search's buffers in the program's memory,
+  which the module's maximum does not cover, so each stub COUNTS what its
+  iterators hold against the same limit and refuses a buffer that would pass
+  it. Every iterator gives its bytes back when it ends — Rust's `Drop`, a
+  mandatory Go `Close()`, C `<func>_free`, AssemblyScript `free()` (every
+  AssemblyScript buffer is explicit memory, `heap.alloc` / `heap.free`). With
+  Backtracking code, whose own growth is outside the count, the total can reach
+  up to twice `max_memory`.
   Backtracking's frame stacks and fallback memo are the memory an adversarial
   input can grow, so `regexped compile` warns when a module carries
   Backtracking code and sets no cap. `examples/wasmtime/go/sql-injection`
@@ -308,9 +356,10 @@ cannot have it.
   not fit throws a `RangeError` before any search runs. Memory that only buys
   speed — a set's cache, a component's notes and memo, the default state — is
   declined instead: the answer is the same, only slower. A stub that cannot
-  allocate notes or a memo for a search reports it the way it reports `-2`
-  (JS/TS throw, Rust `Err`, C `RX_ERR_BT_OVERFLOW`); a Go or AssemblyScript
-  allocation failure is fatal, as every allocation there is.
+  allocate notes or a memo for a search — or whose count refuses them under
+  `max_memory` — reports it the way it reports `-2` (JS/TS throw, Rust `Err`,
+  Go `ErrOutOfMemory`, C and AssemblyScript `RX_ERR_OUT_OF_MEMORY`); a Go or
+  AssemblyScript allocation failure is fatal, as every allocation there is.
 - **The module checks every caller-sized region** against its declared size
   (`notes_cap`, `bt_memo_cap`, `cache_len`), so a wrong size costs speed, never
   memory safety.

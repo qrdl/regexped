@@ -1,0 +1,30 @@
+# A STREAMING component: every stream resource shape — a pattern's match_func
+# and find_func (one with notes), a set's five capabilities, a set find under
+# max_input_buffer. Its core module is pinned like component_core's.
+wasm_format: component
+import_module: streams
+patterns:
+  - name: a
+    regexp: 'foo[0-9]+'
+    match_func: am
+    find_func: af
+    streaming: {results_per_call: 2}
+  - name: b
+    regexp: 'a\w*z|a'
+    find_func: bf
+    streaming: {unbounded_buffer: 64KB}
+  - name: c
+    regexp: '(?:ab)+'
+sets:
+  - name: s
+    find: sf
+    scan_any: ssa
+    scan_all: ssl
+    match_any: sma
+    match_all: sml
+    patterns: all
+    streaming: {unbounded_buffer: 64KB}
+  - name: s2
+    find: s2f
+    patterns: [a, c]
+    streaming: {max_input_buffer: 8}

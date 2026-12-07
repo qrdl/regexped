@@ -1,0 +1,19 @@
+# A streaming set: a member that keeps an unbounded read-past (a\w*z over
+# a run of a's), one that matches every byte, and a bounded one.
+import_module: t
+patterns:
+  - name: a
+    regexp: 'a\w*z'
+  - name: b
+    regexp: 'a'
+  - name: c
+    regexp: 'foo[0-9]+'
+sets:
+  - name: s
+    find: sf
+    scan_any: sa
+    scan_all: sl
+    match_any: ma
+    match_all: ml
+    patterns: all
+    streaming: {unbounded_buffer: 64MiB}

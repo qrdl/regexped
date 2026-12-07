@@ -72,6 +72,26 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 		return "", err
 	}
 	inner += genRustComponentSetInner(cfg, sets)
+	if cfg.AnyStreaming() {
+		// The streams (rust_component_stream.go), with their sizes.
+		sizes := searchSizesFor(cfg)
+		names := kebabNames(funcs)
+		for _, re := range cfg.Patterns {
+			if !re.Streaming.On {
+				continue
+			}
+			for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+				if x[1] != "" {
+					inner += genRustComponentStream("matcher", x[0], x[1], names[x[1]], sizes[x[1]].Stream)
+				}
+			}
+		}
+		for _, ws := range sets {
+			for _, c := range ws.streams {
+				inner += genRustComponentStream("sets", c.field, c.origin, c.kebab, sizes[c.origin].Stream)
+			}
+		}
+	}
 	if inner == "" {
 		return "", nil
 	}
@@ -80,7 +100,7 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 	// `pub mod <rust_module>` — so `super::` reaches the generated modules whether
 	// the stub is included at the crate root or inside a `mod`. `crate::` only
 	// worked for the first case and failed to compile in the second.
-	inner = bindingPaths(pkg, len(funcs) > 0, len(sets) > 0) + inner
+	inner = bindingPaths(cfg, pkg, len(funcs) > 0, len(sets) > 0) + inner
 	// Same placement rule as the canonical export names: the version follows the
 	// INTERFACE name. `regexped:secrets@2.3.0/matcher` does not resolve.
 	//
@@ -143,7 +163,11 @@ world %s {
 
 `, pkg, consumerWorld(world), importLines.String(), nestPackage(witText), consumerWorld(world))
 
-	b.WriteString(wrapRustModule(rustErrorPreamble()+inner, cfg.RustModuleName()))
+	errs := rustErrorPreamble()
+	if cfg.AnyStreaming() {
+		errs = rustStreamErrorPreamble(false)
+	}
+	b.WriteString(wrapRustModule(errs+inner, cfg.RustModuleName()))
 	return b.String(), nil
 }
 
@@ -194,6 +218,10 @@ func nestPackage(witText string) string {
 func genRustComponentInner(cfg config.BuildConfig, names map[string]string) (string, error) {
 	var b strings.Builder
 	for _, re := range cfg.Patterns {
+		if re.Streaming.On {
+			// Its match_func and find_func are streams, written after.
+			re.MatchFunc, re.FindFunc = "", ""
+		}
 		if re.MatchFunc != "" {
 			b.WriteString(genRustComponentMatch(re.MatchFunc, rustWitFuncName(names[re.MatchFunc])))
 		}
@@ -221,7 +249,7 @@ func genRustComponentInner(cfg config.BuildConfig, names map[string]string) (str
 //
 // A `use` for an interface the document does not define does not compile, so the
 // two flags are passed in rather than guessed here.
-func bindingPaths(pkg string, patterns, sets bool) string {
+func bindingPaths(cfg config.BuildConfig, pkg string, patterns, sets bool) string {
 	base := "super::regexped::" + strings.ReplaceAll(pkg, "-", "_") + "::"
 	var b strings.Builder
 	if patterns {
@@ -244,14 +272,14 @@ func bindingPaths(pkg string, patterns, sets bool) string {
 		fmt.Fprintf(&b, `impl From<%[1]s::ErrorCode> for Error {
     fn from(e: %[1]s::ErrorCode) -> Self {
         match e {
-            %[1]s::ErrorCode::BacktrackOverflow => Error::BacktrackOverflow,
+            %[1]s::ErrorCode::OutOfMemory => Error::OutOfMemory,
             %[1]s::ErrorCode::MalformedCache => Error::MalformedCache,
             %[1]s::ErrorCode::OutOfOrder => Error::OutOfOrder,
-        }
+%[2]s        }
     }
 }
 
-`, iface.name)
+`, iface.name, rustComponentStreamErrors(iface.name, cfg))
 	}
 	return b.String()
 }
@@ -261,8 +289,7 @@ func genRustComponentMatch(funcName, witFunc string) string {
 /// does not match. The match is anchored: it starts at the beginning of input.
 ///
 /// # Errors
-/// Err(Error::BacktrackOverflow) if the pattern compiled to the Backtracking
-/// engine and the input exhausted its frame budget: the engine cannot tell
+/// Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine cannot tell
 /// whether the input matches, so Ok(None) — a definite "no" — would be a lie.
 pub fn %s(input: &[u8]) -> Result<Option<usize>> {
     match matcher::%s(input) {
@@ -349,8 +376,7 @@ impl std::iter::FusedIterator for %[1]s<'_> {}
 /// Dropping the iterator ends the scan and releases what the component held.
 ///
 /// # Errors
-/// An item is Err(Error::BacktrackOverflow) if the pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget: the engine
+/// An item is Err(Error::OutOfMemory) if the search could not get the memory it needed: the engine
 /// cannot tell whether more matches exist, so simply ending iteration would be
 /// a lie. The iterator is fused, so it yields nothing after that.
 pub fn %[3]s(input: &[u8], offset: usize) -> %[1]s<'_> {
@@ -432,8 +458,7 @@ impl std::iter::FusedIterator for %[1]s<'_> {}
 /// The input crosses into the regexp component ONCE, when the scan starts.
 ///
 /// # Errors
-/// An item is Err(Error::BacktrackOverflow) if the pattern compiled to the
-/// Backtracking engine and the input exhausted its frame budget.
+/// An item is Err(Error::OutOfMemory) if the search could not get the memory it needed.
 pub fn %[3]s(input: &[u8], offset: usize) -> %[1]s<'_> {
     %[1]s { inner: None, input, offset: offset as u32, prev_end: None, done: false }
 }

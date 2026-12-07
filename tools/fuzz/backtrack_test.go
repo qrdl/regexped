@@ -802,8 +802,8 @@ func TestSetScanAllStopsProbingMatchedPatterns(t *testing.T) {
 //
 // These tests assert the CONTRACT, not the threshold: at every length the call
 // must return either the answer Go gives or abi.BTStackOverflow, and must never
-// trap. That way they keep working when memoBudget, N, or the frame budget
-// move, none of which are pinned here.
+// trap. That way they keep working when memoBudget, N, or the frame stack's
+// size move, none of which are pinned here.
 
 // btMemoCall is btRawCall's variant that surfaces a trap instead of failing the
 // test on it — the trap IS the regression, so it has to be observable.

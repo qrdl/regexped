@@ -62,6 +62,13 @@ instructions executed the same averages are 5.5× and 10.6×.
 | Which `[a-z]{n}[0-9]{m}` tokens appear? (32 patterns, 100 KB, dense) | `scan_all` | regex-automata | 10× | 4.5× |
 | Is a 100 KB input one of 4–32 formats? (rejected within a few bytes) | `match_any`, `match_all` | regex-automata | 3.6–142× | too short to time |
 
+**Streams** — what reading the input in chunks costs against regexped's own
+whole-input exports is measured in [streaming_perf.md](streaming_perf.md): in
+instructions executed, for single patterns and sets, over 1 MiB inputs pushed
+in chunks of 256 B to 64 KiB (the comparison with `regex` is the whole-input
+rows above). A streaming set's module is 13× to 40× the size of the
+whole-input set's: it carries product automata over its members.
+
 ## How these are measured
 
 The figures on this page were measured on 2026-10-16, at commit `4dd86d3`;

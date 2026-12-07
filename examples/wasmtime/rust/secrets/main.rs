@@ -5,7 +5,7 @@ include!("stubs.rs");
 fn main() {
     if let Err(err) = run() {
         // The engine could not answer — NOT the same as "no secrets". See
-        // docs/engines.md, "Backtracking stack overflow".
+        // docs/engines.md, "Frame budget and the `-2` sentinel".
         eprintln!("cannot decide: {err}");
         std::process::exit(2);
     }

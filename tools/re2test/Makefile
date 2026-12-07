@@ -1,4 +1,4 @@
-.PHONY: notes-armed test exhaustive unicode unicode-all unicode-groups custom-unicode custom-tests-unicode unicode-variants unicode-ext unicode-likely unicode-force-backtrack unicode-bt-fallback unicode-notes-armed sets-unicode-all sets-unicode-likely custom adjusted sets sets-likely sets-unicode sets-exhaustive set-batch likelymatch likelynomatch force-backtrack-likelynomatch matchonly findonly groupsonly clean
+.PHONY: notes-armed stream stream-unicode stream-custom setcaps-stream setcaps-unicode-stream test exhaustive unicode unicode-all unicode-groups custom-unicode custom-tests-unicode unicode-variants unicode-ext unicode-likely unicode-force-backtrack unicode-bt-fallback unicode-notes-armed sets-unicode-all sets-unicode-likely custom adjusted sets sets-likely sets-unicode sets-exhaustive set-batch likelymatch likelynomatch force-backtrack-likelynomatch matchonly findonly groupsonly clean
 
 TESTDATA     := re2-exhaustive.txt
 TESTDATA_BZ2 := $(shell go env GOROOT)/src/regexp/testdata/re2-exhaustive.txt.bz2
@@ -34,7 +34,8 @@ exhaustive: $(TESTDATA)
 # reading a whole character — an oracle that is not Go. A \B row over such
 # input is judged where RE2's columns equal Go's and skipped where RE2's \B
 # holds inside a character (337 rows; Go's own exhaustive test skips every \B
-# row over such input); --all-matches still adds Go's every-match column, except where Go and
+# row over such input); --all-matches still adds Go's every-match column — for
+# non-ASCII input too, which byte mode leaves to the twin — except where Go and
 # Unicode mode differ by design (input that is not valid UTF-8, for a pattern
 # that can match U+FFFD; this corpus has no such input). Never with
 # --high-bytes, whose ASCII-twin oracle holds for byte mode only.
@@ -254,7 +255,55 @@ groupsonly: $(ADJUSTED)
 	go run . $(RE2TEST_FLAGS) --groups-only --validate-groups $(ADJUSTED)
 	go run . $(RE2TEST_FLAGS) --groups-only --validate-groups $(CUSTOM)
 
-test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch likelynomatch force-backtrack-likelynomatch matchonly findonly groupsonly notes-armed sets sets-likely sets-unicode
+test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch likelynomatch force-backtrack-likelynomatch matchonly findonly groupsonly notes-armed sets sets-likely sets-unicode stream stream-unicode stream-custom setcaps-stream setcaps-unicode-stream
+
+# STREAMS (-stream): every pattern's match_func compiled again as a STREAMING
+# entry and driven through its stream exports — the whole input, every cut into
+# two chunks, 1-byte chunks, an empty chunk among the cuts, the state block
+# moved and the caller's buffer overwritten between calls, rebase at every
+# push and near the 4 GiB position limit, the misuse answers — against the
+# whole-input match export, standalone and embedded modules alternating.
+# --match-only: the stream leg needs the match export only. stream covers byte
+# mode (high bytes through --high-bytes), stream-unicode Unicode mode over
+# every block and over the Unicode variants, stream-custom the two hand-written
+# files.
+# The find_func stream is judged twice: against the interpreter of its own
+# automaton (matches, keep counts, notes), and against the row's every-match
+# column, an oracle that shares nothing with that automaton — the corpus's own
+# column, the high-byte twin's, or Go's FindAll, which --all-matches adds for
+# the rows that have none (re2-exhaustive.txt has four columns: every row). The
+# run prints how many rows had the column and how many the interpreter alone
+# judged.
+stream: $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(TESTDATA)
+
+stream-unicode: $(TESTDATA) $(UNICODE_VARIANTS)
+	go run . $(RE2TEST_FLAGS) $(U) -stream --match-only --all-matches $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(UNICODE_VARIANTS)
+
+stream-custom:
+	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(CUSTOM)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(CUSTOM_UNICODE)
+
+# SET STREAMS (--sets -stream): every set chunk compiled again as ONE streaming
+# set declaring all five capabilities and driven through its stream exports —
+# the whole input, every cut, 1-byte chunks, every chunk pushed before the
+# first step, moved blocks and buffers, a results buffer of one, partial takes
+# under max_input_buffer, rebase, notes armed from the first byte, the misuse
+# answers — against the live Go oracle the whole-input set capabilities are
+# checked with. Standalone and embedded modules, and set_switch_window 1 and
+# the default, alternate chunk by chunk. setcaps-stream is byte mode,
+# setcaps-unicode-stream Unicode mode (custom-sets-unicode.txt included).
+setcaps-stream: $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) --sets -stream --set-chunk=8  --sample=200 $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) --sets -stream --set-chunk=16 --sample=150 --set-shuffle --set-subset $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) --sets -stream --set-chunk=0 $(CUSTOM_SETS)
+
+setcaps-unicode-stream: $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) -unicode --sets -stream --set-chunk=8 --sample=200 $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) -unicode --sets -stream --set-chunk=0 $(CUSTOM_SETS)
+	go run . $(RE2TEST_FLAGS) -unicode --sets -stream --set-chunk=0 $(CUSTOM_SETS_UNICODE)
+	go run . $(RE2TEST_FLAGS) -unicode --sets -stream --set-chunk=2 --set-subset $(CUSTOM_SETS_UNICODE)
 
 # Every find that keeps per-search notes has two copies: the ORDINARY one, which
 # every other target drives (a stub's fresh block arms only on a drive that

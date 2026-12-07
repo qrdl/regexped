@@ -16,8 +16,8 @@ import (
 )
 
 // errBTOverflow reports that an export returned abi.BTStackOverflow: the
-// Backtracking engine exhausted its compile-time frame budget, so it does not
-// know whether the input matches.
+// Backtracking engine's search memory could not grow, so it does not know
+// whether the input matches.
 //
 // Targets must SKIP on this, not fail. It is a documented runtime ceiling that
 // the engine reports honestly — comparing it against the oracle would flag a

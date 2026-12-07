@@ -1180,8 +1180,8 @@ const defaultBTWorkK = 1
 // cuts that off. `^(\w*|)*c` — a loop whose body can match empty through an
 // alternation branch — took 3 ms at 12 bytes, 783 ms at 22, and never returned
 // at 40; `^(aa|a)*b` — overlapping branches in a loop whose body always
-// consumes — took 238 ms at 32 bytes and never returned at 40. The frame budget
-// is not exhausted on either, because the stack is popped as the search goes.
+// consumes — took 238 ms at 32 bytes and never returned at 40. The frame stack
+// does not fill up on either, because it is popped as the search goes.
 //
 // So the body counts instead. Every such blowup is made of backtracking, and
 // every backtrack is a frame POP, so the counter is decremented on the pop path

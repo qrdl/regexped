@@ -3170,6 +3170,36 @@ func main() {
 		return
 	}
 
+	// -stream-fuel-sets: the sets' streams, likewise.
+	if *streamFuelSetsFlag {
+		cfg := wasmtime.NewConfig()
+		cfg.SetConsumeFuel(true)
+		if !runStreamFuelSets(newWatchedEngine(cfg)) {
+			os.Exit(1)
+		}
+		return
+	}
+
+	// -stream / -compare-stream: the stream column, fuel; no harness.
+	if *streamColFlag || *compareStreamCol != "" {
+		cfg := wasmtime.NewConfig()
+		cfg.SetConsumeFuel(true)
+		if !runStreamColumn(newWatchedEngine(cfg), *compareStreamCol) {
+			os.Exit(1)
+		}
+		return
+	}
+
+	// -stream-fuel needs no harness: both drives are regexped's.
+	if *streamFuelFlag {
+		cfg := wasmtime.NewConfig()
+		cfg.SetConsumeFuel(true)
+		if !runStreamFuel(newWatchedEngine(cfg)) {
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Load the pre-built regex_bench.wasm harness.
 	dir, _ := os.Getwd()
 	regexWasmPath := filepath.Join(dir, "regex_bench", "target", "wasm32-wasip1", "release", "regex_bench.wasm")

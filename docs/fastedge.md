@@ -177,6 +177,9 @@ let names: Vec<&str> = ids.into_iter().map(scriptdetect::latin_pattern_name).col
 
 The calls are the ones a module build makes; see
 [component.md](component.md) for what changes under `wasm_format: component`.
+A composed component copies each request body it scans into its own memory and
+holds it for the scan; for large bodies see
+[component.md](component.md#module-or-component-the-input-copy).
 
 ## Go HTTP apps: componentize-go
 
@@ -265,7 +268,7 @@ TypeScript declarations:
 
 Inputs are `Uint8Array`s and positions are byte offsets into them. An error —
 the Backtracking engine out of memory, for example — is thrown as an `Error`
-whose `message` and `payload` are the WIT error code (`'backtrack-overflow'`).
+whose `message` and `payload` are the WIT error code (`'out-of-memory'`).
 
 ```js
 import { FindSecrets } from 'regexped:secrets/sets';
