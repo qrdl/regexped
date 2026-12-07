@@ -33,9 +33,7 @@ jobs:
               - examples
 
       - name: Build
-        run: |
-          go build -o regexped .
-          go test ./compile/... ./config/... ./generate/... ./merge/... ./internal/...
+        run: go build -o regexped .
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
