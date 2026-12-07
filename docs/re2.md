@@ -37,7 +37,7 @@ Three targets outside `test` run Unicode mode over the rest:
 `unicode-all` re-runs EVERY block in Unicode mode, the all-ASCII ones included
 (`-unicode-all`) — their answers are byte mode's, but each pattern is lowered
 and its engine chosen as Unicode mode does, which `unicode`, skipping them,
-never exercises (12,364,931 rows, 0 failures); `unicode-groups` is the same over
+never exercises (12,453,639 rows, 0 failures); `unicode-groups` is the same over
 the capture-adjusted corpus with `--validate-groups`, the corpus's capture
 bodies in Unicode mode (3,757,680 rows, 0 failures — TDFA 179,928, Backtracking
 488,376); and `custom-unicode` runs `custom-tests.txt` that way, its rows naming
@@ -135,8 +135,12 @@ chunk as one streaming set with all five capabilities — and drives them chunk
 by chunk: the whole input, every cut into two chunks, 1-byte chunks, empty
 chunks, the stream's memory moved and the caller's buffer overwritten between
 calls, rebase at every push and near the 4 GiB limit, notes armed from the
-first byte. Every answer is checked against the whole-input answer and the
-stream automaton's interpreter.
+first byte. A `match_func` stream is checked against the whole-input match. A
+`find_func` stream is checked twice: against the interpreter of its own
+automaton (matches, keep counts, notes), and against every match of the row by
+an oracle that shares nothing with that automaton — the corpus's own column,
+the high-byte twin's, or Go's `FindAll` (`--all-matches`, which these targets
+pass). A set stream is checked against the live Go oracle of the set targets.
 
 | Target | Rows | Failures |
 |---|---|---|
@@ -344,7 +348,7 @@ targets skip them, under `requires Unicode support`.
 `make unicode` (from `tools/re2test/`) checks them: the six blocks that hold
 such characters are compiled in Unicode mode and judged against RE2's own
 columns — byte offsets, `.` reading a whole character — an oracle that is not
-Go, plus Go's every-match column. 702,938 checks pass, 0 fail. Two kinds of
+Go, plus Go's every-match column. 786,928 checks pass, 0 fail. Two kinds of
 row are left out, each counted under its own reason: 337 where RE2's `\B`
 holds between two bytes of one character (`\B` over `"a\u0080b"`: RE2 2-2,
 Go and Unicode mode no match — they keep no match inside a character); the

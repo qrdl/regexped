@@ -34,7 +34,8 @@ exhaustive: $(TESTDATA)
 # reading a whole character — an oracle that is not Go. A \B row over such
 # input is judged where RE2's columns equal Go's and skipped where RE2's \B
 # holds inside a character (337 rows; Go's own exhaustive test skips every \B
-# row over such input); --all-matches still adds Go's every-match column, except where Go and
+# row over such input); --all-matches still adds Go's every-match column — for
+# non-ASCII input too, which byte mode leaves to the twin — except where Go and
 # Unicode mode differ by design (input that is not valid UTF-8, for a pattern
 # that can match U+FFFD; this corpus has no such input). Never with
 # --high-bytes, whose ASCII-twin oracle holds for byte mode only.
@@ -266,16 +267,23 @@ test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch 
 # mode (high bytes through --high-bytes), stream-unicode Unicode mode over
 # every block and over the Unicode variants, stream-custom the two hand-written
 # files.
+# The find_func stream is judged twice: against the interpreter of its own
+# automaton (matches, keep counts, notes), and against the row's every-match
+# column, an oracle that shares nothing with that automaton — the corpus's own
+# column, the high-byte twin's, or Go's FindAll, which --all-matches adds for
+# the rows that have none (re2-exhaustive.txt has four columns: every row). The
+# run prints how many rows had the column and how many the interpreter alone
+# judged.
 stream: $(TESTDATA)
-	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(TESTDATA)
 
 stream-unicode: $(TESTDATA) $(UNICODE_VARIANTS)
-	go run . $(RE2TEST_FLAGS) $(U) -stream --match-only $(TESTDATA)
-	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only $(UNICODE_VARIANTS)
+	go run . $(RE2TEST_FLAGS) $(U) -stream --match-only --all-matches $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(UNICODE_VARIANTS)
 
 stream-custom:
-	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes $(CUSTOM)
-	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only $(CUSTOM_UNICODE)
+	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(CUSTOM)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(CUSTOM_UNICODE)
 
 # SET STREAMS (--sets -stream): every set chunk compiled again as ONE streaming
 # set declaring all five capabilities and driven through its stream exports —

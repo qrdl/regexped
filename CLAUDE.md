@@ -1518,7 +1518,10 @@ preceding byte was a word character: a bare `\b` matches at position 0, which
 was always found, and the defect lived entirely in the matches after it. The
 flag synthesises col4 from a Go oracle for rows that lack one — 4.9M rows, for
 about 40% more wall time. No twin is needed for ASCII input, where Go's rune
-semantics already coincide with byte semantics.
+semantics already coincide with byte semantics. Under `-unicode` the flag
+serves non-ASCII input too, where it is valid UTF-8 (`goAllMatchesCol`): the
+engine reads characters as Go does. Until 2026-12-07 such a row got no column
+in Unicode mode, so only its first match was checked.
 
 **High-byte inputs (`make -C tools/re2test high-bytes`, in `make test`)**
 un-skips the ~259K corpus rows whose INPUT carries a byte above 0x7F. Every
@@ -1588,7 +1591,7 @@ matches could land inside one, over 2- to 4-byte characters and invalid input):
 (outside `make test`) run Unicode mode over what `unicode` skips: with
 `-unicode-all` every block is compiled in Unicode mode, the all-ASCII ones too —
 their answers are byte mode's, their code (lowered classes, the engine chosen
-for the lowered program) Unicode mode's. 12,364,931 rows; the capture-adjusted
+for the lowered program) Unicode mode's. 12,453,639 rows; the capture-adjusted
 corpus with `--validate-groups` 3,757,680 (TDFA 179,928, Backtracking 488,376);
 `custom-tests.txt` 8,658 — 0 failures. A row on input that is not valid UTF-8,
 for a pattern that can match U+FFFD, is skipped in Unicode mode (`skipGoFFFD`):
@@ -1693,6 +1696,11 @@ input, every cut into two chunks, 1-byte chunks, empty chunks, the state block
 moved and the caller's buffer overwritten between calls, rebase at every push
 and near the 4 GiB limit, notes ARMED from the first byte (the streaming
 notes-armed leg), the misuse answers — against the interpreter oracle and Go.
+A find stream's matches are judged TWICE: by the interpreter of its own
+automaton, and by the row's every-match column (the corpus's, the high-byte
+twin's, or Go's FindAll under `--all-matches`, which the stream targets pass)
+— the interpreter shares the automaton's construction, so alone it cannot see
+an error in it. The run prints how many rows had the column.
 `stream`: 5,205,664 rows per leg; `stream-unicode`: 5,205,327 rows and the
 Unicode variants' 5,636,520; `stream-custom`; `setcaps-stream` /
 `setcaps-unicode-stream` (`--sets -stream`, every set chunk as one streaming

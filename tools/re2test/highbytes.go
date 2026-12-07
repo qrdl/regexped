@@ -316,10 +316,17 @@ func formatAllMatches(all [][]int) string {
 // goAllMatchesCol closes that for the ASCII rows, which is the bulk of the
 // corpus. No twin is needed: for pure-ASCII input Go's rune semantics already
 // coincide with byte semantics, so Go's FindAllStringIndex IS the byte answer.
-// High-byte rows are left to highByteCols, which has to go through a twin.
+// In BYTE mode high-byte rows are left to highByteCols, which has to go through
+// a twin. In UNICODE mode (-unicode) no twin exists and none is needed: the
+// engine reads characters as Go does, so Go's FindAllStringIndex is the answer
+// for an input that is valid UTF-8 — the rows where the two differ by design
+// (skipREBInsideChar, skipGoFFFD) never reach this point. Until 2026-12-07
+// such a row got no column at all, so only its first match was checked, and a
+// find stream's matches by the interpreter of its own automaton alone. Input
+// that is not valid UTF-8 keeps no column: Go reads an invalid byte as U+FFFD.
 func goAllMatchesCol(pattern, text string) (string, bool) {
-	if hasHighByte(text) {
-		return "", false // the twin path owns these
+	if hasHighByte(text) && !(*unicodeFlag && utf8.ValidString(text)) {
+		return "", false // byte mode: the twin path owns these
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {

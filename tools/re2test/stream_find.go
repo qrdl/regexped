@@ -23,7 +23,10 @@ import (
 // finish with bytes dropped, the misuse answers) — against the interpreter
 // of the same automaton (compile.StreamFindOracle): the matches, and at every
 // NEED INPUT the keep count, which must equal the interpreter's earliest live
-// start (TIGHT, not merely safe).
+// start (TIGHT, not merely safe). The interpreter shares the automaton's
+// construction, so the matches of every drive are ALSO compared with the
+// row's every-match column wherever the row has one (checkRow): the corpus's
+// own, Go's FindAll under --all-matches, the high-byte twin's.
 
 // streamFind is one pattern's streaming find_func module and its oracle.
 type streamFind struct {
@@ -383,18 +386,30 @@ func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
 	return got, nil
 }
 
-// checkRow runs every find drive of text and returns the failures.
-func (sf *streamFind) checkRow(st *streamStats, text string) []string {
+// checkRow runs every find drive of text and returns the failures. all is
+// the row's every match by an oracle that is not the stream's automaton —
+// the corpus's own column, Go's FindAll (--all-matches) or the high-byte
+// twin's — when haveAll: every drive's matches must equal it as well as the
+// interpreter's, so an error in the automaton's construction, which the
+// interpreter shares, fails the row.
+func (sf *streamFind) checkRow(st *streamStats, text string, all [][2]int, haveAll bool) []string {
 	var fails []string
 	st.findRows++
+	if haveAll {
+		st.findAllRows++
+	}
 	if sf.size.NotesMax > 0 {
 		st.findUnboundedRows++
 	}
 	for _, d := range findDrives(text) {
 		st.findDrives++
 		judged, grew := sf.armedByJudge, sf.notesGrew
-		if _, err := sf.runFind(d); err != nil {
+		got, err := sf.runFind(d)
+		switch {
+		case err != nil:
 			fails = append(fails, fmt.Sprintf("%s: %v", d.name, err))
+		case haveAll && !slices.Equal(got, all):
+			fails = append(fails, fmt.Sprintf("%s: matches %v, the row's every-match column %v", d.name, got, all))
 		}
 		st.findArmedByJudge += sf.armedByJudge - judged
 		st.findNotesGrew += sf.notesGrew - grew

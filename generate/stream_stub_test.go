@@ -53,10 +53,13 @@ sets:
 func invokedU32(t *testing.T, k int, out []byte) uint32 {
 	t.Helper()
 	v, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-	if err != nil || v < math.MinInt32 || v > math.MaxUint32 {
-		t.Fatalf("line %d printed %q", k, out)
+	// The bounds are tested on the path that converts, in the form a reader
+	// (and CodeQL's integer-conversion query) sees to hold at the conversion.
+	if err == nil && v >= math.MinInt32 && v <= math.MaxUint32 {
+		return uint32(v)
 	}
-	return uint32(v)
+	t.Fatalf("line %d printed %q", k, out)
+	return 0
 }
 
 var streamStubInputs = []struct {

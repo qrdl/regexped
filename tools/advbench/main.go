@@ -144,6 +144,11 @@ func main() {
 	if *suite {
 		os.Exit(runSuite())
 	}
+	if *chunk < 0 {
+		// A stream drive slices the input by it; 0 is the 4 KiB default.
+		fmt.Println("bad -chunk:", *chunk, "(a push size, 0 or more)")
+		os.Exit(2)
+	}
 	sp := spec{
 		Pattern: *pattern, Config: *cfgPath, Set: *setName, Fn: *fn, Gen: *gen,
 		NoCache: !*cache, Cap: *outCap, MaxDFA: *maxDFA, BT: *forceBT,

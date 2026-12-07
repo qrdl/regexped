@@ -60,6 +60,9 @@ type streamStats struct {
 	// findUnboundedRows: rows of patterns with notes; findArmedByJudge:
 	// drives the module armed by itself.
 	findUnboundedRows, findArmedByJudge, findNotesGrew int
+	// findAllRows: find rows whose drives were also compared with the row's
+	// every-match column (an oracle that is not the stream's automaton).
+	findAllRows int
 }
 
 func newStreamStats() *streamStats {
@@ -74,6 +77,8 @@ func (s *streamStats) print() {
 	}
 	fmt.Printf("Stream leg (find_func): %d patterns, %d rows, %d drives: %d pass, %d fail\n",
 		s.findPatterns, s.findRows, s.findDrives, s.findPass, s.findFail)
+	fmt.Printf("  also against the row's every-match column (corpus, Go, high-byte twin): %d rows; the interpreter alone: %d rows\n",
+		s.findAllRows, s.findRows-s.findAllRows)
 	fmt.Printf("  unbounded read-past (notes): %d rows; drives armed by the module's judge: %d; drives whose notes grew: %d\n",
 		s.findUnboundedRows, s.findArmedByJudge, s.findNotesGrew)
 	for k, v := range s.findSkipped {

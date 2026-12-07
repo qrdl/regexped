@@ -403,13 +403,38 @@ func runStreamColumn(engine *wasmtime.Engine, baseline string) bool {
 			want[f[0]+"\t"+f[1]] = f[2]
 		}
 	}
+	// An exact match is claimed only for a comparison that happened: a run or
+	// a baseline with no rows is a failure, and so is a baseline row the run
+	// did not measure (a case removed, or left out by PERFTEST_FILTER).
+	if len(lines) == 0 {
+		fmt.Println("NO ROWS: the run measured no stream row (PERFTEST_FILTER selects no find case?)")
+		return false
+	}
+	if len(want) == 0 {
+		fmt.Printf("NO ROWS: %s holds no baseline row\n", baseline)
+		return false
+	}
 	diffs := 0
+	ran := map[string]bool{}
 	for _, l := range lines {
 		f := strings.SplitN(l, "\t", 3)
-		if w, has := want[f[0]+"\t"+f[1]]; !has || w != f[2] {
+		key := f[0] + "\t" + f[1]
+		ran[key] = true
+		if w, has := want[key]; !has || w != f[2] {
 			fmt.Printf("DIFF %s %s: %s, baseline %s\n", f[0], f[1], f[2], w)
 			diffs++
 		}
+	}
+	var missing []string
+	for key := range want {
+		if !ran[key] {
+			missing = append(missing, key)
+		}
+	}
+	slices.Sort(missing)
+	for _, key := range missing {
+		fmt.Printf("MISSING %s: in the baseline, not measured by this run\n", strings.ReplaceAll(key, "\t", " "))
+		diffs++
 	}
 	if diffs == 0 && ok {
 		fmt.Println("STREAM FUEL IDENTICAL")

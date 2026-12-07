@@ -797,7 +797,11 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			}
 
 			if !validateGo && streamFnd != nil {
-				if fails := streamFnd.checkRow(streamSt, text); len(fails) > 0 {
+				// The row's every match, when the row has that column: "-" is
+				// "no match" only beside a first-match column that says the
+				// same (custom-tests.txt also writes it for "not given").
+				haveAll := col4 != "" && (col4 != "-" || col1 == "-")
+				if fails := streamFnd.checkRow(streamSt, text, parseCol4(col4), haveAll); len(fails) > 0 {
 					nfail++
 					fmt.Printf("FAIL  pattern: %q (stream find_func, embedded=%v)\n      input:   %q\n", pattern, streamFnd.embedded, text)
 					for i, f := range fails {
