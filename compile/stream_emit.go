@@ -294,6 +294,35 @@ func (p *compiledPattern) streamList() []streamExport {
 	return out
 }
 
+// streamLayoutBytes is the most bytes one stream's FIXED memory takes in any
+// output kind: the component resource's own fields (srA), the state block and
+// the answer area each 8-aligned, next's return area, and the id words a stub
+// keeps for an `_all` answer. Every offset into it is a 32-bit number — in the
+// component adapter a signed one — so it must not pass
+// config.MaxStreamLayoutBytes.
+func streamLayoutBytes(sz StreamSize) int64 {
+	n := int64(srA) + (int64(sz.StateBytes)+7)&^7 + (int64(sz.OutBytes)+7)&^7 + streamFindStepAreaB
+	return n + 8*((int64(sz.IDSpace)+63)/64)
+}
+
+// checkStreamLayout refuses a find stream whose fixed memory is over
+// config.MaxStreamLayoutBytes; owner names the pattern or set. The load check
+// on results_per_call alone cannot see the state block. A one-shot stream's
+// memory is a state block and an answer of a few words.
+func (p *compiledPattern) checkStreamLayout(owner string) error {
+	for _, e := range p.streamList() {
+		n := streamLayoutBytes(e.size)
+		if e.oneShot || n <= config.MaxStreamLayoutBytes {
+			continue
+		}
+		return fmt.Errorf("%s: %s: the stream's memory — a %d-byte state block and a %d-byte results area (results_per_call: %d × %d bytes) — "+
+			"takes %d bytes, over the %d a stream may take; lower results_per_call",
+			owner, e.field, e.size.StateBytes, e.size.OutBytes, e.size.ResultsPerCall, e.size.OutBytes/e.size.ResultsPerCall,
+			n, int64(config.MaxStreamLayoutBytes))
+	}
+	return nil
+}
+
 // streamExports is the pattern's stream exports: name and sub-index.
 func (p *compiledPattern) streamExports() (names []string, offs []int) {
 	for _, e := range p.streamList() {

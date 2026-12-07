@@ -61,19 +61,19 @@ const (
 	streamFindStepAreaB = 16
 )
 
-func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // a small block
+func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // bounded by checkStreamLayout
 func (e *streamExport) repBytes() int32 {
 	if !e.oneShot {
 		return e.nextAreaOff() + streamFindStepAreaB
 	}
-	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // a small area
+	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // bounded by checkStreamLayout
 }
 
 // nextAreaOff is where a find stream's next writes its result: in the
 // representation, so next allocates nothing per call (the area is reused,
 // and its ok discriminant always written).
 func (e *streamExport) nextAreaOff() int32 {
-	return (e.bOff() + int32(e.size.OutBytes) + 7) &^ 7 //nolint:gosec // a small area
+	return (e.bOff() + int32(e.size.OutBytes) + 7) &^ 7 //nolint:gosec // bounded by checkStreamLayout
 }
 
 // coreFn is the absolute index of the export's k-th core function.
@@ -324,7 +324,7 @@ func (c *streamComp) ctor(resNew uint32) []byte {
 	w.get(lRep)
 	w.i32(srA)
 	w.op(0x6A)
-	w.i32(int32(c.e.size.StateBytes)) //nolint:gosec // a small block
+	w.i32(int32(c.e.size.StateBytes)) //nolint:gosec // bounded by checkStreamLayout
 	w.call(c.e.coreFn(0))
 	w.ifThen()
 	w.op(0x00) // the block is the module's own size: never refused
@@ -388,7 +388,7 @@ func split(w *wbuf, st, n, tmp64 uint32) {
 // scratch. n = 0 reads no bit: a push or finish on a stream already complete
 // answers 0 and leaves B as the push that completed it wrote it.
 func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
-	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // a small area
+	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // bounded by checkStreamLayout
 	w.get(n)
 	w.i32(2)
 	w.op(0x74)

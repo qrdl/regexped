@@ -697,20 +697,23 @@ streaming: true                  # on, every setting at its default ({} is the s
 streaming:
   unbounded_buffer: 64KiB        # allows a pattern whose read-past is unbounded; the per-stream cap
   max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes, at most 4 GiB − 1)
-  results_per_call: 16           # results one step collects (default 1)
+  results_per_call: 16           # results one step collects (default 1; the results area at most 2 GiB − 1)
   max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode; at most 65,536)
   set_switch_window: 4KiB        # a set's find: how far one automaton may read ahead (default 4 KiB)
 ```
 
 Load errors, each naming the entry and line: an unknown setting; `true` or a
 size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes or over 4 GiB − 1; `max_states` over 65,536;
+`results_per_call` over 268,435,455 on a pattern or 178,956,970 on a set (its
+results area, 8 or 12 bytes a result, over 2 GiB − 1);
 `set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
 `max_input_buffer`, `results_per_call` without a find stream,
 `set_switch_window` outside a set's `find`); `streaming:` on a pattern with no
 `match_func` or `find_func`; `overlapping: true`, `hints: [batch-find]`, or a
 set's `prefer-match` / `prefer-no-match` on a streaming entry; `anchor_literal:`
 where no export would scan for it. Compile errors: an automaton over
-`max_states`; a pattern whose read-past is unbounded with no
+`max_states`; a find stream whose state block and results area together pass
+2 GiB − 1; a pattern whose read-past is unbounded with no
 `unbounded_buffer`; `max_input_buffer` under K + 4 (K is what `compile
 --verbose` reports as "reads up to K B past a match"). A `groups_func` on a
 streaming pattern keeps its whole-input export.

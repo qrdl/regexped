@@ -1162,6 +1162,8 @@ regexped/
         │   ├── csv/           # TDFA named_groups: parse and validate CSV (Go)
         │   ├── csv-stream/    # the same as a STREAM: a writer goroutine, an example-side channel
         │   │                  #   helper owning the stream, rebase and a kept-bytes limit
+        │   ├── secrets-gate/  # a set's scan_any as a one-shot STREAM: reader and scanner
+        │   │                  #   goroutines, main cancels the reader at the first secret
         │   ├── sql-injection/ # Backtracking: SQL injection detection (Go)
         │   └── secret-scanner/ # a set: multi-pattern secret detection (Go)
         ├── c/

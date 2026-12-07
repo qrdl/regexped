@@ -958,3 +958,76 @@ func TestLazyPairRule(t *testing.T) {
 		}
 	}
 }
+
+// Streams whose emitters branch on shapes the other module tests miss: loop
+// skips (quiet, recording, paired) in a pattern's find, a side-by-side set
+// member's and a set's products; an idle pair probed at once rather than
+// lazily; class maps of over 64 classes (no × 4 in the map) in a match
+// stream, a find stream, a set's one-shot streams and a product. Every module
+// validates, standalone and embedded, the full report lists the loops, and a
+// component config with a streaming pattern beside a set that does not stream
+// assembles too.
+func TestStreamEmitterShapes(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	unb := config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "64KiB").MaxInputBuffer}
+	many := `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#%&'` // over 64 byte classes
+	pats := []config.PatternEntry{
+		{Regexp: `(?m)^[^\n]* ERROR [^\n]*`, FindFunc: "lerr", Streaming: on},
+		{Regexp: `--[^\n]*`, FindFunc: "lrec", Streaming: on},
+		{Regexp: `eq[0-9]+`, FindFunc: "epair", Streaming: on},
+		{Regexp: many, MatchFunc: "mmany", FindFunc: "fmany", Streaming: on},
+		{Regexp: `<[^>]* e=[^>]*>`, FindFunc: "lpair", Streaming: on},                       // a loop pair probed at once: ' ' and 'e' are common
+		{Regexp: `(?m)^` + strings.Repeat(`[^,\n]*,`, 40), FindFunc: "cols", Streaming: on}, // more loops than maxLoopSkips
+	}
+	sets := []config.SetConfig{
+		{Name: "lines", Find: "slf", Regexps: []string{`(?m)^[^\n]* ERROR [^\n]*`, `(?m)^[^\n]* WARN [^\n]*`, `(?m)^[^\n]*timeout[^\n]*`}, Streaming: on},
+		{Name: "csv", Find: "scf", Regexps: []string{`(?m)^[^,\n]*,`, `(?m)^[^,\n]*,[^,\n]*,[^,\n]*,`}, Streaming: on},
+		{Name: "side", Find: "ssf", Regexps: []string{`--[^\n]*!|--`, `b+`}, Streaming: unb},
+		{Name: "first", Find: "sxf", ScanAny: "sxa", Regexps: []string{`x`, `ab+`, `foo$`}, Streaming: on}, // `foo$`: an action at the end of input only
+		{Name: "many", Find: "smf", ScanAny: "sma", MatchAll: "smm", Regexps: []string{many, many[1:] + "~"}, Streaming: on},
+	}
+	cfg := config.BuildConfig{Patterns: pats, Sets: sets}
+	rep := &Reporter{}
+	for _, out := range []string{"", "merged.wasm"} {
+		cfg.Output = out
+		r := rep
+		if out != "" {
+			r = &Reporter{}
+		}
+		w, err := CompileModule(cfg, r)
+		if err != nil {
+			t.Fatalf("output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+	}
+	var report strings.Builder
+	if err := rep.Write(&report, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"recording states", "only before one of", "product 1: ", "member "} {
+		if !strings.Contains(report.String(), want) {
+			t.Errorf("the report lacks %q:\n%s", want, report.String())
+		}
+	}
+	cfg.Output = ""
+	_, _, m, err := CompileFileWithSearchSizes(cfg)
+	if err != nil || m["slf"].Stream == nil || m["mmany"].Stream == nil {
+		t.Errorf("CompileFileWithSearchSizes: %v %v", err, m)
+	}
+
+	// A component: a streaming pattern beside a set that does not stream.
+	const pat = "regexped:t/matcher"
+	ccfg := config.BuildConfig{WasmFormat: "component", ImportModule: "t", WitPackage: "t",
+		Patterns: []config.PatternEntry{{Name: "a", Regexp: `--[^\n]*`, FindFunc: "lrec", MatchFunc: "lm", Streaming: on}, {Name: "b", Regexp: `foo[0-9]+`}},
+		Sets:     []config.SetConfig{{Name: "s", Find: "s_find", Patterns: config.PatternSelector{Names: []string{"b"}}}},
+	}
+	resources := map[string]ComponentPatternResource{
+		"lrec": streamResourceNamesForTest(pat, "lrec", "find_func"),
+		"lm":   streamResourceNamesForTest(pat, "lm", "match_func"),
+	}
+	core, _, err := CompileFileComponent(ccfg, pat, nil, resources, setComponentNames("s"), nil)
+	if err != nil {
+		t.Fatalf("component: %v", err)
+	}
+	validateWASM(t, core)
+}

@@ -38,13 +38,15 @@ loop {
 }
 ```
 
-The runnable versions are the four stream examples:
+The runnable versions are the five stream examples. Four stream a find:
 [stream-errors](../examples/wasmtime/rust/stream-errors) (Rust, one
 synchronous loop), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
 goroutines and channels), [log-accounts](../examples/node/log-accounts)
 (JavaScript, an async generator) and
 [secrets-stream](../examples/node/secrets-stream) (async Rust on Node.js,
-through components).
+through components). [secrets-gate](../examples/wasmtime/go/secrets-gate)
+(Go, goroutines and a cancel) streams a set's `scan_any`, one-shot, and stops
+reading its input at the first secret.
 
 ## What streams
 
@@ -84,7 +86,7 @@ streaming: {}                  # the same
 streaming:
   unbounded_buffer: 64KiB      # allows an unbounded read-past (below); no default
   max_input_buffer: 1MiB       # a find stream's input buffer; default: no limit of its own; at most 4 GiB − 1
-  results_per_call: 16         # results one step collects from the module; default 1
+  results_per_call: 16         # results one step collects from the module; default 1 (see below)
   max_states: 8192             # every automaton of the entry; default 4,096 (16,384 Unicode), at most 65,536
   set_switch_window: 4KiB      # a set's find; default 4 KiB
 ```
@@ -94,6 +96,11 @@ Sizes take the units `max_memory` takes (`KB`/`MB` = 1,000, `KiB`/`MiB` =
 `max_states`, and an automaton over it is a compile error naming the entry.
 `max_states` is at most 65,536 (a load error above it): a streaming table
 numbers its states in 16 bits.
+`results_per_call` is at most 268,435,455 on a pattern and 178,956,970 on a set
+(a load error above it): a result takes 8 bytes (12 in a set), and a stream's
+memory — its state block and results area — must fit in 2 GiB − 1, every
+offset into it being a 32-bit number; a find stream whose state block takes
+it over is a compile error.
 
 ## The model
 

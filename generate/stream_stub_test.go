@@ -1193,6 +1193,15 @@ func TestStreamStubSources(t *testing.T) {
 			}
 		}
 	}
+	// One-shot streams with no find stream: the JS/TS runtime carries no find
+	// class and no buffer that grows (a config's tests running it need node).
+	for _, ts := range []bool{false, true} {
+		src := jsStreamShared(ts, false, true, true)
+		if !strings.Contains(src, "class _RxMatchStream") || strings.Contains(src, "// A find stream") ||
+			strings.Contains(src, "function _resize(") || !strings.Contains(src, "function _drop(") {
+			t.Errorf("ts %v: one-shot-only runtime:\n%s", ts, src)
+		}
+	}
 	// A stream whose sizes are missing (the compile behind them failed) is an
 	// error naming it, in every language.
 	on := config.StreamingConfig{On: true}

@@ -16,46 +16,58 @@ and `fastedge/url-guard`. An **HTTP app** answers requests itself and is a
 `fastedge/ua-parser` in Go, built with componentize-go, and
 `fastedge/secret-redact` in JavaScript, built with the FastEdge JS SDK.
 
-Four examples read their input as a **STREAM** — pushed in chunks, each
-match reported as soon as it is decided, never the whole input in memory
-(`streaming:` in the config; see [docs/streaming.md](../docs/streaming.md)):
-`wasmtime/rust/stream-errors` (a synchronous loop), `wasmtime/go/csv-stream`
-(goroutines and channels), `node/log-accounts` (an async generator) and
-`node/secrets-stream` (async Rust on Node.js through components). Each sets
-`max_input_buffer` and pushes the rest of a chunk a push did not take; the
-three that print matched text keep only the bytes the stream's keep count
-names, rebase the stream there, and stop past a limit on them.
+**Capability** is the config key each example's exports come from: a
+pattern's `match_func`, `find_func` or `groups_func`, or a **Set**'s
+`match_any`, `match_all`, `scan_any`, `scan_all` or `find`. Without a
+**Stream** mark, an example hands regexped its whole input in memory and one
+call answers over all of it. With one, the input is pushed in chunks as it
+arrives and never has to be in memory whole (`streaming:` in the config; see
+[docs/streaming.md](../docs/streaming.md)). A stream is one of two kinds:
+
+- **find stream** — reports each match, with its position, as soon as it is
+  decided: `wasmtime/rust/stream-errors` (a synchronous loop),
+  `wasmtime/go/csv-stream` (goroutines and channels), `node/log-accounts` (an
+  async generator) and `node/secrets-stream` (async Rust on Node.js through
+  components). Each sets `max_input_buffer` and pushes the rest of a chunk a
+  push did not take; the three that print matched text keep only the bytes
+  the stream's keep count names, rebase the stream there, and stop past a
+  limit on them.
+- **one-shot stream** — `match_func`, a set's `scan_*` and `match_*`: each
+  chunk is scanned where it is and nothing is kept, and the answer is an id
+  or an end, with no position. `wasmtime/go/secrets-gate` streams a set's
+  `scan_any` and stops reading its input at the first secret.
 
 Two examples have patterns that compile in **Unicode mode** — script classes
 such as `\p{Latin}` and letters such as `ä`, matched a whole character at a
 time and case-folded across Unicode: `fastedge/script-detect` and
 `browser/homoglyph`.
 
-| Use case | Environment | Language | Patterns | Format (target) | Directory |
-|---|---|---|---|---|---|
-| URL validation (IPv4, IPv6, host names), regexp built from references | wasmtime | Rust | individual | module (wasip1) | [wasmtime/rust/url-validate](wasmtime/rust/url-validate) |
-| Credential detection | wasmtime | Rust | individual | **component 🧩** (wasip2) | [wasmtime/rust/secrets](wasmtime/rust/secrets) |
-| Multi-pattern secret scanning (native host) 🧩 | native Rust + wasmtime crate | Rust | set | **module AND component**[^native] | [wasmtime/rust/secret-scanner](wasmtime/rust/secret-scanner) |
-| URL parsing into components | wasmtime | C | individual | **module (wasip1) + component 🧩 (wasip1, wasip2)** | [wasmtime/c/url-parts](wasmtime/c/url-parts) |
-| Error lines of a log, read as a stream (sync) | wasmtime | Rust | individual, **stream** | module (wasip1) | [wasmtime/rust/stream-errors](wasmtime/rust/stream-errors) |
-| CSV parsing and validation | wasmtime | Go | individual | module (wasip1) | [wasmtime/go/csv](wasmtime/go/csv) |
-| CSV parsing, read as a stream (goroutines) | wasmtime | Go | individual, **stream** | module (wasip1) | [wasmtime/go/csv-stream](wasmtime/go/csv-stream) |
-| SQL injection detection | wasmtime | Go | individual | module (wasip1) | [wasmtime/go/sql-injection](wasmtime/go/sql-injection) |
-| Multi-pattern secret scanning | wasmtime | Go | set | module (wasip1) | [wasmtime/go/secret-scanner](wasmtime/go/secret-scanner) |
-| Email, URL, XSS validation | FastEdge CDN app (proxy-wasm) | Rust | individual | module (wasip1) | [fastedge/validate](fastedge/validate) |
-| URL guard | FastEdge CDN app (proxy-wasm) | Rust | set | module (wasip1) | [fastedge/url-guard](fastedge/url-guard) |
-| Script detection by letters, narrowed to the alphabets that fit | FastEdge HTTP app (wasi:http) | Rust | 3 sets, **Unicode** | **component 🧩** (wasip2) | [fastedge/script-detect](fastedge/script-detect) |
-| User-Agent parsing: browser, OS, device, bot | FastEdge HTTP app (wasi:http, componentize-go) | Go | set + individual | **component 🧩** (wasip2) | [fastedge/ua-parser](fastedge/ua-parser) |
-| Secret masking in origin responses | FastEdge HTTP app (wasi:http, FastEdge JS SDK) | JavaScript | set | **component 🧩** (wasip2) | [fastedge/secret-redact](fastedge/secret-redact) |
-| Email and URL validation | Browser | JavaScript | individual | module | [browser/validate](browser/validate) |
-| Homoglyph and hidden-character detection | Browser | JavaScript | set, **Unicode** | module | [browser/homoglyph](browser/homoglyph) |
-| Domain extraction from URLs | Node.js | TypeScript | individual | module | [node/domain-extract](node/domain-extract) |
-| SQL statement validation | Node.js | TypeScript | set | module | [node/sql-validator](node/sql-validator) |
-| Account activations in a log, read as a stream | Node.js | JavaScript | individual, **stream** | module | [node/log-accounts](node/log-accounts) |
-| Secret scanning of stdin as a stream (async, `futures`) | Node.js (jco) | Rust | set, **stream** | **component 🧩** (wasip2) | [node/secrets-stream](node/secrets-stream) |
-| Credential scanner edge API | Cloudflare Workers | JavaScript | individual | module | [workers](workers) |
-| Email extraction with captures | wasmtime | AssemblyScript | individual | module (wasip1) | [wasmtime/as/find-email](wasmtime/as/find-email) |
-| Injection scanner | wasmtime | AssemblyScript | 2 sets | module (wasip1) | [wasmtime/as/inject-scanner](wasmtime/as/inject-scanner) |
+| Use case | Environment | Language | Capability | Set | Stream | Unicode | Format (target) | Directory |
+|---|---|---|---|---|---|---|---|---|
+| URL validation (IPv4, IPv6, host names), regexp built from references | wasmtime | Rust | `match_func` | | | | module (wasip1) | [wasmtime/rust/url-validate](wasmtime/rust/url-validate) |
+| Credential detection | wasmtime | Rust | `find_func` | | | | **component 🧩** (wasip2) | [wasmtime/rust/secrets](wasmtime/rust/secrets) |
+| Multi-pattern secret scanning (native host) 🧩 | native Rust + wasmtime crate | Rust | `find` | ✓ | | | **module AND component**[^native] | [wasmtime/rust/secret-scanner](wasmtime/rust/secret-scanner) |
+| URL parsing into components | wasmtime | C | `groups_func` | | | | **module (wasip1) + component 🧩 (wasip1, wasip2)** | [wasmtime/c/url-parts](wasmtime/c/url-parts) |
+| Error lines of a log, read as a stream (sync) | wasmtime | Rust | `find_func` | | ✓ | | module (wasip1) | [wasmtime/rust/stream-errors](wasmtime/rust/stream-errors) |
+| CSV parsing and validation | wasmtime | Go | `find_func`, `groups_func` | | | | module (wasip1) | [wasmtime/go/csv](wasmtime/go/csv) |
+| CSV parsing, read as a stream (goroutines) | wasmtime | Go | `find_func` (streamed), `groups_func` | | ✓ | | module (wasip1) | [wasmtime/go/csv-stream](wasmtime/go/csv-stream) |
+| Secret gate: stop reading at the first secret, read as a stream (goroutines, cancel) | wasmtime | Go | `scan_any` | ✓ | ✓ | | module (wasip1) | [wasmtime/go/secrets-gate](wasmtime/go/secrets-gate) |
+| SQL injection detection | wasmtime | Go | `match_func`, `find_func`, `groups_func` | | | | module (wasip1) | [wasmtime/go/sql-injection](wasmtime/go/sql-injection) |
+| Multi-pattern secret scanning | wasmtime | Go | `find` | ✓ | | | module (wasip1) | [wasmtime/go/secret-scanner](wasmtime/go/secret-scanner) |
+| Email, URL, XSS validation | FastEdge CDN app (proxy-wasm) | Rust | `match_func`, `find_func` | | | | module (wasip1) | [fastedge/validate](fastedge/validate) |
+| URL guard | FastEdge CDN app (proxy-wasm) | Rust | `scan_any` | ✓ | | | module (wasip1) | [fastedge/url-guard](fastedge/url-guard) |
+| Script detection by letters, narrowed to the alphabets that fit | FastEdge HTTP app (wasi:http) | Rust | `match_all`, `find` | ✓ | | ✓ | **component 🧩** (wasip2) | [fastedge/script-detect](fastedge/script-detect) |
+| User-Agent parsing: browser, OS, device, bot | FastEdge HTTP app (wasi:http, componentize-go) | Go | `scan_all`, `groups_func` | ✓ | | | **component 🧩** (wasip2) | [fastedge/ua-parser](fastedge/ua-parser) |
+| Secret masking in origin responses | FastEdge HTTP app (wasi:http, FastEdge JS SDK) | JavaScript | `find` | ✓ | | | **component 🧩** (wasip2) | [fastedge/secret-redact](fastedge/secret-redact) |
+| Email and URL validation | Browser | JavaScript | `match_func` | | | | module | [browser/validate](browser/validate) |
+| Homoglyph and hidden-character detection | Browser | JavaScript | `find` | ✓ | | ✓ | module | [browser/homoglyph](browser/homoglyph) |
+| Domain extraction from URLs | Node.js | TypeScript | `groups_func` | | | | module | [node/domain-extract](node/domain-extract) |
+| SQL statement validation | Node.js | TypeScript | `match_any` | ✓ | | | module | [node/sql-validator](node/sql-validator) |
+| Account activations in a log, read as a stream | Node.js | JavaScript | `find_func` (streamed), `groups_func` | | ✓ | | module | [node/log-accounts](node/log-accounts) |
+| Secret scanning of stdin as a stream (async, `futures`) | Node.js (jco) | Rust | `find` | ✓ | ✓ | | **component 🧩** (wasip2) | [node/secrets-stream](node/secrets-stream) |
+| Credential scanner edge API | Cloudflare Workers | JavaScript | `find_func` | | | | module | [workers](workers) |
+| Email extraction with captures | wasmtime | AssemblyScript | `groups_func` | | | | module (wasip1) | [wasmtime/as/find-email](wasmtime/as/find-email) |
+| Injection scanner | wasmtime | AssemblyScript | `scan_any` | ✓ | | | module (wasip1) | [wasmtime/as/inject-scanner](wasmtime/as/inject-scanner) |
 
 In any example directory, `make` builds the example and `make run` builds it if
 needed and runs it. An example with several build routes builds and runs its

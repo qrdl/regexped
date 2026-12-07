@@ -4615,3 +4615,23 @@ func TestLitAltACShapes(t *testing.T) {
 		}
 	}
 }
+
+// A group Simplify removed (`(a){0}`) still gets its -1 slots in every groups
+// wrapper — plain, from an offset, batched — and the helpers behind that and
+// the Backtracking memory floor take their edge cases.
+func TestRemovedGroupSlotsAndHelperEdges(t *testing.T) {
+	for _, hints := range [][]string{nil, {"batch-find"}} {
+		for _, re := range []string{`(b)(a){0}`, `(b+)c(a){0}`, `(b)\b(a){0}`} {
+			mustCompileEntries(t, []config.PatternEntry{{Regexp: re, GroupsFunc: "g", FindFunc: "f", MatchFunc: "m", Hints: hints}})
+		}
+	}
+	if n := declaredGroups(`(b)(a){0}`); n != 3 {
+		t.Errorf("declaredGroups: %d, want 3", n)
+	}
+	if n := declaredGroups(`(`); n != 0 {
+		t.Errorf("declaredGroups of a syntax error: %d, want 0", n)
+	}
+	if n := btRunPages(nil, 0, true, false); n != 0 {
+		t.Errorf("btRunPages with no globals: %d, want 0", n)
+	}
+}

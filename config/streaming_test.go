@@ -140,6 +140,9 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"max_input_buffer 4GiB", pat("    find_func: f\n", "\n      max_input_buffer: 4GiB"), "at most 4294967295 bytes"},
 		{"max_input_buffer not a size", pat("    find_func: f\n", "\n      max_input_buffer: x"), "is not a size"},
 		{"results_per_call 0", pat("    find_func: f\n", "\n      results_per_call: 0"), "want a whole number from 1"},
+		// 268,435,456 results of 8 bytes are 2 GiB: in a component the
+		// results area's offset wrapped to 0, and next wrote over the resource.
+		{"results_per_call over 2 GiB", pat("    find_func: f\n", "\n      results_per_call: 268435456"), "results_per_call must be at most 268435455"},
 		{"set_switch_window 0", pat("    find_func: f\n", "\n      set_switch_window: 0"), "at least 1 byte"},
 		{"set_switch_window not a size", pat("    find_func: f\n", "\n      set_switch_window: y"), "is not a size"},
 
@@ -162,6 +165,7 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"set no find max_input_buffer", set("    scan_any: sa\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find"},
 		{"set no find results_per_call", set("    match_all: ma\n", "\n      results_per_call: 3"), "results_per_call acts only on a streaming find"},
 		{"set no find set_switch_window", set("    scan_all: sa\n", "\n      set_switch_window: 1KB"), "set_switch_window acts only on a streaming find"},
+		{"set results_per_call over 2 GiB", set("    find: sf\n", "\n      results_per_call: 178956971"), "results_per_call must be at most 178956970"},
 	}
 	for _, c := range cases {
 		_, err := loadCfgSrc(t, c.src)
@@ -192,6 +196,10 @@ func TestStreamingSettingsThatCanAct(t *testing.T) {
 		// max_states and max_input_buffer at their most.
 		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_input_buffer: 4294967295\n",
 		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_states: 65536\n",
+		// results_per_call at its most: the results area alone at 2 GiB - 1
+		// or under (compile then refuses it with its state block).
+		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      results_per_call: 268435455\n",
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming:\n      results_per_call: 178956970\n",
 	} {
 		if _, err := loadCfgSrc(t, src); err != nil {
 			t.Errorf("%v\n%s", err, src)

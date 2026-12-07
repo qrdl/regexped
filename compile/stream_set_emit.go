@@ -818,6 +818,9 @@ func setStreamPattern(cfg config.BuildConfig, sc config.SetConfig, tableBase int
 		at = end
 	}
 	p.tableEnd = at
+	if err := p.checkStreamLayout(owner); err != nil {
+		return nil, err
+	}
 	rep.noteSetStreams(sc, st, len(members), idSpace)
 	return p, nil
 }

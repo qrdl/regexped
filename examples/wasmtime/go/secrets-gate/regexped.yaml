@@ -1,0 +1,29 @@
+output:        "final.wasm"
+wasm_file:     "gate_regex.wasm"
+import_module: "gate"
+stub_file:     "stub.go"
+
+# The secrets: no _func of their own, only the set below uses them. A name
+# is what the program prints for the one it found.
+patterns:
+  - name:   aws_access_key
+    regexp: 'AKIA[0-9A-Z]{16}'
+  - name:   github_token
+    regexp: 'gh[pousr]_[0-9a-zA-Z]{36}'
+  - name:   slack_token
+    regexp: 'xox[baprs]-[0-9a-zA-Z\-]{10,}'
+  - name:   stripe_live_key
+    regexp: 'sk_live_[0-9a-zA-Z]{24,}'
+  - name:   private_key
+    regexp: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+sets:
+  - name: secrets
+    patterns: all
+    # Does the input hold ANY secret, as a STREAM: each chunk is scanned
+    # where it is when it is pushed (a one-shot stream keeps no input), and
+    # the answer is final at the first secret found — the push says so, and
+    # the program stops reading its input.
+    scan_any: secrets_gate
+    emit_name_map: true
+    streaming: true

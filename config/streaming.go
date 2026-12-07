@@ -10,6 +10,8 @@ import (
 	"github.com/goccy/go-yaml/ast"
 	"github.com/goccy/go-yaml/parser"
 	"github.com/goccy/go-yaml/token"
+
+	"github.com/qrdl/regexped/internal/abi"
 )
 
 // Streaming: an entry's exports read their input in CHUNKS, pushed one after
@@ -94,6 +96,11 @@ const (
 	// MaxMaxInputBuffer is the largest max_input_buffer: a wasm32 memory is
 	// 4 GiB, and a stub's limit is a 32-bit size.
 	MaxMaxInputBuffer = 1<<32 - 1
+	// MaxStreamLayoutBytes is the most bytes a stream's fixed memory — its
+	// state block, results area and, in a component, the resource's own
+	// fields and next's return area — may take: every offset into it is a
+	// non-negative 32-bit number in the module and in every stub.
+	MaxStreamLayoutBytes = 1<<31 - 1
 	// UnboundedBufferHint is the starting value the messages suggest.
 	UnboundedBufferHint = "64KB"
 )
@@ -327,6 +334,9 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 			return fail("patterns", i, owner+": streaming: "+streamKeySetSwitchWindow+" acts only on a set's find; remove it from the pattern",
 				"streaming", streamKeySetSwitchWindow)
 		}
+		if err := resultsAreaFits(st, abi.StreamFindEntryBytes); err != "" {
+			return fail("patterns", i, owner+": "+err, "streaming", streamKeyResultsPerCall)
+		}
 		if re.GroupsFunc == "" {
 			for _, h := range re.Hints {
 				switch h {
@@ -377,6 +387,23 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 				}
 			}
 		}
+		if err := resultsAreaFits(st, abi.StreamSetFindEntryBytes); err != "" {
+			return fail("sets", j, owner+": "+err, "streaming", streamKeyResultsPerCall)
+		}
 	}
 	return nil
+}
+
+// resultsAreaFits is "" when results_per_call results of entry bytes each fit
+// in MaxStreamLayoutBytes, else the refusal. The rest of the stream's memory
+// (its state block) is known only once its automaton is built; compile checks
+// the whole.
+func resultsAreaFits(st StreamingConfig, entry int) string {
+	n := int64(st.ResultsPerCallOrDefault())
+	if n*int64(entry) <= MaxStreamLayoutBytes {
+		return ""
+	}
+	return fmt.Sprintf("streaming: %s: %d results of %d bytes each take %d bytes, over the %d a stream's memory may take; "+
+		"%s must be at most %d", streamKeyResultsPerCall, n, entry, n*int64(entry), int64(MaxStreamLayoutBytes),
+		streamKeyResultsPerCall, MaxStreamLayoutBytes/entry)
 }

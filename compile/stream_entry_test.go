@@ -82,6 +82,56 @@ func TestStreamCompileErrors(t *testing.T) {
 		Streaming: streamOn("max_states", "65536")}}, 0, true); err != nil {
 		t.Errorf("max_states 65,536: %v", err)
 	}
+	// A find stream's memory over 2 GiB - 1: results_per_call at the most
+	// the load admits, plus the state block. In a component the results
+	// area's offset wrapped, and next wrote over the resource.
+	maxRes := func(n int) config.StreamingConfig {
+		st := streamOn()
+		st.ResultsPerCall = config.Count(n)
+		return st
+	}
+	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a+`, MatchFunc: "m", FindFunc: "f",
+		Streaming: maxRes(config.MaxStreamLayoutBytes / 8)}}, 0, true); err == nil ||
+		!strings.Contains(err.Error(), "find_func: the stream's memory") ||
+		!strings.Contains(err.Error(), "results_per_call: 268435455 × 8 bytes") || !strings.Contains(err.Error(), "lower results_per_call") {
+		t.Errorf("pattern results area: %v", err)
+	}
+	setCfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", MatchAny: "m", Regexps: []string{`a+`},
+		Streaming: maxRes(config.MaxStreamLayoutBytes / 12)}}}
+	if _, _, err := CompileFile(setCfg, ""); err == nil || !strings.Contains(err.Error(), `set "s": find: the stream's memory`) ||
+		!strings.Contains(err.Error(), "results_per_call: 178956970 × 12 bytes") {
+		t.Errorf("set results area: %v", err)
+	}
+	// A large results area that fits is built.
+	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: maxRes(1 << 20)}}, 0, true); err != nil {
+		t.Errorf("results_per_call 1 Mi: %v", err)
+	}
+	// An automaton needing more registers than a table entry's 12 bits hold.
+	{
+		rp, err := resolvePattern(`a+`, nil, &CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := rp.parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pg, _ := compileProg(tree)
+		d, err := buildStreamFind(pg, config.DefaultStreamMaxStates, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.maxRegs = sfiRegsMask + 1
+		if _, _, _, err := newStreamFindEmit(d, `pattern "p"`, "f", streamOn(), 0, nil); err == nil || !strings.Contains(err.Error(), "registers, over") {
+			t.Errorf("registers: %v", err)
+		}
+	}
+	// More distinct member lists than a one-shot table's 15 bits number.
+	lt := newSSTables()
+	lt.list = make([][2]uint32, ssListMax+1)
+	if _, err := lt.add([]uint32{1}); err == nil || !strings.Contains(err.Error(), "distinct lists of members") {
+		t.Errorf("member lists: %v", err)
+	}
 	// The opt-in builds it, notes and all; match_func alongside.
 	sp, err := buildStreamPattern(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", MatchFunc: "m", Streaming: streamOn("unbounded_buffer", "64KB")})
 	if err != nil || sp.readPast != streamReadPastUnbounded || sp.match == nil || len(sp.find.rows) == 0 {

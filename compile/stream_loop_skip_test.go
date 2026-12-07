@@ -387,3 +387,78 @@ func TestStreamProductLoopSkip(t *testing.T) {
 		}
 	}
 }
+
+// loopCheckFailures mutates each entry of trans in turn — each mutation in
+// muts — and collects what check reports: the part of each "not borne out"
+// error naming what disagrees.
+func loopCheckFailures(t *testing.T, trans []uint32, muts func(v uint32) []uint32, check func([]uint32) error) map[string]bool {
+	t.Helper()
+	seen := map[string]bool{}
+	if err := check(trans); err != nil {
+		t.Fatalf("the table as built: %v", err)
+	}
+	mut := make([]uint32, len(trans))
+	for i, v := range trans {
+		for _, m := range muts(v) {
+			if m == v {
+				continue
+			}
+			copy(mut, trans)
+			mut[i] = m
+			err := check(mut)
+			if err == nil {
+				continue
+			}
+			msg := err.Error()
+			a, b := strings.Index(msg, "is not borne out by its table: "), strings.LastIndex(msg, " at state ")
+			if !strings.HasPrefix(msg, "internal error: ") || a < 0 || b < a {
+				t.Fatalf("not the checker's error: %v", err)
+			}
+			seen[msg[a+len("is not borne out by its table: "):b]] = true
+		}
+	}
+	return seen
+}
+
+// The loop skips' checkers refuse a table that does not bear a skip out: a
+// pattern's (checkLoopSkips) and a product's (checkLoops), each mutation of
+// the emitted table caught by the test it breaks.
+func TestStreamLoopSkipCheckers(t *testing.T) {
+	f, data := loopSkipEmit(t, `<[^>]* e=[^>]*>`+`|(?m)^[^\n]* ERROR [^\n]*`)
+	n, nc := len(f.auto.states), f.auto.nclass()
+	trans := make([]uint32, n*nc)
+	for i := range trans {
+		trans[i] = binary.LittleEndian.Uint32(data[256+4*n+4*i:])
+	}
+	seen := loopCheckFailures(t, trans, func(v uint32) []uint32 {
+		out := []uint32{v ^ 1}
+		for k := range f.codes {
+			out = append(out, v&0xFFFF|uint32(k)<<16) //nolint:gosec // an action
+		}
+		return out
+	}, f.checkLoopSkips)
+	for _, want := range []string{"the next state", "an action", "not a plain record", "an action on a soft exit byte", "the byte after a soft exit byte"} {
+		if !seen[want] {
+			t.Errorf("pattern: no mutation reported %q (%v)", want, seen)
+		}
+	}
+
+	e, pdata := productLoopEmit(t, []string{`<[^>\n]* e=[^>\n]*>`, `(?m)^[^\n]* ERROR [^\n]*`, `(?m)^[^\n]* WARN [^\n]*`})
+	pn, pnc := len(e.p.tuples), len(e.p.reps)
+	ptrans := make([]uint32, pn*pnc)
+	for i := range ptrans {
+		ptrans[i] = binary.LittleEndian.Uint32(pdata[int(e.transOff)+4*i:])
+	}
+	seen = loopCheckFailures(t, ptrans, func(v uint32) []uint32 {
+		out := []uint32{v ^ 1, v | 1<<31}
+		for k := range e.actions {
+			out = append(out, v&^(ppActMask<<ppActShift)|uint32(k)<<ppActShift) //nolint:gosec // an action
+		}
+		return out
+	}, e.checkLoops)
+	for _, want := range []string{"the skip a step enters", "the next state", "an action", "an action on a soft exit byte", "the byte after a soft exit byte"} {
+		if !seen[want] {
+			t.Errorf("product: no mutation reported %q (%v)", want, seen)
+		}
+	}
+}

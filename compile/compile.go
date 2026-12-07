@@ -1582,6 +1582,9 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	if err == nil && p != nil && streamFind {
 		err = p.addStreamFind(re, rp, buildOpts.report())
 	}
+	if err == nil && p != nil && (streamMatch || streamFind) {
+		err = p.checkStreamLayout(re.Owner())
+	}
 	if tl := (*btTooLarge)(nil); body.FindFunc == "" && errors.As(err, &tl) {
 		tl.asGroupsSearch()
 	}

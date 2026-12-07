@@ -1,5 +1,5 @@
 WASMTIME_RUST := wasmtime/rust/url-validate wasmtime/rust/secrets wasmtime/rust/secret-scanner wasmtime/rust/stream-errors
-WASMTIME_GO   := wasmtime/go/csv wasmtime/go/csv-stream wasmtime/go/sql-injection wasmtime/go/secret-scanner
+WASMTIME_GO   := wasmtime/go/csv wasmtime/go/csv-stream wasmtime/go/secrets-gate wasmtime/go/sql-injection wasmtime/go/secret-scanner
 WASMTIME_C    := wasmtime/c/url-parts
 WASMTIME_AS   := wasmtime/as/find-email wasmtime/as/inject-scanner
 WASMTIME      := $(WASMTIME_RUST) $(WASMTIME_GO) $(WASMTIME_C) $(WASMTIME_AS)
