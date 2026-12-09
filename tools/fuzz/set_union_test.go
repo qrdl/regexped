@@ -1694,10 +1694,17 @@ func TestLocalIDUnionScan(t *testing.T) {
 			for _, input := range []string{"", "a1", "abcdefgh12345678", "zz9 abcd12",
 				"union   abcdef123456 and abcdefgh12345678", strings.Repeat("ab1 ", 40) + "abcdefgh1234567"} {
 				r := newWideRunner(t, w, input, total)
+				last := make([]int, len(sub)) // each member's last matching start, -1 for none
+				for i, p := range sub {
+					last[i] = -1
+					if s := startsMatching(p, input, 0); len(s) > 0 {
+						last[i] = s[len(s)-1]
+					}
+				}
 				for from := 0; from <= len(input)+1; from++ {
 					var want []int
-					for i, p := range sub {
-						if from <= len(input) && len(startsMatching(p, input, from)) > 0 {
+					for i := range sub {
+						if from <= len(input) && last[i] >= from {
 							want = append(want, c.selected[i])
 						}
 					}

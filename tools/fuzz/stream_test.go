@@ -564,6 +564,94 @@ sets:
 	}
 }
 
+// A set's scan_any stream over SEVERAL existence products walks a push in
+// 4 KiB strides, every product a stride before the next. Three products
+// (max_states 32), one member matching at stride edges, in a later stride,
+// across one, in the short last one, after an earlier product's attempt
+// alive across an edge, or none: pushed whole and in chunks around the
+// stride, the answer is Go's.
+func TestStreamScanAnyStrides(t *testing.T) {
+	regexps := []string{`ab{0,9}c`, `xy{0,9}z`, `pq{0,9}r`}
+	bcfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", ScanAny: "ssa", Regexps: regexps,
+		Streaming: config.StreamingConfig{On: true, MaxStates: 32}}}}
+	rep := &compile.Reporter{}
+	if _, err := compile.CompileModule(bcfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	var report strings.Builder
+	if err := rep.Write(&report, compile.VerboseFull, compile.VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.String(), "existence products (3)") {
+		t.Fatalf("not three products, no strides:\n%s", report.String())
+	}
+	const yml = `import_module: t
+sets:
+  - name: s
+    scan_any: ssa
+    regexps: ['ab{0,9}c', 'xy{0,9}z', 'pq{0,9}r']
+    streaming: {max_states: 32}
+`
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+	d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+	oracle := make([]*regexp.Regexp, len(regexps))
+	for i, p := range regexps {
+		oracle[i] = regexp.MustCompile(p)
+	}
+	const n = 2*4096 + 1000 // a short last stride
+	put := func(in []byte, at int, s string) []byte { copy(in[at:], s); return in }
+	filler := func() []byte { return []byte(strings.Repeat("k", n)) }
+	var inputs [][]byte
+	for _, m := range []string{"abbbc", "xyyyz", "pqqqr"} {
+		for _, at := range []int{0, 4091, 4094, 4096, 8189, 8192, n - 5} {
+			inputs = append(inputs, put(filler(), at, m))
+		}
+	}
+	inputs = append(inputs,
+		filler(),
+		put(filler(), n-5, "pqqqq"), // an attempt alive at the end
+		put(put(filler(), 4090, "abbbbbb"), 8500, "pqr"), // product 0 alive across an edge, then dead
+		put(put(filler(), 4094, "xyy"), 9000, "pqqr"),
+		put(put(filler(), 100, "pqr"), 8300, "abc"), // two members
+	)
+	for _, in := range inputs {
+		var want []uint32
+		for id, re := range oracle {
+			if re.Match(in) {
+				want = append(want, uint32(id)) //nolint:gosec // an id
+			}
+		}
+		for _, size := range []int{n, 4096, 4097, 5000, 100, 1} {
+			var chunks [][]byte
+			for p := 0; p < len(in); p += size {
+				chunks = append(chunks, in[p:min(p+size, len(in))])
+			}
+			got := d.oneShot("ssa", chunks)
+			if len(got) > 1 || (len(got) == 1) != (len(want) > 0) || len(got) == 1 && !slices.Contains(want, got[0]) {
+				t.Fatalf("scan_any in chunks of %d, matches at %v: %v, want one of %v", size, matchSpots(oracle, in), got, want)
+			}
+		}
+	}
+}
+
+// matchSpots is every member's matches over in, for a failure message.
+func matchSpots(oracle []*regexp.Regexp, in []byte) [][]int {
+	var out [][]int
+	for _, re := range oracle {
+		out = append(out, re.FindAllIndex(in, -1)...)
+	}
+	return out
+}
+
 // A match_func stream walks 8 bytes between dead tests and crosses a run that
 // keeps it in one looping state with a SIMD probe, the last 1-15 bytes of a
 // chunk with one masked probe over the 16 bytes ending at the chunk's end —

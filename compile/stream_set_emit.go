@@ -678,7 +678,7 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.set(ssStride)
 		w.get(ssStride)
 		w.get(ssChunkEnd)
-		w.op(0x49) // lt_u
+		w.op(0x47) // ne: a chunk ending at 4 GiB has its end wrapped to 0
 		w.get(ssAlive)
 		w.op(0x71) // and
 		w.brIf(strideLoop)
