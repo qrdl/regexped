@@ -324,6 +324,8 @@ func sparseCompanion(spec SetSpec, prefixPool, suffixPool *dfaPool, opts Compile
 	comp.forceAcceptBlocks = true
 	if primary.diag != nil && comp.diag != nil {
 		primary.diag.SparseSplitMembers = comp.diag.SplitMembers
+		primary.diag.SparseSplitBacktracking = comp.diag.SplitBacktracking
+		primary.diag.SparseSplitSuffix = comp.diag.SplitSuffix
 	}
 	return comp
 }
@@ -503,6 +505,7 @@ func noCacheCompanion(spec SetSpec, prefixPool, suffixPool *dfaPool, opts Compil
 	if primary.diag != nil && comp.diag != nil {
 		primary.diag.NoCacheSplitMembers = comp.diag.SplitMembers
 		primary.diag.NoCacheSplitBacktracking = comp.diag.SplitBacktracking
+		primary.diag.NoCacheSplitSuffix = comp.diag.SplitSuffix
 	}
 	// The companion compiles quietly — its packing repeats the primary's, and
 	// so would every warning — but a member it serves by the Backtracking find

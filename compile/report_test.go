@@ -88,9 +88,9 @@ func TestReportSchemaFields(t *testing.T) {
 		"SetDiag.buckets", "SetDiag.cache_bytes_per_byte", "SetDiag.capabilities", "SetDiag.conflicts",
 		"SetDiag.frontend", "SetDiag.frontend_demotion", "SetDiag.id_space_size", "SetDiag.in_call_counter",
 		"SetDiag.kept_cache", "SetDiag.max_lookback", "SetDiag.mode", "SetDiag.name",
-		"SetDiag.no_cache_split_backtracking", "SetDiag.no_cache_split_members", "SetDiag.overlapping",
+		"SetDiag.no_cache_split_backtracking", "SetDiag.no_cache_split_members", "SetDiag.no_cache_split_suffix", "SetDiag.overlapping",
 		"SetDiag.scan_union", "SetDiag.search_blocks", "SetDiag.search_blocks_bt_memo",
-		"SetDiag.sparse_split_members", "SetDiag.split_backtracking", "SetDiag.split_members", "SetDiag.split_suffix",
+		"SetDiag.sparse_split_backtracking", "SetDiag.sparse_split_members", "SetDiag.sparse_split_suffix", "SetDiag.split_backtracking", "SetDiag.split_members", "SetDiag.split_suffix",
 		"SetDiag.union_scan", "SetDiag.whole_set_sweep",
 		"UnionScanDiag.local_ids", "UnionScanDiag.mask_words", "UnionScanDiag.phase2", "UnionScanDiag.refused", "UnionScanDiag.states",
 		"UnionScanDiag.used", "UnionScanDiag.wide",
@@ -232,7 +232,7 @@ func TestReportSetRendering(t *testing.T) {
 		ACTable:       &ACTableDiag{Nodes: 9, Bytes: 900, Compressed: true, ByteClasses: 7},
 		UnionScan:     &UnionScanDiag{Used: true, States: 5, Wide: true},
 		AnchoredUnion: &AnchoredUnionDiag{Refused: "construction"},
-		KeptCache:     true, SparseSplitMembers: []int{2},
+		KeptCache:     true, SparseSplitMembers: []int{2, 3, 4}, SparseSplitBacktracking: []int{3}, SparseSplitSuffix: []int{4},
 	}, {
 		Name: "t", Frontend: "scalar", Capabilities: []string{"match_all", "scan_all"},
 		UnionScan:     &UnionScanDiag{Refused: "id_space"},
@@ -243,12 +243,81 @@ func TestReportSetRendering(t *testing.T) {
 	for _, want := range []string{
 		"max lookback: 3", "member skip 2 states / 1 sets", "Aho-Corasick: 9 nodes, 900 bytes, 7 byte classes",
 		"scan pair: union automaton, 5 states, wide accept", "match pair: per-bucket probes (union automaton refused: construction)",
-		"the kept members' own set reads the answer cache", "sparse counter's split copy serves: #2 (start-anywhere)",
+		"the kept members' own set reads the answer cache", "sparse counter's split copy serves: #2 (start-anywhere), #3 (Backtracking), #4 (suffix)",
 		"scan pair: per-position walk (union automaton refused: id_space)", "match pair: union automaton, 4 states\n",
 	} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q:\n%s", want, b.String())
 		}
+	}
+}
+
+// A no-cache companion's suffix member is reported as such: the companion's
+// SplitSuffix was dropped when its lists were copied to the set, and every
+// member it splits out read "(start-anywhere)".
+func TestReportNoCacheCompanionSuffix(t *testing.T) {
+	pats := []string{`a*b$`, `(?m:^)q\w+z`, `b`}
+	entries := make([]config.PatternEntry, len(pats))
+	names := make([]string, len(pats))
+	for i, p := range pats {
+		names[i] = fmt.Sprintf("p%d", i)
+		entries[i] = config.PatternEntry{Name: names[i], Regexp: p}
+	}
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+		Name: "s", Find: "f", Overlapping: true, Patterns: config.PatternSelector{Names: names},
+	}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Sets) != 1 || !slices.Equal(rep.Sets[0].NoCacheSplitSuffix, []int{0}) {
+		t.Fatalf("companion suffix members %v, want [0]", rep.Sets)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if want := "companion splits out #0 (suffix), #1 (start-anywhere)"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing %q:\n%s", want, b.String())
+	}
+}
+
+// The sparse counter's split copy's Backtracking and suffix members are
+// reported as such: its lists were dropped as the companion's were, and every
+// member the copy serves read "(start-anywhere)". A counted sparse bucket
+// (`foo\w+` beside `foo` and 32 `foo[0-9]{k}`) beside a Backtracking split
+// member and a suffix one.
+func TestReportSparseCopySearches(t *testing.T) {
+	pats := []string{`foo`, `foo\w+`}
+	for k := 1; k <= 32; k++ {
+		pats = append(pats, fmt.Sprintf(`foo[0-9]{%d}`, k))
+	}
+	pats = append(pats, `(?:a|b)*a(?:a|b){12}c`, `a*b$`) // #34, #35
+	entries := make([]config.PatternEntry, len(pats))
+	for i, p := range pats {
+		entries[i] = config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: p}
+	}
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+		Name: "s", Find: "f", Patterns: config.PatternSelector{All: true},
+	}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Sets) != 1 {
+		t.Fatalf("%d sets reported", len(rep.Sets))
+	}
+	d := rep.Sets[0]
+	if !slices.Equal(d.SparseSplitMembers, []int{1, 34, 35}) || !slices.Equal(d.SparseSplitBacktracking, []int{34}) || !slices.Equal(d.SparseSplitSuffix, []int{35}) {
+		t.Fatalf("sparse copy members %v, Backtracking %v, suffix %v; want [1 34 35], [34], [35]",
+			d.SparseSplitMembers, d.SparseSplitBacktracking, d.SparseSplitSuffix)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if want := "sparse counter's split copy serves: #1 (start-anywhere), #34 (Backtracking), #35 (suffix)"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing %q:\n%s", want, b.String())
 	}
 }
 

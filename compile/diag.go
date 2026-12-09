@@ -120,11 +120,18 @@ type SetDiag struct {
 	// NoCacheSplitBacktracking lists which of those the companion serves by
 	// the Backtracking find rather than the start-anywhere find.
 	NoCacheSplitBacktracking []int `json:"no_cache_split_backtracking,omitempty"`
+	// NoCacheSplitSuffix lists which of those the companion serves by the
+	// suffix find (SplitSuffix).
+	NoCacheSplitSuffix []int `json:"no_cache_split_suffix,omitempty"`
 	// SparseSplitMembers lists the members the sparse counter's split copy
 	// serves by their own linear searches: those of a sparse bucket whose walk
 	// can outlive them. A gated `find` drive that wastes too much in such a
 	// bucket is handed over to the copy.
 	SparseSplitMembers []int `json:"sparse_split_members,omitempty"`
+	// SparseSplitBacktracking and SparseSplitSuffix list which of those the
+	// copy serves by the Backtracking find and by the suffix find.
+	SparseSplitBacktracking []int `json:"sparse_split_backtracking,omitempty"`
+	SparseSplitSuffix       []int `json:"sparse_split_suffix,omitempty"`
 	// SearchBlocks is the set's split member search blocks, in block order:
 	// each member's notes bytes per text position, 0 for one with none — what
 	// a caller sizes the blocks it hands `find` from (abi.FindScratchMagicBlocks).

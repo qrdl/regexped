@@ -1681,10 +1681,10 @@ func writeSetFull(w io.Writer, s ReportSet) {
 		fmt.Fprintf(w, "  overlapping find: the answer cache sweeps a whole-set automaton (%d states, %d cells)\n", ws.States, ws.Cells)
 	}
 	if len(d.NoCacheSplitMembers) > 0 {
-		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking, nil))
+		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking, d.NoCacheSplitSuffix))
 	}
 	if len(d.SparseSplitMembers) > 0 {
-		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, nil, nil))
+		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, d.SparseSplitBacktracking, d.SparseSplitSuffix))
 	}
 	writeMemory(w, "  ", s.Memory, s.Ceilings, s.MaxInput)
 	if c := s.AnswerCache; c != nil {
