@@ -66,7 +66,7 @@ instructions executed the same averages are 5.5× and 10.6×.
 whole-input exports is measured in [streaming_perf.md](streaming_perf.md): in
 instructions executed, for single patterns and sets, over 1 MiB inputs pushed
 in chunks of 256 B to 64 KiB (the comparison with `regex` is the whole-input
-rows above). A streaming set's module is 13× to 40× the size of the
+rows above). A streaming set's module is 12× to 40× the size of the
 whole-input set's: it carries product automata over its members.
 
 ## How these are measured

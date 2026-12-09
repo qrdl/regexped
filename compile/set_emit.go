@@ -89,6 +89,7 @@ type compiledSet struct {
 	scanUnion       *unionScanDFA
 	scanUnionDirect bool
 	scanUnionMask   uint64 // the ids below 64 it can report: its early exit
+	scanUnionIDs    []int  // the ids it can report (a local automaton's mask, bodyMask)
 	// split holds the members served by their own start-anywhere find instead
 	// of by the buckets (set_split.go); splitData / splitSegs their tables.
 	split     []splitMember
@@ -2272,7 +2273,8 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 	globals := &moduleGlobals{wantEpoch: standalone && !opts.Component}
 	opts.globals = globals
 	heldIn := funcLessMemberModes(cfg)
-	for i, re := range cfg.Patterns {
+	for i, entry := range cfg.Patterns {
+		re, prefix := prefixMatchEntry(entry)
 		o := opts
 		// An entry with no function is compiled only inside the sets that
 		// hold it, so --verbose reports their mode, not the one it would pick
@@ -2305,6 +2307,15 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 		}
 		tableBase = p.tableEnd
 		compiled = append(compiled, p)
+		if prefix != nil {
+			// The match_prefix match_func: its own pattern, after this one.
+			q, err := compilePrefixMatch(*prefix, tableBase, opts)
+			if err != nil {
+				return nil, 0, nil, patternError(entry, err)
+			}
+			tableBase = q.tableEnd
+			compiled = append(compiled, q)
+		}
 	}
 	if len(compiled) > 0 {
 		lastTableEnd = compiled[len(compiled)-1].tableEnd
@@ -2788,6 +2799,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		slotBatchFind:             setMatchTypeMatch,
 		slotBatchGroups:           setMatchTypeMatch,
 		slotFindWrapper:           setTypeI32x3ToI64, // 7 here, 3 there
+		slotPrefixMatch:           setTypeI32I32ToI32,
 		slotGroupsFromWrapper:     setTypeI32x4ToI32, // (i32×4)→i32
 		slotStreamMatchOpen:       setTypeI32I32ToI32,
 		slotStreamMatchPush:       byte(streamPushTypeIdx),
@@ -3202,6 +3214,9 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			assertGroupsFromWrapperMode(p, anchoredOnly)
 			cs_bytes = appendGroupsFromWrapperCodeEntry(cs_bytes, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
+		if p.prefixMatch {
+			cs_bytes = appendPrefixMatchCodeEntry(cs_bytes, base+p.findWrapperOffset())
+		}
 		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base)
 	}
 	// Set function bodies: find fn (if any), anchored match fn (if any), suffix DFA fns, prefix DFA fns.
@@ -3276,7 +3291,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 					if cs.unionScan.isWide() {
 						body = emitUnionScanWideBody(cs.unionScan, c.kind, tableMemIdx, cs.unionSkipLNM)
 					} else {
-						body = emitUnionScanBody(cs.unionScan, c.kind, cs.fullIDMask(), tableMemIdx, cs.unionSkipLNM)
+						body = emitUnionScanBody(cs.unionScan, c.kind, cs.unionScan.bodyMask(cs.fullIDMask(), cs.allIDs()), tableMemIdx, cs.unionSkipLNM)
 					}
 				} else {
 					// `scan` / `scan_any` may stop at the first bit and get
@@ -3330,7 +3345,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 				}
 				cs_bytes = append(cs_bytes, cs.withDefault(body, c.kind)...)
 			case cs.mergedCap(c.kind):
-				cs_bytes = append(cs_bytes, emitSplitScanBody(cs, c.kind, keptIdx(c.kind), splitFwd)...)
+				cs_bytes = append(cs_bytes, emitSplitScanBody(cs, c.kind, keptIdx(c.kind), splitFwd, splitRev)...)
 			case cs.scanUnionDirect && (c.kind == capScanAny || c.kind == capScanAll):
 				// Members are split out and one union over all of them
 				// answers the scan pair: no bucket body, no merge.
@@ -3372,7 +3387,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			if cs.phase2Union.isWide() {
 				cs_bytes = append(cs_bytes, emitUnionScanWideBody(cs.phase2Union, kind, tableMemIdx, cs.unionSkipLNM)...)
 			} else {
-				cs_bytes = append(cs_bytes, emitUnionScanBody(cs.phase2Union, kind, cs.phase2Mask(), tableMemIdx, cs.unionSkipLNM)...)
+				cs_bytes = append(cs_bytes, emitUnionScanBody(cs.phase2Union, kind, cs.phase2Union.bodyMask(cs.phase2Mask(), cs.phase2IDs()), tableMemIdx, cs.unionSkipLNM)...)
 			}
 		}
 		if cs.usesOverlapDP() {

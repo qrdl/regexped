@@ -311,11 +311,25 @@ func genASOneShotStream(im, field, f string, sz *compile.StreamSize, mc *memCoun
 		get = "  /** After STEP_MATCH: the match's end. Valid until the next step(). */\n  get end(): u32 { return <u32>this.sV; }\n"
 		what = "end"
 	}
+	tpl := strings.Replace(asOneShotTemplate, "{KEEP}", keep, 1)
+	if sz.Prefix {
+		tpl = prefixEdit(true, tpl,
+			"/** A stream of {F} ({FIELD}): push chunks, finish, step until STEP_DONE.",
+			"/** A stream of {F} ({FIELD}, match_prefix): push chunks, finish, step until\n *  STEP_DONE; the answer from the push that decides it, or from finish.",
+			"  private sV: i32 = 0;\n", "  private sV: i32 = 0;\n  private keepV: u32 = 0;\n",
+			"    if (st < 0) return st;\n    return chunk.byteLength;", "    if (st < 0) return st;\n    this.keepV = load<u32>(this.out);\n    return chunk.byteLength;",
+			"{GET}\n", "{GET}  /** After STEP_NEED_INPUT: the keep count, the last bytes pushed the answer\n   *  may end in — rebase's floor (rebase under it fails, changing nothing). */\n  get keep(): u32 { return this.keepV; }\n")
+	}
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{OUT}", fmt.Sprint(sz.OutBytes), "{HELD}", heldField, "{GIVE}", give, "{COUNTM}", asCountMethods(mc),
 		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.OutBytes)), "{COMPLETE}", fmt.Sprint(abi.StreamComplete),
 		"{REBASE}", rebase, "{EXT}", ext, "{GET}", get, "{WHAT}", what, "{FIELD}", field)
-	return r.Replace(strings.Replace(`@external("{IM}", "{F}_open")
+	return r.Replace(tpl)
+}
+
+// asOneShotTemplate is genASOneShotStream's source; {KEEP} is how answers
+// are kept.
+const asOneShotTemplate = `@external("{IM}", "{F}_open")
 declare function ffi_{F}_open(a: usize, aSize: i32): i32;
 @external("{IM}", "{F}_push")
 declare function ffi_{F}_push(a: usize, p: usize, len: usize, out: usize): i64;
@@ -390,8 +404,7 @@ export function {F}(): {T} | null {
   return s.open() == 0 ? s : null;
 }
 
-`, "{KEEP}", keep, 1))
-}
+`
 
 // asStreams is every streaming export of cfg, the shared part first; "" for
 // a config that does not stream.

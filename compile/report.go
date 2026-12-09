@@ -1642,7 +1642,11 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	}
 	if u := d.UnionScan; u != nil && (contains(d.Capabilities, "scan_any") || contains(d.Capabilities, "scan_all")) {
 		if u.Used {
-			fmt.Fprintf(w, "  scan pair: union automaton, %d states%s\n", u.States, wideNote(u.Wide))
+			local := ""
+			if u.LocalIDs {
+				local = ", local ids"
+			}
+			fmt.Fprintf(w, "  scan pair: union automaton, %d states%s%s\n", u.States, wideNote(u.Wide), local)
 		} else {
 			fmt.Fprintf(w, "  scan pair: per-position walk (union automaton refused: %s)\n", u.Refused)
 		}
@@ -1657,7 +1661,7 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	// Members served outside the buckets, and the work counters: each
 	// changes the set's cost by large factors and shows nowhere else.
 	if len(d.SplitMembers) > 0 {
-		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking))
+		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking, d.SplitSuffix))
 	}
 	if u := d.ScanUnion; u != nil {
 		switch {
@@ -1677,10 +1681,10 @@ func writeSetFull(w io.Writer, s ReportSet) {
 		fmt.Fprintf(w, "  overlapping find: the answer cache sweeps a whole-set automaton (%d states, %d cells)\n", ws.States, ws.Cells)
 	}
 	if len(d.NoCacheSplitMembers) > 0 {
-		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking))
+		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking, nil))
 	}
 	if len(d.SparseSplitMembers) > 0 {
-		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, nil))
+		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, nil, nil))
 	}
 	writeMemory(w, "  ", s.Memory, s.Ceilings, s.MaxInput)
 	if c := s.AnswerCache; c != nil {
@@ -1717,17 +1721,24 @@ func wideNote(wide bool) string {
 }
 
 // memberSearches lists member ids with the search each runs: the
-// start-anywhere find, or the Backtracking find for those in bt.
-func memberSearches(ids, bt []int) string {
-	isBT := map[int]bool{}
+// start-anywhere find, the Backtracking find for those in bt, the suffix find
+// for those in suffix.
+func memberSearches(ids, bt, suffix []int) string {
+	isBT, isSuffix := map[int]bool{}, map[int]bool{}
 	for _, id := range bt {
 		isBT[id] = true
+	}
+	for _, id := range suffix {
+		isSuffix[id] = true
 	}
 	out := make([]string, len(ids))
 	for i, id := range ids {
 		search := "start-anywhere"
-		if isBT[id] {
+		switch {
+		case isBT[id]:
 			search = "Backtracking"
+		case isSuffix[id]:
+			search = "suffix"
 		}
 		out[i] = fmt.Sprintf("#%d (%s)", id, search)
 	}

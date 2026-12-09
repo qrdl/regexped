@@ -168,15 +168,7 @@ func existSrc(p *existProduct) ssProductSrc {
 	// thread, all of one kind of byte before. Members found are sinks, so
 	// the idle states fall in GROUPS by which members are sinks; a group's
 	// state of each kind is its states' idle successor (idleNext).
-	memberKind := make([]map[int32]int8, len(p.autos))
-	for i, a := range p.autos {
-		memberKind[i] = map[int32]int8{}
-		for si, st := range a.states {
-			if len(st.pcs) == 0 && !st.pend && st.u8 == u8None && !a.dead[si] {
-				memberKind[i][int32(si)] = st.ctx //nolint:gosec // under 2^16
-			}
-		}
-	}
+	memberKind := existIdleKinds(p.autos)
 	groups := map[string]*[4]int32{}
 	src.idleGroup = map[int32]string{}
 	for si, v := range p.tuples {
@@ -426,7 +418,17 @@ const (
 	ssPtr, ssLen, ssPOut                       = 1, 2, 3
 	ssSt, ssP, ssEnd, ssE, ssCnt, ssAlive, ssL = 4, 5, 6, 7, 8, 9, 10
 	ssI, ssN, ssID                             = 11, 12, 13
+	// scan_any's strides (after the two v128s at 16 and 17): the chunk's
+	// end, and the next stride's start.
+	ssChunkEnd, ssStride = 18, 19
 )
+
+// ssStrideBytes is how far scan_any's push runs each of several automata
+// before the next one takes the same bytes: the first match in any of them
+// ends the push, so a later automaton's match is found after at most
+// automata × 4 KB of walking rather than (automata − 1) chunks. A set with
+// one automaton walks the whole chunk.
+const ssStrideBytes = 4 << 10
 
 // listOf leaves the list in local l at (first, count) in locals i, n.
 func (e *setOneShotEmit) listOf(w *wbuf, memIdx int, l uint32) {
@@ -517,6 +519,10 @@ func ret(w *wbuf, status int32, cnt uint32) {
 // pushBody: (a, ptr, len, out) → i64.
 func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x02, 0x7B}} // i32 locals 4..15, v128s 16 and 17
+	strides := e.kind == ssScanAny && len(e.prods) > 1
+	if strides {
+		w.b = []byte{0x03, 12, 0x7F, 0x02, 0x7B, 0x02, 0x7F} // and ssChunkEnd, ssStride
+	}
 	w.aLoad(ssA, ssFlags)
 	w.ifThen()
 	{
@@ -538,6 +544,32 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 	w.get(ssLen)
 	w.op(0x6A)
 	w.set(ssEnd)
+	var strideLoop int
+	if strides {
+		// Each stride: every automaton over [ptr, end) — ptr the stride's
+		// start, end min(start + ssStrideBytes, the chunk's end).
+		w.get(ssEnd)
+		w.set(ssChunkEnd)
+		w.get(ssPtr)
+		w.set(ssStride)
+		w.block()
+		strideLoop = w.loop()
+		w.i32(0)
+		w.set(ssAlive)
+		w.get(ssStride)
+		w.set(ssPtr)
+		w.get(ssStride)
+		w.i32(ssStrideBytes)
+		w.op(0x6A)
+		w.get(ssChunkEnd)
+		w.get(ssChunkEnd)
+		w.get(ssStride)
+		w.op(0x6B) // the bytes left: no address wraps
+		w.i32(ssStrideBytes)
+		w.op(0x4B) // gt_u
+		w.op(0x1B) // select
+		w.set(ssEnd)
+	}
 	for k, p := range e.prods {
 		so := ssStates + 4*uint32(k) //nolint:gosec // a small index
 		prod := w.block()
@@ -639,6 +671,19 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.op(0x72)
 		w.set(ssAlive)
 		w.end() // prod
+	}
+	if strides {
+		// The next stride while one is left and an automaton lives.
+		w.get(ssEnd)
+		w.set(ssStride)
+		w.get(ssStride)
+		w.get(ssChunkEnd)
+		w.op(0x49) // lt_u
+		w.get(ssAlive)
+		w.op(0x71) // and
+		w.brIf(strideLoop)
+		w.end() // loop
+		w.end() // block
 	}
 	w.get(ssAlive)
 	w.op(0x45)

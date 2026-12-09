@@ -40,7 +40,7 @@ func (x *sfNext) openIdle() {
 		return
 	}
 	w.get(x.kSt)
-	w.i32(x.f.nIdle)
+	w.i32(x.f.stateOf(x.f.nIdle))
 	w.op(0x49) // lt_u
 	w.ifThen()
 }
@@ -51,7 +51,7 @@ func (x *sfNext) openIdle() {
 func (x *sfNext) skipIfIdle(skip, then func()) {
 	w := x.w
 	w.get(x.kSt)
-	w.i32(x.f.nIdle)
+	w.i32(x.f.stateOf(x.f.nIdle))
 	w.op(0x49) // lt_u
 	w.ifThen()
 	x.idleKnown = true
@@ -293,7 +293,8 @@ func (x *sfNext) idleAfterSkip(sk skipLocals) {
 	w.ifThen()
 	if f.idleNextOff != 0 {
 		// Several groups of idle states: the state's own idle successor for
-		// the kind of the byte before (kindOff: byte → kind).
+		// the kind of the byte before (kindOff: byte → kind). A product's
+		// only: its states are numbers (rowR 0).
 		w.get(x.kSt)
 		w.i32(2)
 		w.op(0x74)
@@ -317,6 +318,7 @@ func (x *sfNext) idleAfterSkip(sk skipLocals) {
 	w.i32(1)
 	w.op(0x74)
 	w.tLoad16(x.memIdx, f.idleOff)
+	x.rowScale()
 	w.set(x.kSt)
 	w.end()
 }
@@ -511,4 +513,13 @@ func productPairSet(exit *[256]bool, ex []byte, walk func(c1 int, second *[256]b
 		return nil
 	}
 	return sec
+}
+
+// rowScale turns the state number on the stack into the walk's terms (a row
+// offset; streamFindEmit.rowR): the skips' tables hold state numbers.
+func (x *sfNext) rowScale() {
+	if x.f.rowR > 0 {
+		x.w.i32(x.f.rowR)
+		x.w.op(0x6C) // i32.mul
+	}
 }

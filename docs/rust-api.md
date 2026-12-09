@@ -326,11 +326,13 @@ impl ErrorLinesStream {
 | `find_func` | `<Func>Stream` | `Step<(usize, usize)>`: a match's (start, end) |
 | set `find` | `<Find>Stream` | `Step<SetMatch>` |
 | `match_func` | `<Func>Stream` | `Step<usize>`: the input's end, after `finish` |
+| `match_func` with `match_prefix` | `<Func>Stream` | `Step<usize>`: the match's end, once decided |
 | set `scan_any` / `scan_all` / `match_any` / `match_all` | `<Name>Stream` | `Step<usize>`: a member's id |
 
 `Pushed::Taken(n)` with `n` below the chunk's length means the input buffer is
 at `max_input_buffer`: step, then push the rest. `Step::NeedInput(keep)` on a
-find stream carries the keep count. `push` copies the chunk, so the slice is
+find stream and on a `match_prefix` stream carries the keep count — on the
+latter, rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)). `push` copies the chunk, so the slice is
 free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,

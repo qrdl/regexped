@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/binary"
+	"fmt"
 	"regexp/syntax"
 	"slices"
 )
@@ -350,4 +351,76 @@ func buildExistProduct(autos []*existAuto, members []int, limit int) *existProdu
 		p.done[si] = done
 	}
 	return p
+}
+
+// minimizeExistProduct merges p's indistinguishable states: the same members
+// found on each class and at the end, the same doneness, the same idleness
+// (existIdleKey: the idle skip's groups are read from the tuples, so an idle
+// state merges only with states idle alike), transitions into the same
+// blocks. A merged state keeps its first state's tuple.
+func minimizeExistProduct(p *existProduct) *existProduct {
+	n, nc := len(p.tuples), len(p.reps)
+	idle := existIdleKinds(p.autos)
+	label := stateLabels(n, func(s int) string {
+		return fmt.Sprint(p.done[s], p.eof[s], existIdleKey(p, idle, s), p.found[s*nc:(s+1)*nc])
+	})
+	to, num := hopcroftClasses(n, nc, p.trans, label)
+	if num == n {
+		return p
+	}
+	q := *p
+	q.tuples, q.trans, q.found = make([][]int32, num), make([]int32, num*nc), make([][]int32, num*nc)
+	q.eof, q.done = make([][]int32, num), make([]bool, num)
+	q.start = to[p.start]
+	for s := n - 1; s >= 0; s-- { // the first state of a block written last
+		k := int(to[s])
+		q.tuples[k], q.eof[k], q.done[k] = p.tuples[s], p.eof[s], p.done[s]
+		for c := range nc {
+			q.trans[k*nc+c] = to[p.trans[s*nc+c]]
+			q.found[k*nc+c] = p.found[s*nc+c]
+		}
+	}
+	return &q
+}
+
+// existIdleKinds: per member, its idle states — no thread, not dead — and
+// the kind of byte before each.
+func existIdleKinds(autos []*existAuto) []map[int32]int8 {
+	kinds := make([]map[int32]int8, len(autos))
+	for i, a := range autos {
+		kinds[i] = map[int32]int8{}
+		for si, st := range a.states {
+			if len(st.pcs) == 0 && !st.pend && st.u8 == u8None && !a.dead[si] {
+				kinds[i][int32(si)] = st.ctx //nolint:gosec // under 2^16
+			}
+		}
+	}
+	return kinds
+}
+
+// existIdleKey is product state si's idle group and kind — every member not
+// found or dead at an idle state, all of one kind of byte before; the group
+// is which members are sinks — or "" when si is not idle.
+func existIdleKey(p *existProduct, kinds []map[int32]int8, si int) string {
+	if p.done[si] {
+		return ""
+	}
+	v := p.tuples[si]
+	k := int8(-1)
+	mask := make([]byte, len(v))
+	for i, x := range v {
+		if x == existSink {
+			mask[i] = 1
+			continue
+		}
+		mk, ok := kinds[i][x]
+		if !ok || (k >= 0 && mk != k) {
+			return ""
+		}
+		k = mk
+	}
+	if k < 0 {
+		return ""
+	}
+	return fmt.Sprint(k, mask)
 }

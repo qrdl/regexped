@@ -257,10 +257,21 @@ func cStreamReplacer(im, f string, sz *compile.StreamSize, extra ...string) *str
 	return strings.NewReplacer(append(args, extra...)...)
 }
 
+// cPrefixEdits make the C match_func stream a match_prefix one: the
+// header's (the first two pairs), then the body's.
+var cPrefixEdits = []string{
+	"/* {F}: a STREAM of the whole input, pushed in chunks; its answer -- the end\n   of the input, in m->end, when the whole input matches -- from the step\n   after finish. Fields are private. {F}_close is mandatory. */",
+	"/* {F}: a STREAM of the input (match_prefix), pushed in chunks; its answer --\n   the end of the match that starts at the first byte, in m->end -- from the\n   step after the push that decides it, or after finish. At need-input,\n   m->start is the keep count: rebase's floor. Fields are private. {F}_close\n   is mandatory. */",
+	"    int complete, finished, answered;\n", "    int complete, finished, answered;\n    unsigned int keep;\n",
+	"    if (!s) return RX_ERR_NULL_ARG;\n    s->answered = 0;\n", "    if (!s) return RX_ERR_NULL_ARG;\n    s->answered = 0;\n    s->keep = 0;\n",
+	"    if (st < 0) return st;\n    return (int)len;\n", "    if (st < 0) return st;\n    s->keep = s->out[0];\n    return (int)len;\n",
+	"    m->start = 0;\n    return RX_STEP_NEED_INPUT;", "    m->start = (size_t)s->keep;\n    return RX_STEP_NEED_INPUT;",
+}
+
 func genCMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) (string, string) {
 	outw := (sz.OutBytes + 3) / 4
 	r := cStreamReplacer(im, f, sz, "{OUTW}", fmt.Sprint(outw), "{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.OutBytes))
-	h := r.Replace(`/* {F}: a STREAM of the whole input, pushed in chunks; its answer -- the end
+	h := r.Replace(prefixEdit(sz.Prefix, `/* {F}: a STREAM of the whole input, pushed in chunks; its answer -- the end
    of the input, in m->end, when the whole input matches -- from the step
    after finish. Fields are private. {F}_close is mandatory. */
 typedef struct {
@@ -277,7 +288,7 @@ int {F}_finish({T} *s);
 int {F}_rebase({T} *s, size_t y);
 void {F}_close({T} *s);
 
-`)
+`, cPrefixEdits[:4]...))
 	c := r.Replace(`__attribute__((import_module("{IM}"), import_name("{F}_open")))
 extern int _ffi_{F}_open(unsigned long long *a, int a_size);
 __attribute__((import_module("{IM}"), import_name("{F}_push")))
@@ -287,7 +298,7 @@ extern long long _ffi_{F}_finish(unsigned long long *a, unsigned int *out);
 __attribute__((import_module("{IM}"), import_name("{F}_rebase")))
 extern int _ffi_{F}_rebase(unsigned long long *a, int y);
 
-`) + cStreamCount(f, mc) + r.Replace(`int {F}_open({T} *s) {
+`) + cStreamCount(f, mc) + r.Replace(prefixEdit(sz.Prefix, `int {F}_open({T} *s) {
     if (!s) return RX_ERR_NULL_ARG;
     s->answered = 0;
     s->complete = 0;
@@ -349,7 +360,7 @@ void {F}_close({T} *s) {
     {F}_give_(s);
 }
 
-`)
+`, cPrefixEdits[4:]...))
 	return h, c
 }
 

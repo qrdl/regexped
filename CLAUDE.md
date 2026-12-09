@@ -261,7 +261,13 @@ regexped/
 │   │                          #   harnesses' copy of what a stub does; re2test -stream drives it.
 │   │                          #   stream_find_emit.go: a streaming find_func's exports <f>_open/
 │   │                          #   _discardable/_push/_next/_finish/_rebase over the find automaton
-│   │                          #   (4-byte entries: next state, action index; actions by br_table), the
+│   │                          #   (actions by br_table). The state is a ROW OFFSET everywhere — walk,
+│   │                          #   state block, every body (rowR): ONE table, a row = nc entries (next
+│   │                          #   row's offset | action << 20; a step into an idle state roIdle), the
+│   │                          #   state's info, its notes row; class map × 4; the plain walk takes 8
+│   │                          #   steps a turn, leaving on an action. Separate tables and state numbers
+│   │                          #   only past 1 MiB of rows, 64 classes or 4,095 actions (total fuel
+│   │                          #   −6.3% on perftest finds, email-domain-find −50%, url-find +9.3%). The
 │   │                          #   input buffer the STUB owns and hands to next, which answers results,
 │   │                          #   NEED INPUT with the keep count, DONE, or WANT NOTES. An UNBOUNDED
 │   │                          #   read-past (unbounded_buffer: the cap on kept bytes, −15 past it, checked
@@ -290,6 +296,9 @@ regexped/
 │   │                          #   stopping len − 1 before the end, the exit-set probe below 256 B (they
 │   │                          #   cross there). stream_oracle.go is the automaton's
 │   │                          #   interpreter (StreamFindOracle), re2test's oracle
+│   ├── match_prefix.go        # match_prefix: the whole-input prefix match_func (see the config schema)
+│   ├── stream_prefix.go       # match_prefix: the STREAMING prefix match_func — the anchored find
+│   │                          #   automaton's table, entries = next row | REC/REPORT/NOMATCH bits
 │   ├── stream_loop_skip.go    # A find stream's LOOP SKIPS: the idle skip's method for states an
 │   │                          #   ATTEMPT is alive in (`(?m)^[^\n]* ERROR [^\n]*` is never idle inside
 │   │                          #   a line: 29.5 → 3.5 fuel/byte, 14.6× → 1.8× the whole-input find; a CSV
@@ -359,7 +368,13 @@ regexped/
 │   │                          #   area cleared per call and filled bit by bit; tables SHARED between
 │   │                          #   the scan pair and the anchored pair (module size was 42× without).
 │   │                          #   Existence products skip idle GROUPS of states by sink mask
-│   │                          #   (idleNextOff per idle state, kindOff byte → kind)
+│   │                          #   (idleNextOff per idle state, kindOff byte → kind). scan_any over
+│   │                          #   SEVERAL products walks the chunk in 4 KB STRIDES (ssStrideBytes), each
+│   │                          #   product a stride before the next: a later product's match at byte
+│   │                          #   100 of a 64 KB chunk no longer waits for every earlier product to
+│   │                          #   read the whole chunk (−52% to −83% wall clock over 64 KB chunks; a
+│   │                          #   FIRST-product match at byte 30,000 +16% to +17%); one product: the
+│   │                          #   whole chunk
 │   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (members read-past ≤ 1) and
 │   │                          #   SIDE-BY-SIDE members (the pattern find emitter in set mode,
 │   │                          #   sfSetMode: 12-byte {id, start, end} results, its walk stopped at a
@@ -607,7 +622,11 @@ regexped/
 │   │                          #   i64 id bitmask; up to maxUnionScanIDs (256) each state instead
 │   │                          #   carries a representative id (scan_any's whole answer) plus a
 │   │                          #   bitmap row OR'd into the caller's `_all` bitmap. Past
-│   │                          #   256 ids the set keeps the per-position walk, ~7x dearer.
+│   │                          #   256 ids with <= 64 members: LOCAL ids (localIDs) — members
+│   │                          #   numbered 0-63 inside, scan_any answers through an i32 global-id
+│   │                          #   table, scan_all the out_ptr form (id space > 64), bits scattered into the
+│   │                          #   caller's bitmap. Past 256 ids AND 64 members the set keeps the
+│   │                          #   per-position walk, ~7x dearer.
 │   │                          #   Its construction is bounded by max_union_states: 4,096 states,
 │   │                          #   16,384 in Unicode mode, where 4,096 refused a 3-member `\pL`
 │   │                          #   set and left scan_any 18x dearer (378 vs 20.9 fuel/byte).
@@ -649,7 +668,10 @@ regexped/
 │   │                          #   answer cache — the batch entry serves the cache without
 │   │                          #   calling the worker. A split member's search is its
 │   │                          #   start-anywhere find (CONTEXT passes for an assertion
-│   │                          #   member) or, where that cannot be built, and for members
+│   │                          #   member) — only its BACKWARD pass, from the input's end, for a
+│   │                          #   member whose every match ends there (splitMemberSuffix, the
+│   │                          #   single pattern's findSuffix; full report `split_suffix`) — or,
+│   │                          #   where that cannot be built, and for members
 │   │                          #   past max_split_table_size (4 MB; 64 MB in Unicode mode; smallest
 │   │                          #   tables first) or on a Backtracking bucket, the
 │   │                          #   BACKTRACKING find — through the merge wrapper, NOT a
@@ -1022,7 +1044,13 @@ regexped/
 │   │                          #   stream_test.go: FuzzStreamCuts — FuzzLongInput's generator, a pattern
 │   │                          #   or a set of three with every stream, cut whole / 1-byte / at random,
 │   │                          #   rebased or not, under three settings, against Go (`make fuzz-stream`;
-│   │                          #   jobStream carries the config as YAML: a MemorySize cannot cross JSON)
+│   │                          #   jobStream carries the config as YAML: a MemorySize cannot cross JSON);
+│   │                          #   every drive but the first with random memory switches (state block,
+│   │                          #   input buffer, notes moved; the chunk overwritten) and notes armed at
+│   │                          #   random. FuzzStreamLong: the same over 1-32 KB inputs under 32 B to
+│   │                          #   8 KiB unbounded_buffer caps — the −15 past the cap checked to come only
+│   │                          #   from a stream with notes, after more bytes than the cap, the results
+│   │                          #   before it right (`make fuzz-stream-long`). fuzz_streaming.sh runs both
 │   ├── setperf/
 │   │   ├── main.go            # Cross-engine set comparison vs regex-automata (see Testing);
 │   │   │                      #   drives find AND its batch entry, and cross-checks the two
@@ -1257,6 +1285,14 @@ patterns:                            # optional when every regexp lives in a set
     match_func:        "url_match"         # anchored match → Result<Option<usize>> / number|null (JS)
     find_func:         "url_find"          # non-anchored find → FindIter / generator (JS)
     groups_func:       "url_groups"        # captures, searched from an offset (not anchored) → GroupsIter / generator (JS)
+    match_prefix:      true                # optional; match_func answers the match FROM THE FIRST BYTE that may end
+                                           #   before the input's end (Go's FindIndex of \A(?:p)), same shape. Whole
+                                           #   input: compile/match_prefix.go, the find of \A(?:p) from 0 behind an
+                                           #   i32.wrap_i64 export. Streaming: compile/stream_prefix.go, the anchored
+                                           #   streamAuto — push answers once DECIDED, an undecided push writes the
+                                           #   KEEP COUNT (rebase's floor; StreamSize.Prefix tells the stubs, whose
+                                           #   NEED INPUT carries it; WIT push → variant prefix-push). Load error
+                                           #   without match_func on the entry
     anchor_literal:    "/api/v1/"          # optional; the top-level literal the find scans for instead of
                                            #   the first one (compile/lit_anchor.go anchorHint): taken by the
                                            #   literal-anchored find and the mandatory literal (a set's bucket
@@ -1707,10 +1743,11 @@ an error in it. The run prints how many rows had the column.
 Unicode variants' 5,636,520; `stream-custom`; `setcaps-stream` /
 `setcaps-unicode-stream` (`--sets -stream`, every set chunk as one streaming
 set with all five capabilities): 9,287 and 9,133 rows — 0 failures. CI runs
-each target as its own step, in two jobs after the build job and only on a
-push to main: the whole-input targets, and the stream targets (one job with
-both no longer fits the 6-hour limit). `tools/fuzz` `FuzzStreamCuts` (`make fuzz-stream`)
-fuzzes the same against Go; `generate/stream_stub_test.go` builds and runs
+each target as its own step, in four jobs after the build job and only on a
+push to main: the whole-input targets and the stream targets, each in byte mode
+and in Unicode mode (one job with all of them no longer fits the 6-hour limit). `tools/fuzz` `FuzzStreamCuts` (`make fuzz-stream`)
+and `FuzzStreamLong` (`make fuzz-stream-long`; `fuzz_streaming.sh` runs both)
+fuzz the same against Go; `generate/stream_stub_test.go` builds and runs
 every language's stub, both output kinds; `tools/advbench`'s `stream/` rows
 keep every drive linear.
 

@@ -3,6 +3,7 @@ package fuzz
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1634,4 +1635,85 @@ func TestUnionScanSaturatedRunCost(t *testing.T) {
 			perByte, bound)
 	}
 	t.Logf("saturated scan_all: %.2f fuel/byte over %d bytes", perByte, n)
+}
+
+// TestLocalIDUnionScan: a set of at most 64 members whose GLOBAL ids reach
+// past the union automaton's id-space ceiling (256) numbers its members
+// locally inside the automaton and translates where it reports — scan_any's
+// id through a table, scan_all's bits into the caller's (wide) bitmap. Before,
+// such a set took the per-position walk. Asserted to TAKE the union (local
+// ids) before any answer is checked: the direct union over a literal-less
+// set, the union pass of a two-phase (mixed) set, 64 members (the most), and
+// 65 (still refused for id_space).
+func TestLocalIDUnionScan(t *testing.T) {
+	const total = 300
+	chains := classChain(total)
+	mixed := slices.Clone(chains)
+	for i := 280; i < 290; i++ {
+		mixed[i] = fmt.Sprintf(`union[ \t]+[a-z]{%d}[0-9]{%d}`, 1+i%6, 1+i/6%6)
+	}
+	span := func(lo, hi, step int) []int {
+		var out []int
+		for k := lo; k < hi; k += step {
+			out = append(out, k)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name     string
+		pats     []string
+		selected []int
+		phase2   bool
+		refused  bool
+	}{
+		{"direct, 3 members", chains, []int{0, 150, 299}, false, false},
+		{"direct, 64 members", chains, span(236, 300, 1), false, false},
+		{"direct, sparse ids", chains, span(5, 300, 37), false, false},
+		{"two-phase", mixed, span(270, 300, 1), true, false},
+		{"65 members", chains, span(235, 300, 1), false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, diags := wideUnionSet(t, c.pats, c.selected, false)
+			if len(diags) != 1 || diags[0].UnionScan == nil {
+				t.Fatalf("no union-scan diagnostic: %+v", diags)
+			}
+			u := diags[0].UnionScan
+			if c.refused {
+				if u.Used || u.Refused != "id_space" {
+					t.Fatalf("want refused for id_space, got %+v", u)
+				}
+				return
+			}
+			if !u.Used || !u.LocalIDs || u.Wide || u.Phase2 != c.phase2 {
+				t.Fatalf("want a narrow union with local ids (phase2 %v), got %+v", c.phase2, u)
+			}
+			sub := make([]string, len(c.selected))
+			for i, k := range c.selected {
+				sub[i] = c.pats[k]
+			}
+			for _, input := range []string{"", "a1", "abcdefgh12345678", "zz9 abcd12",
+				"union   abcdef123456 and abcdefgh12345678", strings.Repeat("ab1 ", 40) + "abcdefgh1234567"} {
+				r := newWideRunner(t, w, input, total)
+				for from := 0; from <= len(input)+1; from++ {
+					var want []int
+					for i, p := range sub {
+						if from <= len(input) && len(startsMatching(p, input, from)) > 0 {
+							want = append(want, c.selected[i])
+						}
+					}
+					r.clear()
+					count := int(r.call(t, "cap_scan_all", r.inBase, int32(len(input)), int32(from), r.outPtr).(int32))
+					r.checkCanary(t, "scan_all")
+					if got := r.bitmapIDs(); !eqIDs(slices.Clone(want), got) || count != len(want) {
+						t.Fatalf("%q: scan_all(from=%d) = %v count %d, want %v", input, from, got, count, want)
+					}
+					gotAny := int(r.call(t, "cap_scan_any", r.inBase, int32(len(input)), int32(from)).(int32))
+					if (len(want) == 0 && gotAny != -1) || (len(want) > 0 && !containsInt(want, gotAny)) {
+						t.Fatalf("%q: scan_any(from=%d) = %d, want one of %v", input, from, gotAny, want)
+					}
+				}
+				r.Close()
+			}
+		})
+	}
 }

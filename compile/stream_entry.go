@@ -181,6 +181,9 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildStreamProduct(as, g, limit)
 			return p, p != nil
 		})
+		for i, p := range ss.findProducts {
+			ss.findProducts[i] = minimizeStreamProduct(p)
+		}
 	}
 	if sc.ScanAny != "" || sc.ScanAll != "" {
 		autos := make([]*existAuto, len(members))
@@ -200,6 +203,9 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildExistProduct(as, g, limit)
 			return p, p != nil
 		})
+		for i, p := range ss.scan {
+			ss.scan[i] = minimizeExistProduct(p)
+		}
 	}
 	if sc.MatchAny != "" || sc.MatchAll != "" {
 		autos := make([]*anchoredAuto, len(members))
@@ -219,6 +225,9 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildAnchoredProduct(as, g, limit)
 			return p, p != nil
 		})
+		for i, p := range ss.anchored {
+			ss.anchored[i] = minimizeAnchoredProduct(p)
+		}
 	}
 	return ss, nil
 }

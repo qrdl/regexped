@@ -244,3 +244,47 @@ func partitionGreedy[T any](items []int, build func(group []int) (T, bool)) (gro
 	}
 	return groups, built
 }
+
+// minimizeStreamProduct merges p's indistinguishable states: the same action
+// on each class, the same emits at the end, the same deadness, the same live
+// members' registers (the keep count reads them), transitions into the same
+// blocks. A restart tuple — each kind's idle state, which the idle skip finds
+// by its tuple — merges with no other state. State 0 (the start) stays 0; a
+// merged state keeps its first state's tuple.
+func minimizeStreamProduct(p *streamProduct) *streamProduct {
+	n, nc := len(p.tuples), len(p.reps)
+	restart := map[string]string{}
+	for k := int8(0); k < 4; k++ {
+		t := make([]int32, len(p.autos))
+		for i, d := range p.autos {
+			t[i] = d.restart[k][0][0]
+		}
+		restart[fmt.Sprint(t)] += fmt.Sprint(k)
+	}
+	label := stateLabels(n, func(s int) string {
+		v := p.tuples[s]
+		var regs []int32
+		for i, d := range p.autos {
+			if !d.dead[v[i]] && d.states[v[i]].nregs > 0 {
+				regs = append(regs, p.offs[i])
+			}
+		}
+		return fmt.Sprint(p.dead[s], p.eof[s], regs, restart[fmt.Sprint(v)], p.act[s*nc:(s+1)*nc])
+	})
+	to, num := hopcroftClasses(n, nc, p.trans, label)
+	if num == n {
+		return p
+	}
+	q := *p
+	q.tuples, q.trans, q.act = make([][]int32, num), make([]int32, num*nc), make([]int32, num*nc)
+	q.eof, q.dead = make([][][2]int32, num), make([]bool, num)
+	for s := n - 1; s >= 0; s-- { // the first state of a block written last
+		k := int(to[s])
+		q.tuples[k], q.eof[k], q.dead[k] = p.tuples[s], p.eof[s], p.dead[s]
+		for c := range nc {
+			q.trans[k*nc+c] = to[p.trans[s*nc+c]]
+			q.act[k*nc+c] = p.act[s*nc+c]
+		}
+	}
+	return &q
+}

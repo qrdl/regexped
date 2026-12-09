@@ -108,6 +108,10 @@ type SetDiag struct {
 	// find refuses (an empty-width assertion, an automaton over the limits),
 	// and those past the start-anywhere tables' budget.
 	SplitBacktracking []int `json:"split_backtracking,omitempty"`
+	// SplitSuffix is the subset of SplitMembers every match of which ends at
+	// the input's end: their search is the suffix find, the backward pass
+	// alone from the end, as a single pattern's find_func of them.
+	SplitSuffix []int `json:"split_suffix,omitempty"`
 	// NoCacheSplitMembers lists the members an overlapping set's no-cache
 	// companion splits out: the set's answer cache keeps them linear, and a
 	// drive that has no usable cache is routed to the companion, which serves
@@ -196,12 +200,16 @@ type UnionScanDiag struct {
 	// Refused names the eligibility test that failed: "construction" covers
 	// everything buildUnionScanDFA decides internally (state cap, word
 	// boundaries, line anchors, an unparseable pattern), "id_space" is an id
-	// beyond maxUnionScanIDs, "frontend" a set with a literal frontend (which
+	// beyond maxUnionScanIDs in a set of over 64 members, "frontend" a set with a literal frontend (which
 	// uses the two-phase split instead, reported as phase2 below).
 	Refused string `json:"refused,omitempty"`
 	// Wide is the >64-id accept form: per-state
 	// representative id plus a bitmap row, in place of a u64 mask.
-	Wide      bool `json:"wide,omitempty"`
+	Wide bool `json:"wide,omitempty"`
+	// LocalIDs: the automaton numbers the members 0..n-1 and translates to
+	// global ids where it reports — a set of up to 64 members whose ids reach
+	// past the id-space ceiling (maxUnionScanIDs).
+	LocalIDs  bool `json:"local_ids,omitempty"`
 	States    int  `json:"states,omitempty"`
 	MaskWords int  `json:"mask_words,omitempty"`
 	// Phase2 is set when this automaton serves only the FALLBACK half of a

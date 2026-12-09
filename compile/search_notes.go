@@ -1000,7 +1000,7 @@ func fillSearchSizes(patterns []*compiledPattern, into map[string]SearchSize) {
 		}
 		if p.stream != nil && p.stream.match != nil {
 			ss := p.stream.match.size()
-			into[p.stream.match.export] = SearchSize{Stream: &ss}
+			into[p.stream.match.exportName()] = SearchSize{Stream: &ss}
 		}
 		if p.stream != nil && p.stream.find != nil {
 			ss := p.stream.find.size()

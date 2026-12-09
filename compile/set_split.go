@@ -97,6 +97,25 @@ type splitMember struct {
 	// glue that does it for a single pattern is not used here, and the
 	// Backtracking find rounds its own.
 	roundFrom bool
+	// suffix: every match of the member ends at the input's end
+	// (suffixOnlyFind), so its search is the single-pattern SUFFIX find — the
+	// backward pass alone, from the end, down to the search position — and
+	// the forward pass is never called (nor keeps notes).
+	suffix bool
+}
+
+// splitMemberSuffix reports whether p's search in the split is the suffix
+// find: every match ends at the input's end, the test a single pattern's find
+// takes it by (classifyFind), on the automaton setMemberNeedsSplit judges.
+func splitMemberSuffix(p *PatternInfo, opts CompileSetOptions) bool {
+	limit := max(opts.maxFallbackStates(), splitAnalysisStates)
+	m, err := compile(p.rp, CompileOptions{MaxDFAStates: limit, ForceEngine: EngineDFA,
+		LeftmostFirst: true, ByteMode: p.byteMode})
+	if err != nil {
+		return false
+	}
+	t := dfaTableFrom(m.(*dfa))
+	return t.numStates <= limit && suffixOnlyFind(t)
 }
 
 // mslot is one of the merge's per-member values: a local, or a word of the
@@ -909,7 +928,7 @@ func unionServesScan(u *unionScanDFA, spec SetSpec, wide bool) bool {
 	if u.isWide() {
 		return wide && u.midWordsOff >= 0
 	}
-	return !wide
+	return wide == u.isLocal() // see usesUnionScan
 }
 
 // buildScanUnion builds the planned automaton at its real address, and
@@ -943,6 +962,7 @@ func (cs *compiledSet) buildScanUnion(plan scanUnionPlan, ra *regionAlloc, opts 
 	}
 	cs.scanUnion = u
 	cs.scanUnionDirect = plan.direct
+	cs.scanUnionIDs = plan.target.PatternIDs
 	for _, id := range plan.target.PatternIDs {
 		if id < 64 {
 			cs.scanUnionMask |= 1 << uint(id)
@@ -1002,9 +1022,11 @@ func (cs *compiledSet) buildSplitMembers(full SetSpec, split []splitCand, ra *re
 		base := ra.Reserve("split-member", 8)
 		// The member's own search, across the set's calls, keeps notes in a
 		// block of its own: a member whose walks overran stays split, and its
-		// search keeps the counter that arms the notes.
+		// search keeps the counter that arms the notes. Not a suffix member's:
+		// its forward pass, the one that would keep them, never runs.
+		suffix := splitMemberSuffix(p, opts)
 		var nr *walkNotesReq
-		if opts.globals != nil {
+		if opts.globals != nil && !suffix {
 			nr = &walkNotesReq{globals: opts.globals}
 		}
 		// Another set of the module may have split this member already — the
@@ -1043,7 +1065,10 @@ func (cs *compiledSet) buildSplitMembers(full SetSpec, split []splitCand, ra *re
 			}
 		}
 		cs.split = append(cs.split, splitMember{id: full.PatternIDs[c.idx], name: patternRefFor(p).Name, fwdBody: sa.fwdBody, revBody: sa.revBody, ctx: sa.ctx, notes: sa.fwdNotes,
-			roundFrom: startRuleFor(p.rp) != startRuleNone})
+			roundFrom: startRuleFor(p.rp) != startRuleNone, suffix: suffix})
+		if suffix && cs.diag != nil {
+			cs.diag.SplitSuffix = append(cs.diag.SplitSuffix, full.PatternIDs[c.idx])
+		}
 		if !reused {
 			cs.splitData = append(cs.splitData, sa.data...)
 			cs.splitSegs += sa.segs
@@ -1266,7 +1291,7 @@ func (cs *compiledSet) scanUnionBody(kind setCapKind, tableMemIdx int) []byte {
 	if cs.scanUnion.isWide() {
 		return emitUnionScanWideBody(cs.scanUnion, kind, tableMemIdx, cs.unionSkipLNM)
 	}
-	return emitUnionScanBody(cs.scanUnion, kind, cs.scanUnionMask, tableMemIdx, cs.unionSkipLNM)
+	return emitUnionScanBody(cs.scanUnion, kind, cs.scanUnion.bodyMask(cs.scanUnionMask, cs.scanUnionIDs), tableMemIdx, cs.unionSkipLNM)
 }
 
 // ── The merge wrappers ────────────────────────────────────────────────────
@@ -1308,6 +1333,17 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 	lU := a.I32() // how many of the kept body's report gates to undo
 	lKeptPos, lKeptDone, lBest, lBestLb := a.I32(), a.I32(), a.I32(), a.I32()
 	lQ, lE, lSt, lN, lIdx, lTmp, lDead, lV := a.I32(), a.I32(), a.I32(), a.I32(), a.I32(), a.I32(), a.I32(), a.I32()
+	// The FAST PATH (139 finding 1): when no split member may start before K,
+	// the kept body runs first, and an answer of its that starts before every
+	// split member's lower bound is returned at once — no selection loop, no
+	// bookkeeping after it. The exported `find` only, with no sparse counter,
+	// kept-members cache set or program sweep: the shapes it was measured on
+	// (WAF and example sets, dense kept-only input up to −10.8% fuel).
+	fast := keptIdx >= 0 && !worker && cs.sparseCtr == nil && cs.progSweep == nil && cs.keptCache == nil
+	var lMin byte
+	if fast {
+		lMin = a.I32() // the smallest split member lower bound
+	}
 	// The members' search blocks, and the search global's value at entry,
 	// restored after every member call: the global belongs to whoever calls
 	// the module next. Byte-indexed, so allocated before the per-member
@@ -1556,6 +1592,25 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 		b = append(b, 0x41, 0x01, 0x21, lKeptDone)
 	}
 
+	if fast {
+		b = append(b, 0x41, 0x7F, 0x21, lMin)
+		for k := range cs.split {
+			b = append(lw(b, 0x20, lLb[k]), 0x20, lMin, 0x49, 0x04, 0x40) // lb < min
+			b = append(lw(b, 0x20, lLb[k]), 0x21, lMin, 0x0B)
+		}
+		b = append(b, 0x20, lK, 0x20, lMin, 0x4D, 0x04, 0x40) // K <= min: if
+		b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, lK, 0x20, pDesc, 0x20, pOut, 0x20, pCap, 0x10)
+		b = utils.AppendULEB128(b, uint32(keptIdx))                                 //nolint:gosec // a function index
+		b = append(b, 0x22, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // error: pass it on
+		b = append(b, 0x41, 0x01, 0x21, lKeptDone)
+		b = append(b, 0x20, lR, 0x04, 0x40) // a match: S is its start
+		b = append(b, 0x23)
+		b = utils.AppendULEB128(b, uint32(cs.keptPosGlobal)) //nolint:gosec // a global index
+		b = append(b, 0x22, lKeptPos, 0x21, lS)
+		b = append(b, 0x20, lKeptPos, 0x20, lMin, 0x49, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // before every split bound: return it
+		b = append(b, 0x0B, 0x0B)
+	}
+
 	// The selection loop: process the unprocessed candidate with the smallest
 	// lower bound, while that bound is at or before the best start so far.
 	b = append(b, 0x02, 0x40, 0x03, 0x40) // block $exit, loop $sel
@@ -1678,6 +1733,27 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 				b = append(b, 0x0C, depth, 0x0B) // br $found (with sk = -1)
 				b = append(lw(b, 0x20, lR64), 0x42, 0x20, 0x88, 0xA7, 0x21, lSt)
 				b = append(lw(b, 0x20, lR64), 0xA7, 0x21, lE)
+			} else if sm.suffix {
+				// The suffix find: no match can start at or past the end (none is
+				// empty), else the backward pass from the end, down to q (the
+				// global), whose answer is the start; the end is len.
+				b = append(b, 0x20, lQ, 0x20, pLen, 0x4F)
+				b = append(b, 0x04, 0x7F, 0x41, 0x7F, 0x05) // q >= len: -1 else
+				b = append(b, 0x20, lQ)
+				b = emitFindFromSetFromStack(b)
+				if sm.ctx {
+					b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, pLen)
+				} else {
+					b = append(b, 0x20, pPtr, 0x20, pLen, 0x41, 0x01, 0x6B) // ptr, len - 1
+				}
+				b = append(b, 0x10)
+				b = utils.AppendULEB128(b, uint32(rev[k])) //nolint:gosec // a function index
+				b = append(b, 0x0B)
+				b = append(b, 0x22, lSt, 0x41, 0x00, 0x48, 0x04, 0x40)
+				b = onNone(b)
+				b = storeGate(b, sm.id, func(b []byte) []byte { return append(b, 0x20, lDead) })
+				b = append(b, 0x0C, depth, 0x0B) // br $found (with sk = -1)
+				b = append(b, 0x20, pLen, 0x21, lE)
 			} else if sm.ctx {
 				// The context passes: both read the whole input, the forward one
 				// from q and the backward one down to q, through the global.
@@ -1863,8 +1939,9 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 }
 
 // emitSplitScanBody is a split set's exported scan capability: the kept body
-// (keptIdx, -1 for none), then each split member's forward pass.
-func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd []int) []byte {
+// (keptIdx, -1 for none), then each split member's forward pass (a suffix
+// member's backward pass from the end, rev).
+func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd, rev []int) []byte {
 	const (
 		pPtr = iota
 		pLen
@@ -1934,6 +2011,23 @@ func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd []int)
 				b = append(b, 0xA7, 0x0F, 0x0B)
 			}
 			return append(b, 0x20, lR64, 0x42, 0x00, 0x59) // >= 0
+		}
+		if cs.split[k].suffix {
+			// The suffix find (the merge's search): the backward pass from the
+			// end down to off; none at or past the end.
+			b = append(b, 0x20, pOff, 0x20, pLen, 0x4F)
+			b = append(b, 0x04, 0x7F, 0x41, 0x7F, 0x05) // off >= len: -1 else
+			b = append(b, 0x20, pOff)
+			b = emitFindFromSetFromStack(b)
+			if cs.split[k].ctx {
+				b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, pLen)
+			} else {
+				b = append(b, 0x20, pPtr, 0x20, pLen, 0x41, 0x01, 0x6B)
+			}
+			b = append(b, 0x10)
+			b = utils.AppendULEB128(b, uint32(rev[k])) //nolint:gosec // a function index
+			b = append(b, 0x0B)
+			return append(b, 0x41, 0x00, 0x4E) // >= 0
 		}
 		if cs.split[k].ctx {
 			b = append(b, 0x20, pOff)

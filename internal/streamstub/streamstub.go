@@ -37,7 +37,8 @@ const (
 	// Match: an answer — for match_func, the end of the input, which matched.
 	Match Kind = iota
 	// NeedInput: every byte pushed has been read and nothing is decided;
-	// Value is the keep count (`find` streams; 0 on a one-shot stream).
+	// Value is the keep count (`find` streams and a match_prefix stream; 0 on
+	// another one-shot stream).
 	NeedInput
 	// Done: nothing more will come.
 	Done
@@ -91,6 +92,7 @@ type OneShot struct {
 	chunk    int32
 	chunkCap int
 	queue    []uint32
+	keep     uint32 // a match_prefix stream's keep count, from its last push
 	complete bool
 	finished bool
 	Calls    int // module calls made
@@ -170,6 +172,9 @@ func (s *OneShot) Push(chunk []byte) (complete bool, err error) {
 		return false, &Error{s.name + "_push", st}
 	}
 	s.take(n)
+	if s.size.Prefix && st == 0 && n == 0 {
+		s.keep = binary.LittleEndian.Uint32(s.m.Mem()[s.out:])
+	}
 	return s.complete, nil
 }
 
@@ -248,7 +253,7 @@ func (s *OneShot) Step() Outcome {
 	if s.complete || s.finished {
 		return Outcome{Kind: Done}
 	}
-	return Outcome{Kind: NeedInput}
+	return Outcome{Kind: NeedInput, Value: s.keep}
 }
 
 // FindOptions are a `find` stream drive's switches.

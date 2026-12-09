@@ -312,6 +312,36 @@ impl Drop for {T} {
 `)
 }
 
+// rustPrefixEdits make the Rust match_func stream a match_prefix one.
+var rustPrefixEdits = []string{
+	"/// A stream of {F}: the whole input pushed in chunks, its answer — the end of\n/// the input, when the whole input matches — after finish.",
+	"/// A stream of {F} (match_prefix): the input pushed in chunks, its answer —\n/// the end of the match that starts at the first byte — from the push that\n/// decides it, or from finish.",
+	"    held: u64,\n}", "    held: u64,\n    keep: u32,\n}",
+	"held: 0 };", "held: 0, keep: 0 };",
+	"            _ => Ok(Pushed::Taken(chunk.len())),\n",
+	"            _ => {\n                self.keep = self.out[0];\n                Ok(Pushed::Taken(chunk.len()))\n            }\n",
+	"    /// Err(Error::PositionOverflow) when y does not fit 32 bits.",
+	"    /// Err(Error::PositionOverflow) when y does not fit 32 bits;\n    /// Err(Error::BelowFloor) when y is under the keep count (nothing changed).",
+	"    /// The answer once it is known, then Done; NeedInput(0) before.",
+	"    /// The answer once it is known, then Done; NeedInput(keep) before: the\n    /// last bytes pushed the answer may end in, rebase's floor.",
+	"        Ok(Step::NeedInput(0))", "        Ok(Step::NeedInput(self.keep as usize))",
+}
+
+// prefixEdit is a match_prefix stream's template (on): tpl with each old
+// text of pairs, found exactly once, replaced by the text after it.
+func prefixEdit(on bool, tpl string, pairs ...string) string {
+	if !on {
+		return tpl
+	}
+	for i := 0; i < len(pairs); i += 2 {
+		if strings.Count(tpl, pairs[i]) != 1 {
+			panic("prefixEdit: not found once: " + pairs[i])
+		}
+		tpl = strings.Replace(tpl, pairs[i], pairs[i+1], 1)
+	}
+	return tpl
+}
+
 func genRustMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) string {
 	t := streamTypeName(f)
 	words := (sz.StateBytes + 7) / 8
@@ -319,7 +349,7 @@ func genRustMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) stri
 		"{ASIZE}", fmt.Sprint(sz.StateBytes), "{OUTW}", fmt.Sprint((sz.OutBytes+3)/4),
 		"{FIXED}", fmt.Sprint(words*8+sz.OutBytes), "{COUNT}", rustStreamCount(mc),
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
-	return r.Replace(`#[link(wasm_import_module = "{IM}")]
+	return r.Replace(prefixEdit(sz.Prefix, `#[link(wasm_import_module = "{IM}")]
 unsafe extern "C" {
     #[link_name = "{F}_open"]
     fn ffi_{F}_open(a: *mut u8, a_size: i32) -> i32;
@@ -430,7 +460,7 @@ impl Drop for {T} {
     }
 }
 
-`)
+`, rustPrefixEdits...))
 }
 
 func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool) string {

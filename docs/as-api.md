@@ -285,7 +285,10 @@ class error_linesStream {
 error, and allocates nothing: what it found is read from the stream until the
 next `step()` — after `STEP_MATCH`, `start` / `end` for a find stream (plus
 `id` for a set's), `end` for `match_func`, `id` for `scan_*` / `match_*`;
-after `STEP_NEED_INPUT`, `keep`, a find stream's keep count:
+after `STEP_NEED_INPUT`, `keep`, a find stream's keep count (also a
+`match_func` stream's with [`match_prefix: true`](cli.md#match_prefix--a-match-from-the-first-byte),
+whose answer comes from the push that decides it; there the keep count is
+rebase's floor):
 
 ```ts
 for (let k = s.step(); k == STEP_MATCH; k = s.step()) {

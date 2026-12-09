@@ -572,6 +572,7 @@ resource error-lines {
 |---|---|---|---|---|
 | `find_func`, a set's `find` | `push-result` | `result<_>` | `find-step` / `set-step` | yes |
 | `match_func` | `bool` (complete) | `option<u32>` — the input's end | — | yes |
+| `match_func` with `match_prefix` | `variant prefix-push { need-input(u32), matched(u32), complete }` — the keep count, or the match's end once decided | `option<u32>` — the match's end | — | yes |
 | `match_any` | `bool` (complete) | `option<u32>` — an id | — | — |
 | `scan_any` | `record scan-push { found: option<u32>, complete: bool }` | `option<u32>` | — | — |
 | `scan_all`, `match_all` | `record ids-push { found: list<u32>, complete: bool }` | `list<u32>` | — | — |

@@ -4531,6 +4531,7 @@ type streamFuelModule struct {
 	inst *wasmtime.Instance
 	mem  *wasmtime.Memory
 	cur  int32
+	fns  map[string]*wasmtime.Func // exports looked up once
 }
 
 func (m *streamFuelModule) Mem() []byte { return m.mem.UnsafeData(m.st) }
@@ -4540,7 +4541,15 @@ func (m *streamFuelModule) Call(fn string, args ...int32) (int64, error) {
 	for i, a := range args {
 		in[i] = a
 	}
-	r, err := m.inst.GetFunc(m.st, fn).Call(m.st, in...)
+	f := m.fns[fn]
+	if f == nil {
+		if m.fns == nil {
+			m.fns = map[string]*wasmtime.Func{}
+		}
+		f = m.inst.GetFunc(m.st, fn)
+		m.fns[fn] = f
+	}
+	r, err := f.Call(m.st, in...)
 	if err != nil {
 		return 0, err
 	}

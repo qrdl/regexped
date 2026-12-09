@@ -57,6 +57,7 @@ whole-input exports:
 | Entry | Streams | Shape |
 |---|---|---|
 | pattern | `match_func` — does the WHOLE input match, and where does it end | one-shot |
+| pattern | `match_func` with `match_prefix: true` — the match from the first byte, and where it ends | one-shot |
 | pattern | `find_func` — every match of the whole input, Go's `FindAll` | find |
 | set | `match_any`, `match_all` — which members match the whole input | one-shot |
 | set | `scan_any`, `scan_all` — which members match somewhere | one-shot |
@@ -118,10 +119,11 @@ Every stream has the same calls in every language:
 `step` answers:
 
 - **MATCH** — a match (a find stream: start and end; a set's: also the member's
-  id), an id (`scan_*`, `match_any`/`_all`), or the input's end (`match_func`).
+  id), an id (`scan_*`, `match_any`/`_all`), or the input's end (`match_func`;
+  with `match_prefix`, the match's end).
 - **NEED INPUT** — every byte pushed has been read and nothing more is decided
-  yet: push more, or `finish`. A find stream gives its KEEP COUNT with it (see
-  "Positions").
+  yet: push more, or `finish`. A find stream and a `match_prefix` stream give
+  their KEEP COUNT with it (see "Positions").
 - **DONE** — nothing more will come: after `finish`, once every result was
   given, or earlier once the stream is COMPLETE.
 
@@ -171,6 +173,26 @@ member, if order matters.
 input was cut: over the same bytes, two cuttings can name two different
 members that both match.
 
+## `match_prefix`: a match from the first byte
+
+A `match_func` with `match_prefix: true` ([cli.md](cli.md#match_prefix--a-match-from-the-first-byte))
+answers the match that starts at the first byte and may end before the input's
+end — Go's `FindIndex` of `\A(?:regexp)`, the same answer as its whole-input
+export. As a stream it is one-shot, and differs from a plain `match_func`
+stream in WHEN it answers: the push that DECIDES the match — a match recorded
+and nothing of higher priority still alive — answers COMPLETE, and `step` then
+gives the end and DONE. `[A-Z]+ /\S* HTTP/1\.[01]\r\n` answers at the byte
+after the request line's `\n`, however much follows; `a(?:b*c)?` over `abbb…`
+waits for a `c` or a byte that is neither, and answers 1 if it is the latter.
+A push that kills every attempt answers COMPLETE with no match.
+
+A push that decides nothing gives a KEEP COUNT at NEED INPUT: the bytes pushed
+after a recorded end that waits for its decision (0 when none waits). It is
+rebase's floor — `rebase(y)` with y under it is the below-floor error — since a
+waiting end must not move below position 0 (`a(?:b*c)?` over `abbb`, then
+`rebase(0)`, would put the end at −3). The stream keeps no input: a caller that
+wants the matched BYTES keeps them, as it would for any one-shot stream.
+
 ## Positions, the keep count and `rebase`
 
 Positions are STREAM positions: 0 is the first byte pushed, and they count on
@@ -184,7 +206,8 @@ position-overflow error at the push that would pass it. `rebase` renumbers:
   error.
 - On a `match_func` stream it is allowed at any time, with any y: the next
   byte pushed is position y, and the answer — the input's end — counts from
-  there.
+  there. A `match_prefix` stream has a floor: y >= its keep count (below,
+  the below-floor error and nothing changes).
 
 **The keep count.** NEED INPUT on a find stream carries a count `keep`: only
 the last `keep` bytes pushed can still be part of a match not reported yet.
@@ -345,7 +368,12 @@ SIMD scan while idle in a stream too, and an attempt inside a loop that few
 bytes leave (`[^\n]*`, `[^,\n]*`) is crossed 16 bytes at a time; `compile
 --verbose` lists both under the stream ("while idle", "in a looping state").
 
-A streaming set's module is 13× to 40× the size of the whole-input one (its
+A streaming set's `scan_any` over several automata (`--verbose` lists them)
+runs each over 4 KB of a chunk before the next takes the same 4 KB, so a match
+the last one finds early in a large chunk does not wait for the others to read
+all of it.
+
+A streaming set's module is 12× to 40× the size of the whole-input one (its
 product automata).
 
 A component's every push copies the chunk into the component (about 0.6-0.9
