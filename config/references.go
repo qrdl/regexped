@@ -189,8 +189,8 @@ func scanReferences(s string, names map[string]int) (toks []refToken, openQ bool
 func EndsInQuote(s string) bool {
 	n := len(s)
 	for i := 0; i < n; {
-		switch {
-		case s[i] == '\\':
+		switch s[i] {
+		case '\\':
 			if i+1 < n && s[i+1] == 'Q' {
 				end := strings.Index(s[i+2:], `\E`)
 				if end < 0 {
@@ -200,7 +200,7 @@ func EndsInQuote(s string) bool {
 				continue
 			}
 			i += 2
-		case s[i] == '[':
+		case '[':
 			i = skipClass(s, i)
 		default:
 			i++

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -776,5 +777,77 @@ func TestReportMatchPrefix(t *testing.T) {
 	if len(rep.Patterns) != 2 || rep.Patterns[1].Name != `a*b|a (match_prefix)` || rep.Patterns[1].CodeBytes == 0 ||
 		!slices.Equal(rep.Patterns[0].Exports, []string{"find"}) || !slices.Equal(rep.Patterns[1].Exports, []string{"match"}) {
 		t.Errorf("with a find_func: %+v", rep.Patterns)
+	}
+
+	// Written with a reference: the entry reports the written text and the
+	// expanded one.
+	cfg = config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+		{Name: "d", Regexp: `[0-9]+`},
+		{Name: "v", Regexp: `v(?&d)`, MatchFunc: "m", MatchPrefix: true},
+	}}
+	if err := config.ExpandReferences(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	rep = reportOf(t, cfg)
+	if p := rep.Patterns[len(rep.Patterns)-1]; p.Regexp != `v(?&d)` || p.Expanded != `v(?:[0-9]+)` {
+		t.Errorf("with a reference: %q expanded %q", p.Regexp, p.Expanded)
+	}
+}
+
+// A whole-input match_prefix match_func: a `\Q` left open is closed before
+// the wrapping group (Go would read the `)` as a literal), a hint other than
+// batch-find reaches the internal find, a config with sets assembles it in
+// both memory layouts, and a find no engine takes is a compile error naming
+// the pattern as written — with and without sets.
+func TestMatchPrefixModule(t *testing.T) {
+	_, prefix := prefixMatchEntry(config.PatternEntry{Regexp: `ab\Qc.d`, MatchFunc: "m", MatchPrefix: true,
+		Hints: []string{"prefer-match", "batch-find"}})
+	if prefix == nil || prefix.Regexp != `\A(?:ab\Qc.d\E)` || !slices.Equal(prefix.Hints, []string{"prefer-match"}) {
+		t.Fatalf("prefix entry %+v", prefix)
+	}
+	pats := []config.PatternEntry{
+		{Name: "p", Regexp: `ab\Qc.d`, MatchFunc: "pm", MatchPrefix: true, Hints: []string{"prefer-match"}},
+		{Name: "q", Regexp: `[a-z]+X`, FindFunc: "qf"},
+	}
+	sets := []config.SetConfig{{Name: "s", Find: "s_find", Patterns: config.PatternSelector{Names: []string{"q"}}}}
+	for _, out := range []string{"", "merged.wasm"} {
+		w, err := CompileModule(config.BuildConfig{Output: out, Patterns: pats, Sets: sets}, &Reporter{})
+		if err != nil {
+			t.Fatalf("output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+		if !moduleExports(w, "pm") || !moduleExports(w, "s_find") {
+			t.Errorf("output %q: exports missing", out)
+		}
+	}
+	never := config.PatternEntry{Name: "big", Regexp: `(?:a|b)*a(?:a|b){12}`, MatchFunc: "m", MatchPrefix: true}
+	for _, sets := range [][]config.SetConfig{nil, sets} {
+		cfg := config.BuildConfig{Patterns: []config.PatternEntry{never, pats[1]}, Sets: sets,
+			MaxDFAStates: config.Limit(16), MaxBTInstructions: config.LimitOff}
+		if _, err := CompileModule(cfg, &Reporter{}); err == nil || !strings.Contains(err.Error(), `pattern "(?:a|b)*a(?:a|b){12}"`) {
+			t.Errorf("sets %d: %v", len(sets), err)
+		}
+	}
+}
+
+// A set whose members' ids are all past the union automaton's 256 (a set's
+// own regexps number after every top-level pattern) numbers them locally,
+// and the full report says so.
+func TestReportUnionLocalIDs(t *testing.T) {
+	cfg := config.BuildConfig{ImportModule: "m"}
+	for i := range 300 {
+		cfg.Patterns = append(cfg.Patterns, config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: fmt.Sprintf("x%d", i)})
+	}
+	cfg.Sets = []config.SetConfig{{Name: "s", ScanAny: "sa", Regexps: []string{`[a-z]+X`, `[0-9]+Y`}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "local ids") {
+		t.Errorf("the report lacks local ids:\n%s", b.String())
 	}
 }

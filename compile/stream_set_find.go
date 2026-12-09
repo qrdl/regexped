@@ -436,7 +436,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 			return true
 		})
 	}
-	if nExit > maxSkipExitBytes || !(shuftiBeatsScalar(ex) || sec != nil && shuftiBeatsScalar(sec)) {
+	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) && (sec == nil || !shuftiBeatsScalar(sec)) {
 		return p, nil
 	}
 	perm := make([]int32, n)

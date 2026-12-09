@@ -422,5 +422,5 @@ func existIdleKey(p *existProduct, kinds []map[int32]int8, si int) string {
 	if k < 0 {
 		return ""
 	}
-	return fmt.Sprint(k, mask)
+	return fmt.Sprintf("%d %v", k, mask)
 }

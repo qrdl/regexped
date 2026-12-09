@@ -4015,6 +4015,35 @@ func TestSetSplitPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("suffix members in every capability", func(t *testing.T) {
+		// Members whose every match ends at the input's end are searched by
+		// the backward pass alone, in the find's merge and the scan pair's —
+		// with and without an assertion beside them; the full report names
+		// their search.
+		for _, pats := range [][]string{
+			{`foo[0-9]+`, `[a-z]+\.(?:exe|dll)$`, `a\w*z`, `admin[a-z]*@example\.com$`},
+			{`foo[0-9]+`, `\b[a-z]+\.(?:exe|dll)$`, `a\w*z\b`, `admin[a-z]*@example\.com$`},
+		} {
+			for _, out := range []string{"", "merged.wasm"} {
+				cfg := setConfigWith(pats, false, "find", "scan_any", "scan_all")
+				cfg.Output = out
+				rep := &Reporter{}
+				wasm, err := CompileModule(cfg, rep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				validateWASM(t, wasm)
+				var b strings.Builder
+				if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(b.String(), "(suffix)") {
+					t.Errorf("%v, output %q: the report names no suffix search:\n%s", pats, out, b.String())
+				}
+			}
+		}
+	})
+
 	t.Run("a spec without its id space", func(t *testing.T) {
 		var prefixPool, suffixPool dfaPool
 		info, err := analyzePattern(config.PatternEntry{Regexp: `[a-z]+X`}, &prefixPool, &suffixPool)

@@ -35,9 +35,13 @@ MEMORY_MAX="${MEMORY_MAX:-10G}"
 TARGETS=(FuzzStreamCuts FuzzStreamLong)
 
 if [[ -f "$HOME/.profile" ]]; then
-	# wasmtime's library path is set there.
+	# wasmtime's library path is set there. Without nounset: a profile may read
+	# a variable a non-interactive shell leaves unset (PS1), which under -u
+	# would end this script before any target ran.
+	set +u
 	# shellcheck disable=SC1091
 	source "$HOME/.profile"
+	set -u
 fi
 
 cap=()

@@ -1449,6 +1449,34 @@ func TestComponentRefusesWITTypeNames(t *testing.T) {
 	}
 }
 
+// A stream's result types are names in their interface too: refused where the
+// interface defines them, and only there.
+func TestComponentRefusesWITStreamTypeNames(t *testing.T) {
+	const comp = "wasm_format: component\nimport_module: t\n"
+	for _, c := range []struct {
+		src, kebab string
+		refused    bool
+	}{
+		{"patterns:\n  - regexp: 'ab'\n    match_func: prefix_push\n    match_prefix: true\n    streaming: true\n", "prefix-push", true},
+		{"patterns:\n  - regexp: 'ab'\n    match_func: prefix_push\n    match_prefix: true\n", "prefix-push", false},
+		{"patterns:\n  - regexp: 'ab'\n    find_func: push_result\n    streaming: true\n", "push-result", true},
+		{"patterns:\n  - regexp: 'ab'\n    find_func: f\n    streaming: true\n  - regexp: 'cd'\n    match_func: find_step\n", "find-step", true},
+		{"patterns:\n  - regexp: 'ab'\n    find_func: find_step\n", "find-step", false},
+		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    find: set_step\n    patterns: all\n    streaming: true\n", "set-step", true},
+		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    find: f\n    scan_any: push_result\n    patterns: all\n    streaming: true\n", "push-result", true},
+		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    scan_any: scan_push\n    patterns: all\n    streaming: true\n", "scan-push", true},
+		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    match_all: ids_push\n    patterns: all\n    streaming: true\n", "ids-push", true},
+		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    match_all: ids_push\n    patterns: all\n", "ids-push", false},
+		// Two interfaces: a pattern's name is not in the sets interface.
+		{"patterns:\n  - name: a\n    regexp: 'ab'\n    match_func: set_step\nsets:\n  - name: s\n    find: f\n    patterns: all\n    streaming: true\n", "set-step", false},
+	} {
+		_, err := loadCfgSrc(t, comp+c.src)
+		if refused := err != nil && strings.Contains(err.Error(), c.kebab); refused != c.refused {
+			t.Errorf("%s: err = %v, want refused %v", c.src, err, c.refused)
+		}
+	}
+}
+
 // wit_version is a strict MAJOR.MINOR.PATCH: a component with a leading zero is
 // not semver, and ParseUint accepted it.
 func TestWitVersionRejectsLeadingZeros(t *testing.T) {

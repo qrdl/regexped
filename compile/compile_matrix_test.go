@@ -1495,6 +1495,27 @@ func TestBatchExportGating(t *testing.T) {
 			t.Error("expected byte-identical WASM for nil vs empty Hints, neither requests batch-find")
 		}
 	})
+	t.Run("batch_exports_beside_a_set", func(t *testing.T) {
+		// The set assembler adds the per-pattern batch wrappers as compileAll
+		// does: a find and a groups export, beside a set.
+		cfg := config.BuildConfig{
+			Patterns: []config.PatternEntry{
+				{Name: "ab", Regexp: `(a)(b)?`, FindFunc: "find_ab", GroupsFunc: "groups_ab", Hints: []string{"batch-find"}},
+				{Name: "q", Regexp: `[a-z]+Q`},
+			},
+			Sets: []config.SetConfig{{Name: "s", Find: "s_find", Patterns: config.PatternSelector{Names: []string{"q"}}}},
+		}
+		wasm, err := CompileModule(cfg, &Reporter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		validateWASM(t, wasm)
+		for _, name := range []string{"find_ab_batch", "groups_ab_batch", "s_find"} {
+			if !moduleExports(wasm, name) {
+				t.Errorf("no export %q", name)
+			}
+		}
+	})
 }
 
 // A companion to set_module_test.go for the SINGLE-PATTERN emitters,

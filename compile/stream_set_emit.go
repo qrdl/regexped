@@ -260,7 +260,7 @@ func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
 			return true
 		})
 	}
-	if nExit > maxSkipExitBytes || !(shuftiBeatsScalar(ex) || sec != nil && shuftiBeatsScalar(sec)) {
+	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) && (sec == nil || !shuftiBeatsScalar(sec)) {
 		return perm, nil
 	}
 	for i := range perm {
