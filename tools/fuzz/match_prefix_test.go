@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
+	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/streamstub"
 )
@@ -37,6 +38,17 @@ var matchPrefixCases = []struct {
 	{`(?:a*)*b`, []string{"aaab", "aaa", "b"}},
 	{`\pL+`, []string{"Straße 42", "42", "été"}},
 	{`[^,]*,`, []string{"a,b,c", "abc", ",x"}},
+	// A quote left open: the `)` closing `\A(?:…)` must not land inside it.
+	{`ab\Qc.d`, []string{"abc.dx", "abcxd", "ab"}},
+	{`x|\Q)`, []string{")y", "xy", "y"}},
+}
+
+// prefixOracle is Go's `\A(?:pat)`, a quote pat leaves open closed first.
+func prefixOracle(pat string) *regexp.Regexp {
+	if config.EndsInQuote(pat) {
+		pat += `\E`
+	}
+	return regexp.MustCompile(`\A(?:` + pat + `)`)
 }
 
 // TestMatchPrefixWholeInput: a match_prefix match_func is Go's FindIndex of
@@ -45,7 +57,7 @@ var matchPrefixCases = []struct {
 // config with a set selecting the pattern.
 func TestMatchPrefixWholeInput(t *testing.T) {
 	for _, c := range matchPrefixCases {
-		oracle := regexp.MustCompile(`\A(?:` + c.pat + `)`)
+		oracle := prefixOracle(c.pat)
 		find := regexp.MustCompile(c.pat)
 		q := "'" + strings.ReplaceAll(c.pat, "'", "''") + "'"
 		for _, cfg := range []struct {
@@ -100,6 +112,139 @@ func TestMatchPrefixWholeInput(t *testing.T) {
 				}
 				done()
 			}
+			mod.Close()
+		}
+	}
+}
+
+// TestMatchPrefixOneInstance drives a whole-input match_prefix match the way
+// a stub does: ONE instance for every call, every input at the same address,
+// beside a find_func whose searches keep a block. A match is one call per
+// text, so nothing may carry from one call to the next: the module's default
+// search state once did (a text of the previous one's length at the same
+// address took its state: `(?:a|aa)*b|a` over a×399+b after two a×400
+// answered 1, not 400), and so did the block a finished find iterator leaves
+// named by the search global (the match hung, trapped, and wrote into it).
+// Under the default engines and with every program Backtracking.
+func TestMatchPrefixOneInstance(t *testing.T) {
+	cases := append(slices.Clone(matchPrefixCases), struct {
+		pat    string
+		inputs []string
+	}{`(?:a|aa)*b|a`, []string{strings.Repeat("a", 400), strings.Repeat("a", 399) + "b", strings.Repeat("a", 400)}})
+	// mutate is in with its last byte changed: same length, other text.
+	mutate := func(in string) string {
+		if in == "" {
+			return in
+		}
+		c := byte('b')
+		if in[len(in)-1] == 'b' {
+			c = 'c'
+		}
+		return in[:len(in)-1] + string(c)
+	}
+	for _, mode := range []struct {
+		name, limit, neighbour, text string
+	}{
+		{"default engines", "", `[a-z]+@[a-z]+\.com`, "ab@cd.com xy@zw.com "},
+		{"Backtracking", "max_dfa_states: 0\n", `(?:a|aa)*c|a`, strings.Repeat("a", 10)},
+	} {
+		for _, c := range cases {
+			oracle := prefixOracle(c.pat)
+			want := func(in string) int64 {
+				if loc := oracle.FindStringIndex(in); loc != nil {
+					return int64(loc[1])
+				}
+				return -1
+			}
+			q := "'" + strings.ReplaceAll(c.pat, "'", "''") + "'"
+			yml := "import_module: t\n" + mode.limit + "patterns:\n  - regexp: '" + mode.neighbour + "'\n    find_func: f\n" +
+				"  - regexp: " + q + "\n    match_func: m\n    match_prefix: true\n"
+			res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+			if err != nil {
+				t.Fatalf("%s %q: %v", mode.name, c.pat, err)
+			}
+			engine, _ := sharedEngine()
+			mod, err := wasmtime.NewModule(engine, res.Wasm)
+			if err != nil {
+				t.Fatalf("%s %q: module: %v", mode.name, c.pat, err)
+			}
+			d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+			m, done := d.instance()
+			ext := m.inst.GetExport(m.st, "regexped:search")
+			if ext == nil || ext.Global() == nil {
+				t.Fatalf("%s %q: the find keeps no search block, so the test checks nothing", mode.name, c.pat)
+			}
+			search := ext.Global()
+			var seq []string
+			for _, in := range append(slices.Clone(c.inputs), strings.Repeat(c.inputs[0], 40)) {
+				seq = append(seq, in, in, mutate(in), in)
+			}
+			longest := 0
+			for _, in := range seq {
+				longest = max(longest, len(in))
+			}
+			at, err := m.alloc(longest + 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func(what string, ptr int32, in string) {
+				t.Helper()
+				copy(m.Mem()[ptr:], in)
+				got, err := m.Call("m", ptr, int32(len(in))) //nolint:gosec // short inputs
+				if err != nil {
+					t.Fatalf("%s: %s: match_prefix %q over %q: %v", mode.name, what, c.pat, in, err)
+				}
+				if got != want(in) {
+					t.Errorf("%s: %s: match_prefix %q over %q = %d, want %d", mode.name, what, c.pat, in, got, want(in))
+				}
+			}
+			for _, in := range seq {
+				call("same address", at, in)
+			}
+			// A find drive as a stub runs it: the block named before every
+			// call, and still named once the drive is over.
+			blk, err := m.alloc(max(4096, longest+1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			txt, err := m.alloc(len(mode.text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy(m.Mem()[txt:], mode.text)
+			for from, n := int32(0), 0; ; n++ {
+				if err := search.Set(m.st, wasmtime.ValI32(blk)); err != nil {
+					t.Fatal(err)
+				}
+				r, err := m.Call("f", txt, int32(len(mode.text)), from) //nolint:gosec // short text
+				if err != nil {
+					t.Fatalf("%s %q: find: %v", mode.name, c.pat, err)
+				}
+				if r < 0 || n > len(mode.text) {
+					break
+				}
+				start, end := int32(r>>32), int32(r) //nolint:gosec // packed positions
+				from = end
+				if end == start {
+					from++
+				}
+			}
+			before := slices.Clone(m.Mem()[blk : blk+4096])
+			for _, in := range seq {
+				call("after a find, block left named", at, in)
+			}
+			if !slices.Equal(before, m.Mem()[blk:blk+4096]) {
+				t.Errorf("%s %q: the match wrote into the finished find's search block", mode.name, c.pat)
+			}
+			// The input where that block was: memory a stub reuses once the
+			// iterator is done.
+			for _, in := range seq {
+				call("input over the left block", blk, in)
+			}
+			if g := search.Get(m.st).I32(); g != blk {
+				t.Errorf("%s %q: the match left the search global at %d, want %d (as it found it)", mode.name, c.pat, g, blk)
+			}
+			done()
 			mod.Close()
 		}
 	}
@@ -179,7 +324,7 @@ func (d *streamFuzzDrive) prefix(fn string, chunks [][]byte, r *rand.Rand) int64
 func TestMatchPrefixStream(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	for _, c := range matchPrefixCases {
-		oracle := regexp.MustCompile(`\A(?:` + c.pat + `)`)
+		oracle := prefixOracle(c.pat)
 		q := "'" + strings.ReplaceAll(c.pat, "'", "''") + "'"
 		yml := "import_module: t\npatterns:\n  - regexp: " + q + "\n    match_func: m\n    match_prefix: true\n    streaming: true\n"
 		res, err := compileJob{Kind: jobStream, YAML: yml}.run()

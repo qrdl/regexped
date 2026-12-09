@@ -151,7 +151,11 @@ func assignDefaults(m *defaultModule, patterns []*compiledPattern, sets []*compi
 		return
 	}
 	for _, p := range patterns {
-		if p.hasFindFunc() && p.findFromMode.native() {
+		// A match_prefix match is ONE call per text, not a drive: a default
+		// kept across calls took the previous text's state for this one
+		// (same address and length) and answered wrong. Its export runs the
+		// find with no block (appendPrefixMatchCodeEntry).
+		if p.hasFindFunc() && p.findFromMode.native() && !p.prefixMatch {
 			p.defFind = m.forPattern(p, false)
 		}
 		if p.hasGroupsFromWrapper() && (!p.anchored || p.captureFromMode != ffAnchoredZeroOnly) {

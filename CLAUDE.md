@@ -1288,7 +1288,11 @@ patterns:                            # optional when every regexp lives in a set
     match_prefix:      true                # optional; match_func answers the match FROM THE FIRST BYTE that may end
                                            #   before the input's end (Go's FindIndex of \A(?:p)), same shape. Whole
                                            #   input: compile/match_prefix.go, the find of \A(?:p) from 0 behind an
-                                           #   i32.wrap_i64 export. Streaming: compile/stream_prefix.go, the anchored
+                                           #   i32.wrap_i64 export that runs it with NO search block (the global
+                                           #   saved, zeroed, restored; no default state): a match is one call per
+                                           #   text, and a block kept across calls or left by a finished iterator
+                                           #   gave wrong answers, hangs and traps. A `\Q` left open is closed
+                                           #   before the wrap. Streaming: compile/stream_prefix.go, the anchored
                                            #   streamAuto — push answers once DECIDED, an undecided push writes the
                                            #   KEEP COUNT (rebase's floor; StreamSize.Prefix tells the stubs, whose
                                            #   NEED INPUT carries it; WIT push → variant prefix-push). Load error

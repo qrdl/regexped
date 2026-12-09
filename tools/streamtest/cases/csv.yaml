@@ -1,0 +1,28 @@
+# docs/streaming_perf.md, "CSV file": validation of the whole file (the
+# anchored capabilities) and row finds, over streamtest -gen csv / csv-broken.
+wasm_file: csv.wasm
+
+patterns:
+  # The whole file is rows of id,name,email,status,amount,date.
+  - name: csv_file
+    regexp: '(?:[0-9]+,[^,\n]+,[^,\n]+,[a-z]+,[0-9]+\.[0-9]{2},[0-9-]+\n)+'
+    match_func: csv_valid
+  # Every row (examples/wasmtime/go/csv-stream).
+  - name: row
+    regexp: '"?[0-9]+"?,[^,\n]+,[^\n]+'
+    find_func: csv_rows
+  # Rows whose status field is "failed".
+  - name: failed_row
+    regexp: '(?m)^[0-9]+,[^,\n]*,[^,\n]*,failed,[^\n]*'
+    find_func: failed_rows
+
+sets:
+  # Which shapes does the whole file have?
+  - name: shape
+    match_any: csv_any_shape
+    match_all: csv_all_shapes
+    regexps:
+      - '(?:[^\n]*\n)+'                    # ends with a newline
+      - '(?:[^,\n]*(?:,[^,\n]*){5}\n)+'    # six fields in every row
+      - '(?:[0-9]+,[^\n]*\n)+'             # every row starts with a number
+      - '[\x00-\x7f]+'                     # ASCII only

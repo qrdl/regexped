@@ -1,0 +1,20 @@
+# docs/streaming_perf.md, "Unbounded read-past": an e-mail find can read any
+# number of bytes past a match's end before the match is decided, so its
+# stream needs `unbounded_buffer` — here 1MiB. Over streamtest -gen
+# contacts / contacts-rules.
+wasm_file: unbounded.wasm
+
+patterns:
+  - name: email
+    regexp: '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
+    find_func: emails
+    streaming: {unbounded_buffer: 1MiB}
+
+sets:
+  - name: contacts
+    find: contacts_find
+    regexps:
+      - '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
+      - 'https?://[a-z0-9./-]+'
+      - '\+[0-9]{1,3} [0-9]{3} [0-9]{4}'
+    streaming: {unbounded_buffer: 1MiB}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -738,5 +739,42 @@ func TestReportAnswerCacheFit(t *testing.T) {
 	var b bytes.Buffer
 	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil || !strings.Contains(b.String(), "answer cache under max_memory: inputs of 0 B – ") {
 		t.Errorf("err %v, report:\n%s", err, b.String())
+	}
+}
+
+// TestReportMatchPrefix: a whole-input match_prefix match compiles as an
+// internal find, but the report shows the config's pattern once — its name,
+// its regexp as written, its code, a match export — and no per-search memory,
+// since the match runs the find with no search block. A pattern that also
+// exports something else keeps its own entry and the match gets a second.
+func TestReportMatchPrefix(t *testing.T) {
+	for _, bt := range []bool{false, true} {
+		cfg := config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+			{Name: "req", Regexp: `(?:a|aa)*b|a`, MatchFunc: "m", MatchPrefix: true},
+		}}
+		if bt {
+			cfg.MaxDFAStates = config.Limit(-1)
+		}
+		rep := reportOf(t, cfg)
+		if len(rep.Patterns) != 1 || rep.Module.PatternsTotal != 1 {
+			t.Fatalf("bt=%v: %d entries, patterns_total %d", bt, len(rep.Patterns), rep.Module.PatternsTotal)
+		}
+		p := rep.Patterns[0]
+		if p.Name != "req" || p.Regexp != `(?:a|aa)*b|a` || !slices.Equal(p.Exports, []string{"match"}) || p.CodeBytes == 0 {
+			t.Errorf("bt=%v: entry %q %q exports %v code %d", bt, p.Name, p.Regexp, p.Exports, p.CodeBytes)
+		}
+		for _, c := range p.Ceilings {
+			if !slices.Equal(c.Exports, []string{"match"}) || strings.Contains(c.What, "search") || strings.Contains(c.What, "notes") {
+				t.Errorf("bt=%v: ceiling %q for %v", bt, c.What, c.Exports)
+			}
+		}
+	}
+	cfg := config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+		{Regexp: `a*b|a`, MatchFunc: "m", MatchPrefix: true, FindFunc: "f"},
+	}}
+	rep := reportOf(t, cfg)
+	if len(rep.Patterns) != 2 || rep.Patterns[1].Name != `a*b|a (match_prefix)` || rep.Patterns[1].CodeBytes == 0 ||
+		!slices.Equal(rep.Patterns[0].Exports, []string{"find"}) || !slices.Equal(rep.Patterns[1].Exports, []string{"match"}) {
+		t.Errorf("with a find_func: %+v", rep.Patterns)
 	}
 }

@@ -3882,7 +3882,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			cs = appendGroupsFromWrapperCodeEntry(cs, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
 		if p.prefixMatch {
-			cs = appendPrefixMatchCodeEntry(cs, base+p.findWrapperOffset())
+			cs = appendPrefixMatchCodeEntry(cs, base+p.findWrapperOffset(), globals)
 		}
 		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base)
 	}
@@ -3989,9 +3989,16 @@ func compileAll(patterns []config.PatternEntry, tableBase int64, standalone bool
 	cur := tableBase
 	for _, entry := range patterns {
 		re, prefix := prefixMatchEntry(entry)
-		p, err := compilePattern(re, cur, forceGroupsEngine, opts)
+		restOpts, alone := prefixRestOpts(re, prefix, false, opts)
+		p, err := compilePattern(re, cur, forceGroupsEngine, restOpts)
 		if err != nil {
 			return nil, 0, patternError(re, err)
+		}
+		if alone {
+			// It has no report entry and no code: its owner mark must not
+			// take the entry its prefix match reports under the same name
+			// (report.go noteCode).
+			p.label = ""
 		}
 		// Batch find/groups export trigger. Sole
 		// trigger for batchFindExport/batchGroupsExport — independent of
@@ -4012,7 +4019,7 @@ func compileAll(patterns []config.PatternEntry, tableBase int64, standalone bool
 		}
 		if prefix != nil {
 			// The match_prefix match_func: its own pattern, after this one.
-			q, err := compilePrefixMatch(*prefix, cur, opts)
+			q, err := compilePrefixMatch(*prefix, entry, alone, cur, opts)
 			if err != nil {
 				return nil, 0, patternError(entry, err)
 			}

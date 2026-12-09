@@ -51,7 +51,7 @@ status=0
 summary=()
 for t in "${TARGETS[@]}"; do
 	echo "===== $t: $TIME, up to $MAX_ERRORS crashers, $PARALLEL workers, started $(date '+%F %T') ====="
-	if "${cap[@]}" ./fuzz-budget.sh "$TIME" "$MAX_ERRORS" "$t"; then
+	if ${cap[@]+"${cap[@]}"} ./fuzz-budget.sh "$TIME" "$MAX_ERRORS" "$t"; then
 		summary+=("$t: finished $(date '+%T')")
 	else
 		rc=$?

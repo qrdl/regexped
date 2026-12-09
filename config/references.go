@@ -182,6 +182,33 @@ func scanReferences(s string, names map[string]int) (toks []refToken, openQ bool
 	return toks, false, nil
 }
 
+// EndsInQuote reports that regexp text s ends inside `\Q…\E` (Go accepts a
+// quote left open), so text appended to it — a group's closing `)` — would be
+// read as literal characters. Wrapping such text closes the quote with `\E`
+// first. Scanned by Go's rules, as scanReferences scans.
+func EndsInQuote(s string) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		switch {
+		case s[i] == '\\':
+			if i+1 < n && s[i+1] == 'Q' {
+				end := strings.Index(s[i+2:], `\E`)
+				if end < 0 {
+					return true
+				}
+				i += 2 + end + 2
+				continue
+			}
+			i += 2
+		case s[i] == '[':
+			i = skipClass(s, i)
+		default:
+			i++
+		}
+	}
+	return false
+}
+
 // skipClass returns the index just past the character class opening at s[i],
 // by Go's rules: a `]` straight after `[` or `[^` is a literal, a backslash
 // escapes the next character, and `[:name:]` is one item. An unterminated

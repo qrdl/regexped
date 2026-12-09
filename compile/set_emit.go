@@ -2283,9 +2283,16 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 		if len(modes) == 1 && modes[0] {
 			o.Unicode = true
 		}
+		o, alone := prefixRestOpts(re, prefix, len(modes) > 0, o)
 		p, err := compilePattern(re, tableBase, 0, o)
 		if err != nil {
 			return nil, 0, nil, patternError(re, err)
+		}
+		if alone {
+			// It has no report entry and no code: its owner mark must not
+			// take the entry its prefix match reports under the same name
+			// (report.go noteCode).
+			p.label = ""
 		}
 		if len(modes) > 1 {
 			rep.setLastMode("byte or unicode, by set")
@@ -2309,7 +2316,7 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 		compiled = append(compiled, p)
 		if prefix != nil {
 			// The match_prefix match_func: its own pattern, after this one.
-			q, err := compilePrefixMatch(*prefix, tableBase, opts)
+			q, err := compilePrefixMatch(*prefix, entry, alone, tableBase, opts)
 			if err != nil {
 				return nil, 0, nil, patternError(entry, err)
 			}
@@ -3215,7 +3222,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			cs_bytes = appendGroupsFromWrapperCodeEntry(cs_bytes, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
 		if p.prefixMatch {
-			cs_bytes = appendPrefixMatchCodeEntry(cs_bytes, base+p.findWrapperOffset())
+			cs_bytes = appendPrefixMatchCodeEntry(cs_bytes, base+p.findWrapperOffset(), globals)
 		}
 		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base)
 	}
