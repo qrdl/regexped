@@ -383,6 +383,57 @@ func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
 	h.call(n.Dtor, handle)
 }
 
+// A one-shot stream's push after finish answers err(stream-finished) — an
+// even module code (−12): the adapter's error test once and-ed st with a
+// boolean, tested st's low bit only, and answered ok with the chunk dropped.
+// Every one-shot shape: match_func, a match_prefix match_func, scan_any,
+// scan_all, match_any, match_all.
+func TestComponentStreamPushAfterFinish(t *testing.T) {
+	cfgYAML := strings.Replace(componentStreamConfig, "sets:\n", `  - name: p
+    regexp: 'foo[0-9]+'
+    match_func: pm
+    match_prefix: true
+    streaming: true
+sets:
+`, 1)
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	for _, c := range []struct {
+		fn  string
+		off int32 // the error payload's offset
+	}{{"am", 1}, {"pm", 4}, {"ssa", 4}, {"ssl", 4}, {"sma", 1}, {"sml", 4}} {
+		n, ok := names[c.fn]
+		if !ok {
+			t.Fatalf("%s: no resource", c.fn)
+		}
+		handle := h.call(n.Constructor)
+		ret := h.call(n.Finish, handle)
+		if h.b8(ret) != 0 {
+			t.Fatalf("%s finish: error %d", c.fn, h.b8(ret+4))
+		}
+		h.post(n.Finish, ret)
+		ptr, l := h.lower([]byte("foo1"))
+		ret = h.call(n.Push, handle, ptr, l)
+		if h.b8(ret) != 1 || h.b8(ret+c.off) != 3 {
+			t.Errorf("%s push after finish: %v, want err(stream-finished)", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16])
+		}
+		h.post(n.Push, ret)
+		h.call(n.Dtor, handle)
+	}
+}
+
 // Under max_memory a find stream's push that cannot grow its input buffer
 // answers out-of-memory with nothing taken, and a smaller push afterwards is
 // taken (D10 (b)); the stream is not dead.

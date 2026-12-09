@@ -483,6 +483,8 @@ func (c *streamComp) oneShotPush() []byte {
 	w.call(e.fnPush())
 	split(w, lSt, lN, l64)
 	w.get(lSt)
+	w.i32(0)
+	w.op(0x47) // ne: a boolean, or `and` tests st's low bit and lets an even code pass
 	w.get(lSt)
 	w.i32(abi.StreamComplete)
 	w.op(0x47)
