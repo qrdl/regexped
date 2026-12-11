@@ -195,7 +195,17 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			}
 			autos[i], all[i] = e, i
 		}
-		_, ss.scan = partitionGreedy(all, func(g []int) (*existProduct, bool) {
+		// A member with an inner literal (stream_innerlit.go) in a product
+		// of its own, which scans for it; the rest grouped as before.
+		var own, rest []int
+		for _, i := range all {
+			if autos[i].innerLiteral() != nil {
+				own = append(own, i)
+			} else {
+				rest = append(rest, i)
+			}
+		}
+		_, ss.scan = partitionGreedy(rest, func(g []int) (*existProduct, bool) {
 			as := make([]*existAuto, len(g))
 			for k, i := range g {
 				as[k] = autos[i]
@@ -203,6 +213,13 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildExistProduct(as, g, limit)
 			return p, p != nil
 		})
+		for _, i := range own {
+			p := buildExistProduct([]*existAuto{autos[i]}, []int{i}, limit)
+			if p == nil {
+				panic("regexped: buildStreamSet: one member alone does not build")
+			}
+			ss.scan = append(ss.scan, p)
+		}
 		for i, p := range ss.scan {
 			ss.scan[i] = minimizeExistProduct(p)
 		}

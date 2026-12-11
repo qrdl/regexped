@@ -50,6 +50,7 @@ func (s *exState) key() string {
 // existAuto is one member's existence automaton.
 type existAuto struct {
 	prog    *syntax.Prog
+	unicode bool
 	uE      bool
 	classOf [256]uint8
 	reps    []int
@@ -67,7 +68,7 @@ func (e *existAuto) at(state, c int) int { return state*len(e.reps) + int(e.clas
 func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	prog := rp.prog
 	dom := newDomProg(prog)
-	e := &existAuto{prog: prog}
+	e := &existAuto{prog: prog, unicode: rp.unicode()}
 	startID := dom.intern([]uint32{uint32(prog.Start)})
 	e.uE = rp.unicode() && dom.closure(startID, skOther, skOther).match
 	var tmp streamAuto
@@ -423,4 +424,14 @@ func existIdleKey(p *existProduct, kinds []map[int32]int8, si int) string {
 		return ""
 	}
 	return fmt.Sprintf("%d %v", k, mask)
+}
+
+// innerLiteral is the member's inner literal (stream_innerlit.go), nil for
+// none or where its empty match can sit inside a character (uE): a scan
+// would resume inside one.
+func (e *existAuto) innerLiteral() *innerLit {
+	if e.uE || len(streamPrefix(e.prog)) >= 2 {
+		return nil
+	}
+	return streamInnerLiteral(e.prog, e.unicode)
 }

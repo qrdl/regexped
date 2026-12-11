@@ -88,9 +88,14 @@ func (c sfCode) key() string { return fmt.Sprint(c) }
 // streamFindEmit is a streaming find_func: its tables, laid out, and what its
 // bodies need.
 type streamFindEmit struct {
-	export   string
-	pend     bool   // a state holds a pending start (Unicode mode)
-	prefix   []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
+	export string
+	pend   bool   // a state holds a pending start (Unicode mode)
+	prefix []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
+	// lead: prefix is an INNER literal (stream_innerlit.go) with at most
+	// lead bytes of a match before it; 0: a prefix. fold: its case-folded
+	// letters, nil for none.
+	lead     int32
+	fold     []bool
 	auto     *streamAuto
 	readPast int
 	limit    config.MemorySize // max_input_buffer
@@ -955,7 +960,7 @@ const (
 func (f *streamFindEmit) skipKind() int {
 	n := 6 + f.baseLocals()
 	switch {
-	case f.prefix != nil && n+6 <= 128:
+	case f.prefix != nil && n+6+f.guardLocals() <= 128:
 		return skipPrefix
 	case f.prefix == nil && f.skip && n+4 <= 128:
 		return skipExit
@@ -963,10 +968,21 @@ func (f *streamFindEmit) skipKind() int {
 	return skipNone
 }
 
+// guardLocals is the inner literal's guard local: 1 with one, else 0.
+func (f *streamFindEmit) guardLocals() uint32 {
+	if f.lead > 0 {
+		return 1
+	}
+	return 0
+}
+
 // idleSkipNote is the report's line for the idle skip.
 func (f *streamFindEmit) idleSkipNote() string {
 	switch f.skipKind() {
 	case skipPrefix:
+		if f.lead > 0 {
+			return (&innerLit{lit: f.prefix, fold: f.fold, lead: f.lead}).note()
+		}
 		return fmt.Sprintf("prefix literal %q, SIMD scan (from %d bytes pushed; fewer: a SIMD probe for its first two bytes)", f.prefix, prefixScanMin)
 	case skipExit:
 		if f.pair {
@@ -998,8 +1014,9 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	}
 	switch kind {
 	case skipPrefix:
-		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, v0: byte(6 + nloc + 4), v1: byte(6 + nloc + 5)} //nolint:gosec // < 128
-		nloc += 4
+		g := f.guardLocals()
+		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, guard: 6 + nloc + 4, v0: byte(6 + nloc + 4 + g), v1: byte(6 + nloc + 5 + g)} //nolint:gosec // < 128
+		nloc += 4 + g
 		nv = 1
 		if f.pair {
 			nv = 2

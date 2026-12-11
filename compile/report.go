@@ -163,7 +163,8 @@ type ReportStream struct {
 	NotesRecordBytes int   `json:"notes_record_bytes,omitempty"`
 	NotesMaxBytes    int64 `json:"notes_max_bytes,omitempty"`
 	// IdleSkip is how a find stream crosses input while no attempt is alive
-	// ("": byte by byte).
+	// ("": byte by byte); a set's one-shot stream: its products that scan for
+	// an inner literal.
 	IdleSkip string `json:"idle_skip,omitempty"`
 	// LoopSkip is how a match_func stream crosses a run of bytes that keep
 	// it in one state, and a find stream one that keeps an attempt in a loop
@@ -1204,10 +1205,16 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			states += p.states
 			classes = max(classes, int(p.nc))
 		}
+		var inner []string
+		for k, p := range e.prods {
+			if l := p.inner; l != nil {
+				inner = append(inner, fmt.Sprintf("product %d: %s", k+1, l.note()))
+			}
+		}
 		sz := e.size()
 		rs.Streams = append(rs.Streams, ReportStream{Export: e.export, Of: e.field, Shape: "one-shot",
 			Automaton: fmt.Sprintf("%s (%d)", auto, len(e.prods)), States: states, Classes: classes,
-			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes})
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, IdleSkip: strings.Join(inner, "; ")})
 	}
 	if f := st.find; f != nil {
 		rs.Capabilities = append(rs.Capabilities, "find")

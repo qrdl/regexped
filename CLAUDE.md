@@ -252,7 +252,9 @@ regexped/
 │   │                          #   as in both set stream loops); push scans the chunk in place 8 bytes
 │   │                          #   a turn with one dead test (the dead row loops to itself), and in a LOOP
 │   │                          #   SKIP state — numbered first, `state < skipLimit` once per turn — probes 16
-│   │                          #   bytes at a time to its exit set, a masked probe for the last 1-15 (address
+│   │                          #   bytes at a time to its exit set (of any size: in Unicode mode every
+│   │                          #   byte ≥ 0x80 leaves `[^\n]*`; ASCII lines 8.89 → 2.66 fuel/byte,
+│   │                          #   all-Cyrillic 8.89 → 10.67), a masked probe for the last 1-15 (address
 │   │                          #   >= 16). Streams are optimised for chunks of 100 B and more (docs/streaming.md
 │   │                          #   "Costs"). COMPLETE once dead, the end from finish). Every
 │   │                          #   call takes the caller's STATE BLOCK in memory 0; the module stores no
@@ -294,7 +296,18 @@ regexped/
 │   │                          #   the exit set holds a top byte or the pair set holds none).
 │   │                          #   A prefix literal (2+ bytes): emitPrefixScan over I from 256 bytes pushed,
 │   │                          #   stopping len − 1 before the end, the exit-set probe below 256 B (they
-│   │                          #   cross there). stream_oracle.go is the automaton's
+│   │                          #   cross there). stream_innerlit.go: an INNER literal (2-16 bytes, folded
+│   │                          #   ASCII letters too) every match passes behind a BOUNDED prefix of at most
+│   │                          #   `lead` bytes (`[a-zA-Z]{2,8}://` → `://`, lead 8): its first
+│   │                          #   instruction dominates Match, no path to it loops. A find stream scans
+│   │                          #   for it ALWAYS (no 256 B rule), resumes at max(p, hit − lead) in the
+│   │                          #   idle state of the byte before, a guard local so a hit is scanned once,
+│   │                          #   and with no hit walks the last lead + len − 1 bytes. Not a set find's
+│   │                          #   members; a set's scan pair puts each such member in an existence
+│   │                          #   product of its OWN, which scans the chunk in place. url-find on text
+│   │                          #   34.79 → 2.92 fuel/byte; WAF scan_any −15% to −18% at 4-64 KiB, dense
+│   │                          #   `://` +7%; a 4+ byte literal's 256 B chunks dearer (the tail walk).
+│   │                          #   stream_oracle.go is the automaton's
 │   │                          #   interpreter (StreamFindOracle), re2test's oracle
 │   ├── match_prefix.go        # match_prefix: the whole-input prefix match_func (see the config schema)
 │   ├── stream_prefix.go       # match_prefix: the STREAMING prefix match_func — the anchored find
@@ -374,7 +387,13 @@ regexped/
 │   │                          #   100 of a 64 KB chunk no longer waits for every earlier product to
 │   │                          #   read the whole chunk (−52% to −83% wall clock over 64 KB chunks; a
 │   │                          #   FIRST-product match at byte 30,000 +16% to +17%); one product: the
-│   │                          #   whole chunk
+│   │                          #   whole chunk. Every product walk takes an 8-BYTE TURN (productTurn,
+│   │                          #   shared with stream_set_find.go) at its loop's top: one test a step
+│   │                          #   — entry ≥u 0x10000, or (e − nIdle) ≥u 0x10000 − nIdle with an idle
+│   │                          #   skip — leaving on a list/done entry (the plain step takes the byte)
+│   │                          #   or a quiet step into an idle state (taken, then the skip). A naive
+│   │                          #   turn, one test per 8 bytes, walked idle stretches: +9% to +72%.
+│   │                          #   csv match_any/match_all 25.0 → 15.4 fuel/byte, log scans −16%
 │   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (members read-past ≤ 1) and
 │   │                          #   SIDE-BY-SIDE members (the pattern find emitter in set mode,
 │   │                          #   sfSetMode: 12-byte {id, start, end} results, its walk stopped at a
@@ -386,7 +405,11 @@ regexped/
 │   │                          #   emits resume by index when the results buffer fills mid-byte; its keep
 │   │                          #   counts only LIVE members; idle tuples skip first, and its loops take
 │   │                          #   LOOP SKIPS (stream_loop_skip.go). Order between members
-│   │                          #   is unspecified (per member, FindAll order)
+│   │                          #   is unspecified (per member, FindAll order). A product's walk takes
+│   │                          #   the 8-byte turn only after a QUIET plain step out of the idle states:
+│   │                          #   at the loop's top the walk has often just left idle on a byte with an
+│   │                          #   action, and log text leaves idle for 1-2 bytes (+11% to +18% fuel
+│   │                          #   there; here +0.8%, a dense log-levels set −22.5%)
 │   ├── component_stream.go    # Streams under wasm_format: component: a resource per streaming export
 │   │                          #   (constructor, push, next for find, finish, rebase for find and
 │   │                          #   match_func, dtor) over the SAME core exports; the component holds A, B,
@@ -1042,12 +1065,22 @@ regexped/
 │   │                          #   one place each kind's call is written; JSON, since gob turns a set's
 │   │                          #   `Unicode: &false` into nil. A child that dies by itself is a failure.
 │   │                          #   stream_test.go: FuzzStreamCuts — FuzzLongInput's generator, a pattern
-│   │                          #   or a set of three with every stream, cut whole / 1-byte / at random,
-│   │                          #   rebased or not, under three settings, against Go (`make fuzz-stream`;
-│   │                          #   jobStream carries the config as YAML: a MemorySize cannot cross JSON);
-│   │                          #   every drive but the first with random memory switches (state block,
-│   │                          #   input buffer, notes moved; the chunk overwritten) and notes armed at
-│   │                          #   random. FuzzStreamLong: the same over 1-32 KB inputs under 32 B to
+│   │                          #   or a set of 1-8 (own regexps, a subset) with every stream, cut whole /
+│   │                          #   1-byte / at random, rebased or not, under three settings plus
+│   │                          #   results_per_call and set_switch_window at random, standalone
+│   │                          #   or embedded, byte_mode: true (high bytes; Go over Latin-1) in a third
+│   │                          #   of byte-mode cases, against Go (`make fuzz-stream`; jobStream carries
+│   │                          #   the config as YAML — a MemorySize cannot cross JSON — and loads it
+│   │                          #   with config.LoadConfig, so every load rule applies); a third of the
+│   │                          #   cases also as a COMPONENT's core module (component.Core, no
+│   │                          #   wasm-tools), its stream resources driven through the canonical-ABI
+│   │                          #   adapters (component_stream_test.go's harness) over the random cuts,
+│   │                          #   rebased or not, against the same Go answers; a setting the
+│   │                          #   patterns cannot take is changed to one they can, not skipped (it was
+│   │                          #   14-53% of short cases); every drive but the first with random memory
+│   │                          #   switches (state block, input buffer, notes moved; the chunk
+│   │                          #   overwritten) and notes armed at random, a quarter of find drives from
+│   │                          #   position 0xFFFFFFF0 across 4 GiB. FuzzStreamLong: the same over 1-32 KB inputs under 32 B to
 │   │                          #   8 KiB unbounded_buffer caps — the −15 past the cap checked to come only
 │   │                          #   from a stream with notes, after more bytes than the cap, the results
 │   │                          #   before it right (`make fuzz-stream-long`). fuzz_streaming.sh runs both

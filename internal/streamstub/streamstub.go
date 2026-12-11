@@ -379,12 +379,8 @@ func (s *Find) placeNotes(size int) error {
 	}
 	mem := s.m.Mem()
 	copy(mem[nn:int(nn)+s.nCap], mem[s.n:int(s.n)+s.nCap])
-	for k := int(nn) + s.nCap; k < int(nn)+size; k++ {
-		mem[k] = 0xC3
-	}
-	for k := range s.nCap {
-		mem[int(s.n)+k] = 0x5A
-	}
+	fillBytes(mem[int(nn)+s.nCap:int(nn)+size], 0xC3)
+	fillBytes(mem[s.n:int(s.n)+s.nCap], 0x5A)
 	s.n, s.nCap = nn, size
 	return nil
 }
@@ -577,4 +573,16 @@ func (s *Find) next() error {
 		}
 	}
 	return nil
+}
+
+// fillBytes sets every byte of b to v by doubling copies (memmove), not a loop
+// per byte.
+func fillBytes(b []byte, v byte) {
+	if len(b) == 0 {
+		return
+	}
+	b[0] = v
+	for k := 1; k < len(b); k *= 2 {
+		copy(b[k:], b[:k])
+	}
 }

@@ -597,7 +597,9 @@ func TestStreamFindReport(t *testing.T) {
 		{`secret[0-9]+`, `prefix literal "secret", SIMD scan`},
 		{`[A-Z]{8,}`, "SIMD probe for 26 bytes that leave idleness"},
 		{`(?:x|y)z`, "SIMD probe for 2 bytes that leave idleness, then 3 that keep the attempt"}, // z, and x / y starting a new one
-		{`[a-zA-Z]{2,8}://x`, ""}, // letters: too dense in text
+		{`[a-zA-Z]{2,8}[0-9]`, ""}, // letters: too dense in text
+		{`[a-zA-Z]{2,8}://x`, `inner literal "://x", at most 8 B into a match, SIMD scan`},
+		{`(?i)(?:\.)?class\.`, `case-insensitive inner literal "class.", at most 1 B into a match, SIMD scan`},
 	} {
 		cfg = config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: c.re, Name: "s", FindFunc: "sf", Streaming: on}}}
 		if got := reportOf(t, cfg).Patterns[0].Streams[0].IdleSkip; !strings.HasPrefix(got, c.want) || (c.want == "") != (got == "") {
@@ -725,6 +727,60 @@ func TestStreamPrefix(t *testing.T) {
 		prog := compileBTTestProg(t, c.re)
 		if got := string(streamPrefix(prog)); got != c.want {
 			t.Errorf("%s: %q, want %q", c.re, got, c.want)
+		}
+	}
+}
+
+// The inner literal the idle skip scans for (stream_innerlit.go): a chain
+// every match passes, the most bytes before it bounded; the longest, then the
+// nearest; none of one byte, none at the start, none a match can avoid or
+// reach after a loop.
+func TestStreamInnerLiteral(t *testing.T) {
+	for _, c := range []struct {
+		re, lit, fold string // fold: "x" per folded byte, "." per exact one
+		lead          int32
+		unicode       bool
+	}{
+		{re: `[a-zA-Z]{2,8}://[^\s]+`, lit: "://", fold: "...", lead: 8},
+		{re: `(?i)(?:\.)?class\..*`, lit: "class.", fold: "xxxxx.", lead: 1},
+		{re: `(?i)x?[s]Q`, lit: "sq", fold: "xx", lead: 1},        // byte mode: (?i)[s]'s U+017F is no byte
+		{re: `(a|bc)xyz(d|ef)`, lit: "xyz", fold: "...", lead: 2}, // the longest path before it
+		{re: `ab?cde`, lit: "cde", fold: "...", lead: 2},          // longer than "ab" at the start
+		{re: `x(?:ab|cd)yz`, lit: "yz", fold: "..", lead: 3},
+		{re: `\bfo\b.?bar`, lit: "bar", fold: "...", lead: 3},
+		{re: `\bfoo\b.?bar`}, // a tie: the nearest, foo, at the start
+		{re: `.é`, lit: "\xc3\xa9", fold: "..", lead: 4, unicode: true}, // `.` is 1-4 bytes
+		{re: `.(?:é|è)x`},    // a continuation byte first: none in Unicode mode
+		{re: `abc`},          // a prefix
+		{re: `[a-z]+://`},    // a loop before it
+		{re: `x?(?:ab|cd)`},  // no chain every match passes
+		{re: `xa?b`},         // the chains are one byte
+		{re: `(?:ab)?cd|ef`}, // a match avoids it
+		{re: `(?i)xyz`},      // a folded prefix: none
+	} {
+		opts := CompileOptions{ForceByteMode: !c.unicode, Unicode: c.unicode}
+		rp, err := resolvePattern(c.re, nil, &opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := rp.parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pg, _ := compileProg(tr)
+		l := streamInnerLiteral(pg.prog, c.unicode)
+		if l == nil {
+			if c.lit != "" {
+				t.Errorf("%s: none, want %q", c.re, c.lit)
+			}
+			continue
+		}
+		fold := ""
+		for _, f := range l.fold {
+			fold += map[bool]string{true: "x", false: "."}[f]
+		}
+		if string(l.lit) != c.lit || fold != c.fold || l.lead != c.lead {
+			t.Errorf("%s: %q %s lead %d, want %q %s lead %d", c.re, l.lit, fold, l.lead, c.lit, c.fold, c.lead)
 		}
 	}
 }

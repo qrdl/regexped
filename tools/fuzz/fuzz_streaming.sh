@@ -3,9 +3,11 @@
 # through fuzz-budget.sh (which keeps fuzzing after a failure and saves every
 # crasher under found/<TARGET>/…; see its header for how to replay one).
 #
-#   FuzzStreamCuts   a pattern or a set of three with every stream, short
+#   FuzzStreamCuts   a pattern or a set of 1-8 with every stream, short
 #                    inputs cut whole / 1-byte / at random, rebased or not,
-#                    memory moved and notes armed at random
+#                    memory moved and notes armed at random, settings,
+#                    output kind and byte_mode at random; a third of the
+#                    cases also as a component's core module
 #   FuzzStreamLong   the same over 1-32 KB inputs under small unbounded_buffer
 #                    caps (the −15 past the cap)
 #

@@ -29,14 +29,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"time"
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
-	"github.com/goccy/go-yaml"
 
 	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/component"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/searchblock"
 )
@@ -56,16 +57,17 @@ func init() {
 type jobKind uint8
 
 const (
-	jobSized    jobKind = iota + 1 // compile.CompileWithSearchSizes, sizes of Export
-	jobCompile                     // compile.Compile (no options at all with NoOpts)
-	jobForced                      // compile.CompileForced
-	jobFile                        // compile.CompileFile, or CompileFileOpts with SweepBudget
-	jobFileDiag                    // compile.CompileFileDiag, with the set's drops
-	jobSelect                      // compile.SelectEngine
-	jobShape                       // compile.SetOverlapCacheShape
-	jobWarm                        // nothing to compile: only the wasmtime build of Wasm
-	jobStream                      // compile.CompileFileWithSearchSizes of the config YAML, its stream sizes
-	jobCrash                       // tests only: the child panics
+	jobSized           jobKind = iota + 1 // compile.CompileWithSearchSizes, sizes of Export
+	jobCompile                            // compile.Compile (no options at all with NoOpts)
+	jobForced                             // compile.CompileForced
+	jobFile                               // compile.CompileFile, or CompileFileOpts with SweepBudget
+	jobFileDiag                           // compile.CompileFileDiag, with the set's drops
+	jobSelect                             // compile.SelectEngine
+	jobShape                              // compile.SetOverlapCacheShape
+	jobWarm                               // nothing to compile: only the wasmtime build of Wasm
+	jobStream                             // compile.CompileFileWithSearchSizes of the config YAML, its stream sizes
+	jobStreamComponent                    // component.Core of the config YAML: a component's core module
+	jobCrash                              // tests only: the child panics
 )
 
 // compileJob is one compile, as data. Only the fields its Kind reads are set.
@@ -227,8 +229,10 @@ func (j compileJob) run() (compileResult, error) {
 	case jobWarm:
 		r.Wasm = j.Wasm
 	case jobStream:
+		// Loaded as `regexped` loads a config file, so every load rule
+		// applies: a config the CLI refuses is never compiled here.
 		var cfg config.BuildConfig
-		if err = yaml.Unmarshal([]byte(j.YAML), &cfg); err != nil {
+		if cfg, err = loadYAML(j.YAML); err != nil {
 			break
 		}
 		var sizes map[string]compile.SearchSize
@@ -239,6 +243,12 @@ func (j compileJob) run() (compileResult, error) {
 				r.Streams[name] = *sz.Stream
 			}
 		}
+	case jobStreamComponent:
+		var cfg config.BuildConfig
+		if cfg, err = loadYAML(j.YAML); err != nil {
+			break
+		}
+		r.Wasm, _, err = component.Core(cfg, nil)
 	case jobCrash:
 		panic("tools/fuzz: jobCrash, a compile child that dies by itself")
 	default:
@@ -466,4 +476,18 @@ func (w *tailWriter) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.String()
+}
+
+// loadYAML loads a config given as text through config.LoadConfig.
+func loadYAML(yml string) (config.BuildConfig, error) {
+	dir, err := os.MkdirTemp("", "fuzzcfg")
+	if err != nil {
+		return config.BuildConfig{}, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "regexped.yaml")
+	if err := os.WriteFile(path, []byte(yml), 0o644); err != nil {
+		return config.BuildConfig{}, err
+	}
+	return config.LoadConfig(path)
 }

@@ -1577,6 +1577,21 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		w.i32(1)
 		w.op(0x6A)
 		w.set(pnP)
+		// After a quiet step out of the idle states, 8 bytes a turn. Not
+		// from the loop's top: there the walk has often just left an idle
+		// state on a byte whose step is an action, and log text leaves idle
+		// states for 1-2 bytes at a time — a turn entered at the top cost
+		// +11% to +18% fuel there, entered here +0.8%.
+		t := productTurn{st: pnSt, p: pnP, end: pnPE, e: pnE, rowMul: int32(len(p.reps)), cm4: e.cm4, //nolint:gosec // ≤ 256
+			cmapOff: e.cmapOff, transOff: e.transOff, memIdx: memIdx}
+		if x != nil && e.skip != nil {
+			t.nIdle = e.skip.nIdle
+			w.get(pnSt)
+			w.i32(t.nIdle)
+			w.op(0x49) // lt_u: idle, the skip at the top
+			w.brIf(l)
+		}
+		t.emit(w, l, l, nil)
 		w.br(l)
 		// A loop was entered (never a dead state): past the byte, the
 		// results buffer's test, then across the run. The loop's top has the

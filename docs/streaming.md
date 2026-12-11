@@ -364,9 +364,13 @@ your own config and input the same way.
 The streams that cost most are finds whose whole-input body jumps to a literal
 in the MIDDLE of the pattern with a SIMD scan: a stream has to follow every
 attempt with its automaton instead. A pattern with a prefix literal keeps its
-SIMD scan while idle in a stream too, and an attempt inside a loop that few
+SIMD scan while idle in a stream too, and so does one whose literal of 2+
+bytes sits behind a prefix of BOUNDED length (`[a-zA-Z]{2,8}://\S+` scans for
+`://` and starts the automaton up to 8 bytes before it; case-insensitive
+letters included) — a find stream, and a set's `scan_any` / `scan_all`, where
+such a member gets an automaton of its own. An attempt inside a loop that few
 bytes leave (`[^\n]*`, `[^,\n]*`) is crossed 16 bytes at a time; `compile
---verbose` lists both under the stream ("while idle", "in a looping state").
+--verbose` lists these under the stream ("while idle", "in a looping state").
 
 A streaming set's `scan_any` over several automata (`--verbose` lists them)
 runs each over 4 KB of a chunk before the next takes the same 4 KB, so a match

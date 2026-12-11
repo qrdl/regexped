@@ -201,7 +201,11 @@ func buildStreamMatchEmit(re config.PatternEntry, rp resolvedProg, tableBase int
 
 // skipStatesFirst finds a's skip states — a state every byte outside its
 // exit set leaves unchanged, the set sparse in text — at most smMaxSkips of
-// them, and renumbers them first: a and their exit sets, state k's at k.
+// them, and renumbers them first: a and their exit sets, state k's at k. No
+// limit on the exit set's SIZE (as for a find stream's loop skips): in
+// Unicode mode every byte >= 0x80 leaves `[^,\n]*`, and 128 refused every
+// such loop — a line check over ASCII text 8.89 → 2.66 fuel/byte without it,
+// over all-Cyrillic text 8.89 → 10.67, as the skip stops at every character.
 func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
 	n, nc := len(a.states), len(a.reps)
 	var first, rest []int32
@@ -214,7 +218,7 @@ func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
 					exit = append(exit, byte(c))
 				}
 			}
-			if len(exit) > 0 && len(exit) <= maxSkipExitBytes && shuftiBeatsScalar(exit) {
+			if len(exit) > 0 && shuftiBeatsScalar(exit) {
 				first = append(first, int32(s)) //nolint:gosec // a state
 				exits = append(exits, exit)
 				continue

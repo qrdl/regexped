@@ -1654,8 +1654,8 @@ func emitFoldPrefixScan(b []byte, lit []byte, letter []bool, l prefixScanLocals,
 	b = utils.AppendSLEB128(b, n)
 	b = append(b, 0x6A, 0x20, l.Len, 0x4B, 0x04, 0x40) // the literal runs past len: if
 	b = append(cand(b), 0x21, as)
-	b = append(b, 0x0C, 0x05, 0x0B) // br $simd_exhausted (the scalar tail decides); end if
-	b = verify(b, func(b []byte) []byte { return cand(append(b, 0x20, l.Ptr)) }, 0x00, pi, pj)
+	b = append(b, 0x0C, 0x05, 0x0B)                                                                          // br $simd_exhausted (the scalar tail decides); end if
+	b = verify(b, func(b []byte) []byte { return append(cand(append(b, 0x20, l.Ptr)), 0x6A) }, 0x00, pi, pj) // ptr + as + ctz
 	b = append(cand(b), 0x21, as)
 	b = append(b, 0x0C, 0x05) // br $found
 	b = append(b, 0x0B)       // end block $next

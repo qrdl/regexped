@@ -75,6 +75,8 @@ type ssProduct struct {
 	endOff               int32 // state → the list found / accepted at the end of the input, a u32 each
 	transOff             int32 // state × class → entry, 4 bytes each
 	states               int
+	// inner: the skip scans for this inner literal, nil: the exit-set skip.
+	inner *innerLit
 }
 
 // setOneShotEmit is one streaming one-shot set capability.
@@ -153,10 +155,13 @@ type ssProductSrc struct {
 	nc        int
 	states    int
 	start     int32
-	next      func(state, class int) int32
-	found     func(state, class int) []int32 // product-local members; nil for anchored
-	end       func(state int) []int32
-	done      []bool
+	// inner: a one-member existence product's inner literal (the skip
+	// scans for it), nil for none.
+	inner *innerLit
+	next  func(state, class int) int32
+	found func(state, class int) []int32 // product-local members; nil for anchored
+	end   func(state int) []int32
+	done  []bool
 }
 
 func existSrc(p *existProduct) ssProductSrc {
@@ -201,6 +206,9 @@ func existSrc(p *existProduct) ssProductSrc {
 		src.idle = append(src.idle, int32(si)) //nolint:gosec // under 2^16
 	}
 	src.groups = groups
+	if len(p.autos) == 1 {
+		src.inner = p.autos[0].innerLiteral()
+	}
 	return src
 }
 
@@ -212,7 +220,7 @@ func anchoredSrc(p *anchoredProduct) ssProductSrc {
 
 // ssPlanSkip renumbers src's states so its idle states come first (perm: old
 // → new) and plans the skip, nil where there is none: no idle states, or an
-// exit set not sparse in text.
+// exit set not sparse in text and no inner literal.
 func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
 	perm := make([]int32, src.states)
 	for i := range perm {
@@ -260,7 +268,7 @@ func ssPlanSkip(src ssProductSrc) ([]int32, *productSkip) {
 			return true
 		})
 	}
-	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) && (sec == nil || !shuftiBeatsScalar(sec)) {
+	if src.inner == nil && (nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) && (sec == nil || !shuftiBeatsScalar(sec))) {
 		return perm, nil
 	}
 	for i := range perm {
@@ -312,6 +320,9 @@ func buildSetOneShot(field, export string, kind ssKind, srcs []ssProductSrc, ids
 			return nil, nil, 0, fmt.Errorf("a streaming automaton of it has %d states, over the %d a one-shot table holds", src.states, ssNextMask+1)
 		}
 		p := ssProduct{nc: int32(src.nc), start: perm[src.start], startDone: src.done[src.start], states: src.states, skip: sk} //nolint:gosec // ≤ 256
+		if sk != nil {
+			p.inner = src.inner
+		}
 		p.cmapOff = at
 		p.doneOff = p.cmapOff + 256
 		p.endOff = (p.doneOff + int32(src.states) + 3) &^ 3 //nolint:gosec // ≤ 65,536
@@ -421,6 +432,9 @@ const (
 	// scan_any's strides (after the two v128s at 16 and 17): the chunk's
 	// end, and the next stride's start.
 	ssChunkEnd, ssStride = 18, 19
+	// An inner literal's scan (stream_skip.go prefixSkip): its length and
+	// position relative to ptr, and the guard.
+	ssLn, ssAs, ssGuard = 20, 21, 22
 )
 
 // ssStrideBytes is how far scan_any's push runs each of several automata
@@ -520,7 +534,14 @@ func ret(w *wbuf, status int32, cnt uint32) {
 func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x02, 0x7B}} // i32 locals 4..15, v128s 16 and 17
 	strides := e.kind == ssScanAny && len(e.prods) > 1
-	if strides {
+	inner := false
+	for _, p := range e.prods {
+		inner = inner || p.inner != nil
+	}
+	switch {
+	case inner:
+		w.b = []byte{0x03, 12, 0x7F, 0x02, 0x7B, 0x05, 0x7F} // and ssChunkEnd, ssStride, ssLn, ssAs, ssGuard
+	case strides:
 		w.b = []byte{0x03, 12, 0x7F, 0x02, 0x7B, 0x02, 0x7F} // and ssChunkEnd, ssStride
 	}
 	w.aLoad(ssA, ssFlags)
@@ -579,6 +600,11 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.brIf(prod)
 		w.get(ssPtr)
 		w.set(ssP)
+		if p.inner != nil {
+			// A hit of an earlier product or stride is not this one's.
+			w.i32(0)
+			w.set(ssGuard)
+		}
 		stop := w.block()
 		lp := w.loop()
 		w.get(ssP)
@@ -590,13 +616,41 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 				kindOff: p.kindOff, idleNextOff: p.idleNextOff, auto: &streamAuto{}}, memIdx)
 			x.w = w
 			x.kSt, x.kP, x.kPE, x.kI = ssSt, ssP, ssEnd, ssPtr
-			x.skipIfIdle(func() { x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17}) }, func() {
+			if p.inner != nil {
+				// The inner literal's scan over the chunk in place (the
+				// one-shot keeps no buffer): its last lead + len − 1 bytes
+				// walked, so the state saved is exact.
+				x.f.prefix, x.f.fold, x.f.lead = p.inner.lit, p.inner.folded(), p.inner.lead
+			}
+			x.skipIfIdle(func() {
+				if p.inner != nil {
+					x.prefixSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17, ln: ssLn, as: ssAs, guard: ssGuard})
+					return
+				}
+				x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17})
+			}, func() {
 				w.get(ssP)
 				w.get(ssEnd)
 				w.op(0x46)
 				w.brIf(stop)
 			})
 		}
+		// 8 bytes a turn while 8 are left; the plain step below takes the
+		// byte an event left on, and the last 0-7.
+		slow := w.block()
+		t := productTurn{st: ssSt, p: ssP, end: ssEnd, e: ssE, rowMul: p.nc, cm4: p.cm4,
+			cmapOff: p.cmapOff, transOff: p.transOff, memIdx: memIdx}
+		if p.skip != nil {
+			t.nIdle = p.skip.nIdle
+		}
+		t.emit(w, slow, lp, func() {
+			w.get(ssP)
+			w.get(ssEnd)
+			w.op(0x46)
+			w.brIf(lp)
+			w.br(slow)
+		})
+		w.end()
 		w.get(ssSt)
 		if p.cm4 {
 			w.i32(4 * p.nc)
@@ -868,4 +922,103 @@ func setStreamPattern(cfg config.BuildConfig, sc config.SetConfig, tableBase int
 	}
 	rep.noteSetStreams(sc, st, len(members), idSpace)
 	return p, nil
+}
+
+// productTurn is a product walk's 8-byte turn: while 8 bytes are left before
+// end, 8 steps a turn, each byte loaded at a constant offset from p. A table
+// entry below 0x10000 is a QUIET step — its next state and nothing else — in
+// both product tables (a one-shot set's: no list, not done; a find
+// product's: no action, not dead), so one test a step finds every other
+// entry, and, where the product has an idle skip (its nIdle idle states
+// numbered first), a quiet step into an idle state too: (e − nIdle) ≥u
+// 0x10000 − nIdle. A quiet step into an idle state is taken and the walk goes
+// back to top, whose skip crosses the idle stretch; any other entry leaves p
+// at its byte, the state before it, for the plain step at label event. A
+// naive turn (one test per 8 bytes, the idle test once a turn) walked idle
+// stretches instead of skipping them: +9% to +72% on the scans.
+type productTurn struct {
+	st, p, end, e     uint32 // locals: state, position, end, entry
+	nIdle             int32  // the idle states, numbered first; 0 = no idle skip
+	rowMul            int32  // a row's entries: the state × rowMul (× 4 more under cm4)
+	cm4               bool   // the class map holds class × 4
+	cmapOff, transOff int32
+	memIdx            int
+}
+
+// emit writes the turn as a loop; fewer than 8 bytes left runs short, or,
+// short nil, goes back to top.
+func (t productTurn) emit(w *wbuf, event, top int, short func()) {
+	turn := w.loop()
+	w.get(t.end)
+	w.get(t.p)
+	w.op(0x6B)
+	w.i32(8)
+	w.op(0x49) // lt_u
+	if short == nil {
+		w.brIf(top)
+	} else {
+		w.ifThen()
+		short()
+		w.end()
+	}
+	for k := range int32(8) {
+		w.get(t.st)
+		if t.cm4 {
+			w.i32(4 * t.rowMul)
+		} else {
+			w.i32(t.rowMul)
+		}
+		w.op(0x6C)
+		w.get(t.p)
+		w.op(0x2D, 0x00, byte(k)) // i32.load8_u (memory 0) offset k
+		w.tLoad8(t.memIdx, t.cmapOff)
+		w.op(0x6A)
+		if !t.cm4 {
+			w.i32(2)
+			w.op(0x74)
+		}
+		w.tLoad32(t.memIdx, t.transOff)
+		w.tee(t.e)
+		if t.nIdle > 0 {
+			w.i32(t.nIdle)
+			w.op(0x6B)
+			w.i32(0x10000 - t.nIdle)
+		} else {
+			w.i32(0x10000)
+		}
+		w.op(0x4F) // ge_u: not a quiet step, or into an idle state
+		w.ifThen()
+		{
+			if t.nIdle > 0 {
+				w.get(t.e)
+				w.i32(0x10000)
+				w.op(0x49) // lt_u: quiet, into an idle state
+				w.ifThen()
+				w.get(t.e)
+				w.set(t.st)
+				w.get(t.p)
+				w.i32(k + 1)
+				w.op(0x6A)
+				w.set(t.p)
+				w.br(top)
+				w.end()
+			}
+			if k > 0 {
+				w.get(t.p)
+				w.i32(k)
+				w.op(0x6A)
+				w.set(t.p)
+			}
+			w.br(event)
+		}
+		w.end()
+		w.get(t.e)
+		w.set(t.st)
+	}
+	w.get(t.p)
+	w.i32(8)
+	w.op(0x6A)
+	w.set(t.p)
+	w.br(turn)
+	w.end()
 }
