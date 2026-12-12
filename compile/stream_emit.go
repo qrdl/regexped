@@ -70,9 +70,9 @@ const smMaxSkips = 8
 
 // patternStream is a pattern's streaming exports.
 type patternStream struct {
-	match *streamMatchEmit // a streaming match_func, nil without one
-	find  *streamFindEmit  // a streaming find_func, nil without one
-	set   *setStreams      // a streaming set's exports (stream_set_emit.go)
+	match matchStream     // a streaming match_func, nil without one
+	find  *streamFindEmit // a streaming find_func, nil without one
+	set   *setStreams     // a streaming set's exports (stream_set_emit.go)
 }
 
 // streamMatchEmit is a streaming match_func: its tables, laid out, and what
@@ -125,6 +125,10 @@ type StreamSize struct {
 	// members that keep notes; a pattern's at abi.StreamFindFlagsOff). Never
 	// a stub's business.
 	ArmFlags []int
+	// Prefix: a match_prefix match_func's stream — push answers as soon as
+	// the match is decided, and a push that answers nothing writes the KEEP
+	// COUNT to out (rebase's floor), which step's NEED INPUT carries.
+	Prefix bool
 }
 
 // StreamAnswer is what a stream's out holds.
@@ -197,7 +201,11 @@ func buildStreamMatchEmit(re config.PatternEntry, rp resolvedProg, tableBase int
 
 // skipStatesFirst finds a's skip states — a state every byte outside its
 // exit set leaves unchanged, the set sparse in text — at most smMaxSkips of
-// them, and renumbers them first: a and their exit sets, state k's at k.
+// them, and renumbers them first: a and their exit sets, state k's at k. No
+// limit on the exit set's SIZE (as for a find stream's loop skips): in
+// Unicode mode every byte >= 0x80 leaves `[^,\n]*`, and 128 refused every
+// such loop — a line check over ASCII text 8.89 → 2.66 fuel/byte without it,
+// over all-Cyrillic text 8.89 → 10.67, as the skip stops at every character.
 func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
 	n, nc := len(a.states), len(a.reps)
 	var first, rest []int32
@@ -210,7 +218,7 @@ func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
 					exit = append(exit, byte(c))
 				}
 			}
-			if len(exit) > 0 && len(exit) <= maxSkipExitBytes && shuftiBeatsScalar(exit) {
+			if len(exit) > 0 && shuftiBeatsScalar(exit) {
 				first = append(first, int32(s)) //nolint:gosec // a state
 				exits = append(exits, exit)
 				continue
@@ -278,7 +286,7 @@ func (p *compiledPattern) streamList() []streamExport {
 		at += slots
 	}
 	if m := p.stream.match; m != nil {
-		add("match_func", m.export, m.size(), 4)
+		add("match_func", m.exportName(), m.size(), 4)
 	}
 	if f := p.stream.find; f != nil {
 		add("find_func", f.export, f.size(), len(streamFindSlots))
@@ -668,6 +676,9 @@ func (p *compiledPattern) addStreamMatch(re config.PatternEntry, rp resolvedPatt
 		return err
 	}
 	pg, _ := compileProg(t) // syntax.Compile never fails (see detectUnicodeRune)
+	if re.MatchPrefix {
+		return p.addStreamPrefix(re, pg, rep)
+	}
 	m, seg, end, err := buildStreamMatchEmit(re, pg, (p.tableEnd+3)&^3)
 	if err != nil {
 		return err

@@ -163,7 +163,8 @@ type ReportStream struct {
 	NotesRecordBytes int   `json:"notes_record_bytes,omitempty"`
 	NotesMaxBytes    int64 `json:"notes_max_bytes,omitempty"`
 	// IdleSkip is how a find stream crosses input while no attempt is alive
-	// ("": byte by byte).
+	// ("": byte by byte); a set's one-shot stream: its products that scan for
+	// an inner literal.
 	IdleSkip string `json:"idle_skip,omitempty"`
 	// LoopSkip is how a match_func stream crosses a run of bytes that keep
 	// it in one state, and a find stream one that keeps an attempt in a loop
@@ -1204,10 +1205,16 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			states += p.states
 			classes = max(classes, int(p.nc))
 		}
+		var inner []string
+		for k, p := range e.prods {
+			if l := p.inner; l != nil {
+				inner = append(inner, fmt.Sprintf("product %d: %s", k+1, l.note()))
+			}
+		}
 		sz := e.size()
 		rs.Streams = append(rs.Streams, ReportStream{Export: e.export, Of: e.field, Shape: "one-shot",
 			Automaton: fmt.Sprintf("%s (%d)", auto, len(e.prods)), States: states, Classes: classes,
-			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes})
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, IdleSkip: strings.Join(inner, "; ")})
 	}
 	if f := st.find; f != nil {
 		rs.Capabilities = append(rs.Capabilities, "find")
@@ -1642,7 +1649,11 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	}
 	if u := d.UnionScan; u != nil && (contains(d.Capabilities, "scan_any") || contains(d.Capabilities, "scan_all")) {
 		if u.Used {
-			fmt.Fprintf(w, "  scan pair: union automaton, %d states%s\n", u.States, wideNote(u.Wide))
+			local := ""
+			if u.LocalIDs {
+				local = ", local ids"
+			}
+			fmt.Fprintf(w, "  scan pair: union automaton, %d states%s%s\n", u.States, wideNote(u.Wide), local)
 		} else {
 			fmt.Fprintf(w, "  scan pair: per-position walk (union automaton refused: %s)\n", u.Refused)
 		}
@@ -1657,7 +1668,7 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	// Members served outside the buckets, and the work counters: each
 	// changes the set's cost by large factors and shows nowhere else.
 	if len(d.SplitMembers) > 0 {
-		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking))
+		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking, d.SplitSuffix))
 	}
 	if u := d.ScanUnion; u != nil {
 		switch {
@@ -1677,10 +1688,10 @@ func writeSetFull(w io.Writer, s ReportSet) {
 		fmt.Fprintf(w, "  overlapping find: the answer cache sweeps a whole-set automaton (%d states, %d cells)\n", ws.States, ws.Cells)
 	}
 	if len(d.NoCacheSplitMembers) > 0 {
-		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking))
+		fmt.Fprintf(w, "  overlapping find without a usable cache: companion splits out %s\n", memberSearches(d.NoCacheSplitMembers, d.NoCacheSplitBacktracking, d.NoCacheSplitSuffix))
 	}
 	if len(d.SparseSplitMembers) > 0 {
-		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, nil))
+		fmt.Fprintf(w, "  sparse counter's split copy serves: %s\n", memberSearches(d.SparseSplitMembers, d.SparseSplitBacktracking, d.SparseSplitSuffix))
 	}
 	writeMemory(w, "  ", s.Memory, s.Ceilings, s.MaxInput)
 	if c := s.AnswerCache; c != nil {
@@ -1717,17 +1728,24 @@ func wideNote(wide bool) string {
 }
 
 // memberSearches lists member ids with the search each runs: the
-// start-anywhere find, or the Backtracking find for those in bt.
-func memberSearches(ids, bt []int) string {
-	isBT := map[int]bool{}
+// start-anywhere find, the Backtracking find for those in bt, the suffix find
+// for those in suffix.
+func memberSearches(ids, bt, suffix []int) string {
+	isBT, isSuffix := map[int]bool{}, map[int]bool{}
 	for _, id := range bt {
 		isBT[id] = true
+	}
+	for _, id := range suffix {
+		isSuffix[id] = true
 	}
 	out := make([]string, len(ids))
 	for i, id := range ids {
 		search := "start-anywhere"
-		if isBT[id] {
+		switch {
+		case isBT[id]:
 			search = "Backtracking"
+		case isSuffix[id]:
+			search = "suffix"
 		}
 		out[i] = fmt.Sprintf("#%d (%s)", id, search)
 	}

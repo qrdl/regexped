@@ -12,16 +12,16 @@ In short:
   under 1% more than at 64 KiB (one that walks every byte) to 2.5 times as
   much (one that skips most of its input).
 - `match_func`, the anchored set capabilities, the scan pair and a set's
-  `find` cost 0.44× to 1.35× the whole-input export at 4 KiB chunks.
-- A pattern's `find_func` costs 1.07× to 1.47× the whole-input find at 4 KiB
-  chunks when the pattern starts with a literal. It costs 1.5× to 9.9× when
+  `find` cost 0.44× to 1.37× the whole-input export at 4 KiB chunks.
+- A pattern's `find_func` costs 1.07× to 1.15× the whole-input find at 4 KiB
+  chunks when the pattern starts with a literal. It costs 1.3× to 5.5× when
   the whole-input find jumps through the input looking for a literal that is
   not at the pattern's start, which a stream cannot do. The low end is
   patterns that spend their time in a loop over most bytes, such as
   `[^\n]*`: a stream crosses such a loop 16 bytes at a time. The high end is
   patterns with no such loop: the stream walks every byte.
 
-The measurements were made on 2026-12-06 with
+The measurements were made on 2026-12-09 with
 [`tools/streamtest`](../tools/streamtest/), which is also the tool to measure
 your own config with.
 
@@ -77,8 +77,8 @@ fall outside the count:
 
 **`results_per_call`** is not varied in the tables, because it changes the
 fuel little: with `results_per_call: 16` the two match-dense finds of the log
-below (`timestamps`, `events_find`) burn 4.0% and 2.4% less fuel at 4 KiB
-chunks, and 64 gives no more. What it changes is the number of calls: one
+below (`timestamps`, `events_find`) burn 3.7% and 2.4% less fuel at 4 KiB
+chunks, and 64 only 0.2% more. What it changes is the number of calls: one
 `step` call then brings up to 16 results out of the module. Raising it can
 cut the boundary crossings of a match-dense stream many times over, and so
 its wall-clock time, in exactly the place the fuel count does not see.
@@ -168,45 +168,45 @@ Over `log` (1,048,611 bytes):
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern error_line | error_lines (find_func) | 434 matches | 2.02 | 2.26× | 1.88× | 1.79× | 1.76× | 1.76× | none |
-| pattern timestamp | timestamps (find_func) | 11,046 matches | 10.09 | 2.42× | 2.34× | 2.32× | 2.32× | 2.32× | none |
-| pattern ipv4 | ip_addresses (find_func) | 9,306 matches | 7.60 | 2.96× | 2.87× | 2.84× | 2.83× | 2.83× | none |
-| pattern slow | slow_requests (find_func) | 430 matches | 2.86 | 2.11× | 1.60× | 1.47× | 1.44× | 1.44× | none |
-| set events | events_any (scan_any) | id 5 | <0.01 | 1.02× | 1.02× | 1.02× | 1.02× | 1.02× |  |
-| set events | events_all (scan_all) | 6 ids | 0.22 | 1.19× | 1.13× | 1.12× | 1.11× | 1.11× |  |
-| set events | events_find (find) | 1,849 matches | 10.76 | 1.59× | 1.35× | 1.29× | 1.28× | 1.27× | none |
+| pattern error_line | error_lines (find_func) | 434 matches | 2.02 | 2.23× | 1.84× | 1.74× | 1.71× | 1.71× | none |
+| pattern timestamp | timestamps (find_func) | 11,046 matches | 10.09 | 2.60× | 2.52× | 2.50× | 2.50× | 2.49× | none |
+| pattern ipv4 | ip_addresses (find_func) | 9,306 matches | 7.60 | 2.60× | 2.49× | 2.46× | 2.46× | 2.45× | none |
+| pattern slow | slow_requests (find_func) | 430 matches | 2.86 | 1.83× | 1.28× | 1.15× | 1.12× | 1.11× | none |
+| set events | events_any (scan_any) | id 5 | <0.01 | 0.85× | 0.85× | 0.85× | 0.85× | 0.85× |  |
+| set events | events_all (scan_all) | 6 ids | 0.22 | 1.11× | 1.04× | 1.02× | 1.02× | 1.02× |  |
+| set events | events_find (find) | 1,849 matches | 10.76 | 1.61× | 1.37× | 1.31× | 1.30× | 1.29× | none |
 
 Over `log-quiet` (1,048,658 bytes):
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern error_line | error_lines (find_func) | 0 matches | 1.31 | 3.32× | 2.74× | 2.59× | 2.55× | 2.54× | none |
-| pattern timestamp | timestamps (find_func) | 10,792 matches | 9.89 | 2.49× | 2.41× | 2.39× | 2.38× | 2.38× | none |
-| pattern ipv4 | ip_addresses (find_func) | 9,564 matches | 7.76 | 2.92× | 2.83× | 2.80× | 2.80× | 2.79× | none |
-| pattern slow | slow_requests (find_func) | 0 matches | 2.86 | 2.12× | 1.60× | 1.47× | 1.44× | 1.43× | none |
-| set events | events_any (scan_any) | none | 8.96 | 1.23× | 1.18× | 1.16× | 1.16× | 1.16× |  |
-| set events | events_all (scan_all) | 0 ids | 8.96 | 1.24× | 1.18× | 1.16× | 1.16× | 1.16× |  |
-| set events | events_find (find) | 0 matches | 9.71 | 1.68× | 1.41× | 1.35× | 1.33× | 1.33× | none |
+| pattern error_line | error_lines (find_func) | 0 matches | 1.31 | 3.29× | 2.69× | 2.54× | 2.51× | 2.50× | none |
+| pattern timestamp | timestamps (find_func) | 10,792 matches | 9.89 | 2.68× | 2.60× | 2.58× | 2.57× | 2.57× | none |
+| pattern ipv4 | ip_addresses (find_func) | 9,564 matches | 7.76 | 2.56× | 2.45× | 2.42× | 2.42× | 2.41× | none |
+| pattern slow | slow_requests (find_func) | 0 matches | 2.86 | 1.85× | 1.28× | 1.14× | 1.11× | 1.10× | none |
+| set events | events_any (scan_any) | none | 8.96 | 1.06× | 0.99× | 0.98× | 0.97× | 0.97× |  |
+| set events | events_all (scan_all) | 0 ids | 8.96 | 1.06× | 0.99× | 0.98× | 0.97× | 0.97× |  |
+| set events | events_find (find) | 0 matches | 9.71 | 1.70× | 1.44× | 1.37× | 1.35× | 1.35× | none |
 
 What the rows show:
 
-- **`error_line` costs 1.8× to 2.6×** from 4 KiB up. Its whole-input find
+- **`error_line` costs 1.7× to 2.5×** from 4 KiB up. Its whole-input find
   costs 1.3 to 2 fuel per byte, because it does not walk the log: it jumps
   from one ` ERROR ` to the next with a SIMD scan and reads only the lines
   that hold one. A stream cannot jump: the pattern begins with `(?m)^[^\n]*`,
   so every line is a possible match until its end, and the stream has to
-  follow every line. It does so at 3.3 to 3.6 fuel per byte, because inside a
+  follow every line. It does so at 3.3 to 3.5 fuel per byte, because inside a
   line its automaton sits in a loop that only a newline or the start of
   ` ERROR ` leaves, and a stream crosses such a loop 16 bytes at a time with
   a SIMD probe (`compile --verbose` reports it as "in a looping state").
   Without that it walked every byte, at 29 fuel per byte: 15× to 22×.
-- **`timestamp` and `ipv4` cost 2.3× to 2.8×.** Their whole-input finds look
+- **`timestamp` and `ipv4` cost 2.4× to 2.6×.** Their whole-input finds look
   for a literal inside the pattern (`compile --verbose` reports "SIMD
   literal, mandatory literal"). The streams have no loop to cross and walk
-  every byte of every match attempt, at 21 to 24 fuel per byte.
+  every byte of every match attempt, at 19 to 26 fuel per byte.
 - **`slow`** starts with the literal `took `, which a stream scans for too.
-  Its stream costs 4.1 fuel per byte at 64 KiB chunks against 2.9.
-- **The set's streams cost 1.1× to 1.4×** from 1 KiB up.
+  Its stream costs 3.2 fuel per byte at 64 KiB chunks against 2.9.
+- **The set's scans cost 0.85× to 1.04×** from 1 KiB up, its find 1.29× to 1.44×.
 - **`events_any` and `events_all` over `log` end early.** `scan_any` is done
   at the first event, and `scan_all` once all six members have been seen,
   early in the file; both drives then stop reading. Their rows over
@@ -230,10 +230,10 @@ Over `csv` (1,048,604 bytes):
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | pattern csv_file | csv_valid (match_func) | match, end 1,048,604 | 17.51 | 0.45× | 0.44× | 0.44× | 0.44× | 0.44× |  |
-| pattern row | csv_rows (find_func) | 15,018 matches | 7.75 | 1.66× | 1.54× | 1.51× | 1.51× | 1.50× | none |
-| pattern failed_row | failed_rows (find_func) | 748 matches | 10.19 | 2.01× | 1.92× | 1.89× | 1.89× | 1.89× | none |
-| set shape | csv_any_shape (match_any) | id 3 | 21.75 | 1.16× | 1.15× | 1.15× | 1.15× | 1.15× |  |
-| set shape | csv_all_shapes (match_all) | 4 ids | 21.75 | 1.16× | 1.15× | 1.15× | 1.15× | 1.15× |  |
+| pattern row | csv_rows (find_func) | 15,018 matches | 7.75 | 1.50× | 1.37× | 1.34× | 1.33× | 1.33× | none |
+| pattern failed_row | failed_rows (find_func) | 748 matches | 10.19 | 2.06× | 1.96× | 1.93× | 1.93× | 1.93× | none |
+| set shape | csv_any_shape (match_any) | id 3 | 21.75 | 0.72× | 0.71× | 0.71× | 0.71× | 0.71× |  |
+| set shape | csv_all_shapes (match_all) | 4 ids | 21.75 | 0.72× | 0.71× | 0.71× | 0.71× | 0.71× |  |
 
 Over `csv-broken` (1,048,593 bytes), the rows that change; `match_any` is as
 above and the two finds are within 0.01× of it:
@@ -241,18 +241,18 @@ above and the two finds are within 0.01× of it:
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | pattern csv_file | csv_valid (match_func) | no match | 8.72 | 0.45× | 0.44× | 0.44× | 0.44× | 0.44× |  |
-| set shape | csv_all_shapes (match_all) | 3 ids | 21.75 | 1.16× | 1.15× | 1.15× | 1.15× | 1.15× |  |
+| set shape | csv_all_shapes (match_all) | 3 ids | 21.75 | 0.72× | 0.71× | 0.71× | 0.71× | 0.71× |  |
 
 What the rows show:
 
 - **Validating the file with a `match_func` stream costs less than half the
   whole-input match**: 7.6 fuel per byte against 17.5. On the broken file both
   stop at the bad row, at half the input, and the ratio is the same.
-- **The anchored set capabilities cost 1.15×**, at every chunk size.
-- **The two finds cost 1.5× and 1.9×.** The whole-input finds skip with a SIMD
+- **The anchored set capabilities cost 0.71×**, at every chunk size.
+- **The two finds cost 1.3× and 1.9×.** The whole-input finds skip with a SIMD
   scan (`row` to the bytes a row can start with, `failed_row` to the literal
   `,failed,`). The streams follow every row, but cross the long fields
-  (`[^\n]+`, `[^,\n]*`) 16 bytes at a time, at 12 and 19 fuel per byte. A row
+  (`[^\n]+`, `[^,\n]*`) 16 bytes at a time, at 10 and 20 fuel per byte. A row
   find matches at every line, so a stream of it is never idle.
 
 ## Secret scanning
@@ -271,33 +271,33 @@ Over `secrets` (1,048,589 bytes):
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern aws_key | aws_keys (find_func) | 14 matches | 1.50 | 1.97× | 1.26× | 1.07× | 1.02× | 1.01× | none |
-| pattern jwt | jwts (find_func) | 14 matches | 1.35 | 2.45× | 1.33× | 1.08× | 1.02× | 1.01× | none |
-| set secrets | any_secret (scan_any) | id 0 | 0.04 | 1.82× | 1.58× | 1.29× | 0.35× | 0.35× |  |
-| set secrets | which_secrets (scan_all) | 7 ids | 8.30 | 0.70× | 0.61× | 0.59× | 0.58× | 0.58× |  |
-| set secrets | secrets_find (find) | 96 matches | 9.82 | 2.39× | 1.50× | 1.28× | 1.22× | 1.21× | none |
+| pattern aws_key | aws_keys (find_func) | 14 matches | 1.50 | 1.99× | 1.26× | 1.07× | 1.02× | 1.00× | none |
+| pattern jwt | jwts (find_func) | 14 matches | 1.35 | 2.47× | 1.31× | 1.07× | 1.00× | 0.99× | none |
+| set secrets | any_secret (scan_any) | id 0 | 0.04 | 1.81× | 1.55× | 1.26× | 1.26× | 1.26× |  |
+| set secrets | which_secrets (scan_all) | 7 ids | 8.30 | 0.70× | 0.60× | 0.58× | 0.57× | 0.57× |  |
+| set secrets | secrets_find (find) | 96 matches | 9.82 | 2.40× | 1.50× | 1.28× | 1.23× | 1.21× | none |
 
 Over `text` (1,048,580 bytes), which holds no secret:
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern aws_key | aws_keys (find_func) | 0 matches | 1.48 | 1.97× | 1.26× | 1.07× | 1.02× | 1.00× | none |
-| pattern jwt | jwts (find_func) | 0 matches | 1.31 | 2.48× | 1.33× | 1.08× | 1.02× | 1.01× | none |
-| set secrets | any_secret (scan_any) | none | 9.50 | 1.58× | 1.39× | 1.35× | 1.34× | 1.33× |  |
-| set secrets | which_secrets (scan_all) | 0 ids | 9.50 | 1.58× | 1.39× | 1.35× | 1.34× | 1.33× |  |
-| set secrets | secrets_find (find) | 0 matches | 9.50 | 2.46× | 1.53× | 1.30× | 1.25× | 1.23× | none |
+| pattern aws_key | aws_keys (find_func) | 0 matches | 1.48 | 2.00× | 1.26× | 1.07× | 1.02× | 1.00× | none |
+| pattern jwt | jwts (find_func) | 0 matches | 1.31 | 2.52× | 1.34× | 1.09× | 1.02× | 1.01× | none |
+| set secrets | any_secret (scan_any) | none | 9.50 | 1.57× | 1.37× | 1.33× | 1.32× | 1.32× |  |
+| set secrets | which_secrets (scan_all) | 0 ids | 9.50 | 1.57× | 1.37× | 1.32× | 1.31× | 1.31× |  |
+| set secrets | secrets_find (find) | 0 matches | 9.50 | 2.47× | 1.54× | 1.31× | 1.25× | 1.24× | none |
 
 What the rows show:
 
 - **A find for a secret with a fixed prefix streams for free from 4 KiB up**:
-  1.07× at 4 KiB, 1.01× at 64 KiB. Both the whole-input find and the stream
+  1.07× at 4 KiB, 0.99× to 1.00× at 64 KiB. Both the whole-input find and the stream
   scan for the prefix (`AKIA`, `eyJ`) with SIMD and read almost nothing else,
   at about 1.5 fuel per byte.
 - **This is where the chunk size matters most**: the same streams cost 1.3×
   at 1 KiB and 2× to 2.5× at 256 B. A stream that skips through its input
   pays a fixed cost per chunk to start and stop its scan. At 1.5 fuel per
   byte that fixed cost shows; at 30 fuel per byte it does not.
-- **The set's streams cost 1.2× to 1.35×** at 4 KiB and more where everything
+- **The set's streams cost 1.25× to 1.35×** at 4 KiB and more where everything
   is read. `scan_all` over `secrets` costs 0.58×.
 - **`any_secret` over `secrets` ends at the first secret**, a few kilobytes
   in. Both drives read almost nothing, and the ratio of two such small numbers
@@ -338,15 +338,15 @@ With `unbounded_buffer: 64KiB`, over `contacts` (1,048,622 bytes):
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern email | emails (find_func) | 1,378 matches | 3.11 | 10.13× | 9.90× | 9.85× | 9.83× | 9.83× | none |
-| set contacts | contacts_find (find) | 5,553 matches | 49.03 | 0.88× | 0.79× | 0.77× | 0.77× | 0.77× | none |
+| pattern email | emails (find_func) | 1,378 matches | 3.11 | 5.89× | 5.58× | 5.50× | 5.48× | 5.48× | none |
+| set contacts | contacts_find (find) | 5,553 matches | 48.73 | 0.60× | 0.51× | 0.48× | 0.48× | 0.48× | none |
 
 With `unbounded_buffer: 64KiB`, over `contacts-rules` (1,048,740 bytes):
 
 | entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| pattern email | emails (find_func) | 480 matches | 83.42 | 1.91× | 1.90× | 1.90× | 1.90× | 1.90× | 4 KiB |
-| set contacts | contacts_find (find) | 607 matches | 151.42 | 1.10× | 1.07× | 1.06× | 1.06× | 1.06× | 4 KiB |
+| pattern email | emails (find_func) | 480 matches | 83.42 | 1.73× | 1.72× | 1.72× | 1.72× | 1.72× | 4 KiB |
+| set contacts | contacts_find (find) | 607 matches | 151.42 | 1.00× | 0.97× | 0.96× | 0.96× | 0.96× | 4 KiB |
 
 With `unbounded_buffer: 1MiB` every cell of both tables is the same.
 
@@ -359,20 +359,20 @@ What the rows show:
   keep more bytes than it allows fails with the unbounded-buffer-cap error.
   Had a rule of dashes here been longer than the cap, that row would be an
   error and not a number.
-- **An armed stream is dear in absolute terms**: 158 fuel per input byte for
-  `email` over `contacts-rules`, against 31 over `contacts`. Most of that is
+- **An armed stream is dear in absolute terms**: 143 fuel per input byte for
+  `email` over `contacts-rules`, against 17 over `contacts`. Most of that is
   the input: every run of dashes is read twice, with notes. The whole-input
   find pays for the same input too (83 fuel per byte against 3), so the
-  stream's multiple is lower on the hostile input (1.9×) than on the ordinary
-  one (9.9×).
-- **`email` over ordinary text costs 9.9×**, the dearest stream on this page,
+  stream's multiple is lower on the hostile input (1.7×) than on the ordinary
+  one (5.5×).
+- **`email` over ordinary text costs 5.5×**, the dearest stream on this page,
   and not because of the read-past. The whole-input find jumps from `@` to
   `@` with a SIMD scan. The stream cannot, and it has no loop to cross
   either: the loop of `[a-z0-9._%+-]+` is left by a space, and in text a
   probe that stops at every space costs more than it saves. So the stream
-  walks every byte, at 31 fuel per byte.
-- **The set's stream costs less than its whole-input `find`** on ordinary
-  text (0.77×) and about the same on the hostile one (1.06×).
+  walks every byte, at 17 fuel per byte.
+- **The set's stream costs less than its whole-input `find`**: half as much on
+  ordinary text (0.48×), and a little less on the hostile one (0.96×).
 
 ## What decides a stream's cost
 
@@ -387,23 +387,26 @@ What the rows show:
    with that literal, expect the stream to cost more.
 2. **Whether the pattern loops over most bytes.** An attempt that sits in a
    loop few bytes leave (`[^\n]*`, `[^,\n]*`, `.*?` before a literal) is
-   crossed 16 bytes at a time: 3.3 to 19 fuel per byte here (`error_line`,
+   crossed 16 bytes at a time: 3.3 to 20 fuel per byte here (`error_line`,
    `row`, `failed_row`). `regexped compile --verbose` lists these loops under
    the stream, as "in a looping state". A set's find crosses them too,
    whether its members run in one automaton or side by side. An attempt with
-   no such loop, or one that common bytes leave, is walked byte by byte at 20
-   to 31 fuel per byte
+   no such loop, or one that common bytes leave, is walked byte by byte at 17
+   to 26 fuel per byte
    (`timestamp`, `ipv4`, `email`). In Unicode mode a loop such as `[^\n]*`
    is left by every byte of a non-ASCII character, so the probe stops at each
    one: ASCII text is crossed as in byte mode, text with few ASCII characters
    costs up to a third more than a byte-by-byte walk (about 40 fuel per
-   byte).
+   byte). A `match_func` stream crosses such loops the same way: a check
+   that a 1 MiB log is whole lines (`(?:[^\n]*\n)+`) costs 2.7 fuel per byte
+   over ASCII text, 3.8 with one line in ten in Cyrillic, and 10.7 over
+   all-Cyrillic text, against 8.9 walked byte by byte.
 3. **How dense the matches are.** A find that matches on every line (`row`,
    `timestamp`) is never idle, so its stream cannot skip between matches.
 4. **The chunk size, below about 4 KiB.** Between 16 KiB and 64 KiB no row
-   differs by more than 2%, and between 4 KiB and 64 KiB by more than 8% (the
-   one scan that ends at the first secret aside). At 256 B a stream that
-   skips through its input can cost 2.5 times as much as at 64 KiB.
+   differs by more than 2%, and between 4 KiB and 64 KiB by more than 8%. At
+   256 B a stream that skips through its input can cost 2.5 times as much as
+   at 64 KiB.
 5. **Not the `unbounded_buffer` value**, and `results_per_call` only by a few
    percent in fuel (it is the call count it changes).
 

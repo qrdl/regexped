@@ -456,6 +456,9 @@ func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 // or the error); scan_any: result<scan-push, error-code> (@4 the option's
 // discriminant, @8 the id, @12 complete); scan_all and match_all:
 // result<ids-push, error-code> (@4 the list, @8 its length, @12 complete).
+// A match_prefix match_func: result<prefix-push, error-code> (@4 the
+// variant's discriminant — need-input 0, matched 1, complete 2 — @8 the keep
+// count or the end).
 func (c *streamComp) oneShotPush() []byte {
 	const (
 		lArea, lSt, lN, lT, lList, lw, lId = 3, 4, 5, 6, 7, 8, 9
@@ -463,7 +466,7 @@ func (c *streamComp) oneShotPush() []byte {
 	)
 	e := c.e
 	w := &wbuf{b: []byte{0x02, 7, 0x7F, 0x02, 0x7E}}
-	small := e.size.Answer == StreamAnswerPattern || e.field == "match_any"
+	small := (e.size.Answer == StreamAnswerPattern && !e.size.Prefix) || e.field == "match_any"
 	off := uint32(4)
 	if small {
 		c.area(w, 1, 2, lArea)
@@ -480,6 +483,8 @@ func (c *streamComp) oneShotPush() []byte {
 	w.call(e.fnPush())
 	split(w, lSt, lN, l64)
 	w.get(lSt)
+	w.i32(0)
+	w.op(0x47) // ne: a boolean, or `and` tests st's low bit and lets an even code pass
 	w.get(lSt)
 	w.i32(abi.StreamComplete)
 	w.op(0x47)
@@ -496,6 +501,26 @@ func (c *streamComp) oneShotPush() []byte {
 		completeAt = 1
 	}
 	switch {
+	case e.size.Prefix:
+		// COMPLETE with an answer: matched; without: complete; else need-input.
+		w.get(lArea)
+		w.i32(1)
+		w.i32(2)
+		w.get(lN)
+		w.op(0x1B) // select: n ≠ 0 ? 1 : 2
+		w.i32(0)
+		w.get(lSt)
+		w.i32(abi.StreamComplete)
+		w.op(0x46)
+		w.op(0x1B) // select: COMPLETE ? that : 0
+		w.op(0x3A, 0x00, 0x04)
+		w.get(lArea)
+		w.get(0)
+		w.b = smLoad(w.b, uint32(e.bOff()))
+		w.b = smStore(w.b, 8)
+		w.get(lArea)
+		w.op(0x0B)
+		return w.b
 	case small:
 	case e.size.Answer == StreamAnswerID: // scan_any
 		w.get(lArea)

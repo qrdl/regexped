@@ -251,6 +251,33 @@ func validateWITNames(cfg *BuildConfig, rustBindings bool) []string {
 		}
 	}
 
+	// The types a stream's results take: an export kebab-cased to one of them
+	// is a duplicate in the interface that defines it, as `error-code` is.
+	matcherTypes, setTypes := witStreamTypeNames(cfg)
+	streamType := func(owner, field, name, iface string, types map[string]bool) {
+		if ValidateIdentifier(name) != nil {
+			return
+		}
+		if kebab, err := KebabIdent(name); err == nil && types[kebab] {
+			problems = append(problems, fmt.Sprintf("%s: %s %q becomes the WIT name %s, which the %s interface already defines as a stream's result type; pick another name",
+				owner, field, name, kebab, iface))
+		}
+	}
+	for _, re := range cfg.Patterns {
+		for _, f := range []struct{ field, name string }{
+			{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc},
+		} {
+			if f.name != "" {
+				streamType(re.Owner(), f.field, f.name, "matcher", matcherTypes)
+			}
+		}
+	}
+	for _, st := range cfg.Sets {
+		for _, c := range st.Capabilities() {
+			streamType(fmt.Sprintf("set %q", st.Name), c.Field, c.Name, "sets", setTypes)
+		}
+	}
+
 	pkgKey := "import_module"
 	if cfg.WitPackage != "" {
 		pkgKey = "wit_package"
@@ -268,6 +295,39 @@ func validateWITNames(cfg *BuildConfig, rustBindings bool) []string {
 		}
 	}
 	return problems
+}
+
+// witStreamTypeNames are the type names the two interfaces define for their
+// streams' results, in the config cfg (generate/wit.go witMatcherStreamTypes,
+// generate/wit_sets.go witSetStreamTypes): matcher's prefix-push for a
+// streaming match_prefix match_func, push-result and find-step for a find
+// stream; sets' push-result and set-step for a streaming find, scan-push for
+// a streaming scan_any, ids-push for a streaming scan_all or match_all.
+func witStreamTypeNames(cfg *BuildConfig) (matcher, sets map[string]bool) {
+	matcher, sets = map[string]bool{}, map[string]bool{}
+	for _, re := range cfg.Patterns {
+		if re.Streaming.On && re.MatchFunc != "" && re.MatchPrefix {
+			matcher["prefix-push"] = true
+		}
+		if re.StreamsFind() {
+			matcher["push-result"], matcher["find-step"] = true, true
+		}
+	}
+	for _, st := range cfg.Sets {
+		if !st.Streaming.On {
+			continue
+		}
+		if st.Find != "" {
+			sets["push-result"], sets["set-step"] = true, true
+		}
+		if st.ScanAny != "" {
+			sets["scan-push"] = true
+		}
+		if st.ScanAll != "" || st.MatchAll != "" {
+			sets["ids-push"] = true
+		}
+	}
+	return matcher, sets
 }
 
 // ValidateConfig checks every user-supplied export name in cfg, and the

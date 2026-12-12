@@ -1,6 +1,6 @@
 module github.com/qrdl/regexped/tools/fuzz
 
-go 1.26
+go 1.27
 
 replace github.com/qrdl/regexped => ../../
 

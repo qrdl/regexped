@@ -530,11 +530,31 @@ answers as it reads them.
   array and no batching; `results_per_call` sets how many matches one step
   collects.
 
-Internally a streaming set's `find` runs its members in lockstep PRODUCTS where
-they fit and side by side where they do not, each automaton reading at most
+Internally a streaming set's `find` steps its members together, in as few
+combined automata (PRODUCTS) as fit two limits: `max_states`, and 65,536
+operations, a fixed limit on one product's code (below). A member runs on its
+own, side by side with them, when its read-past is unbounded (it needs
+`unbounded_buffer`), when it can match the empty string in Unicode mode, or
+when its own combined form is over either limit. Each automaton reads at most
 `set_switch_window` bytes ahead of the one furthest behind; the full
 `--verbose` report shows the split. `overlapping: true`, `hints: [batch-find]`
 and the `prefer-*` hints are load errors on a streaming set.
+
+The OPERATIONS limit has no setting. It counts the code of a product's distinct
+transitions: 1 for each register set, 4 for each match written.
+Members that can begin a match at almost any byte and need a few more to
+decide it (`\w+@\w|\w`, `[^@][^\n]\d.`, `0x[0-9a-f]{1,4}h|0`) multiply each
+other's transitions: eleven such patterns in one product made a function of
+8.2 MB, over WebAssembly's limit of 7,654,321 bytes, and a module of 5 MB took
+wasmtime more than 8 GB of memory to compile. Such a set is split into several
+products instead. No answer changes; every byte is then read once per product,
+so the set's `find` costs more fuel than one product would, and is still
+cheaper than its members side by side. Ordinary sets stay far under the limit:
+of some 300 WAF rule sets the largest takes 6,997 operations, and 22 Latin
+alphabets in one Unicode-mode set 17,942. A set near the limit is still a large
+module to load: the eleven patterns above compile to 1.6 MB, which wasmtime 49
+compiles in 20 s with 3.5 GB of memory, and Node loads a 5 MB one in 21 ms.
+Where that is too much, put such patterns in separate sets.
 
 ## The gate array
 
@@ -696,10 +716,14 @@ assertion, the context passes that judge every assertion against the real
 neighbouring bytes — or, where that cannot be built (an automaton over
 `max_dfa_states` or the memory bound, or one that cannot represent an
 assertion exactly), the **Backtracking find**, which memoises every
-(instruction, position) it tries and is linear per call too. A member the set
-had put on a Backtracking bucket is split out the same way: its bucket's
-memory of failed walks lasts one host call, so a drive whose other members
-match often would re-walk them on every call. Start-anywhere members are chosen
+(instruction, position) it tries and is linear per call too. A member whose
+every match ends at the input's end and is not empty (`…$` or `…\z` with
+nothing after it) runs only the start-anywhere find's backward pass, from the
+end, as a single pattern's `find` does; the full report lists it under
+`split_suffix`. A member the set had put on a Backtracking bucket is split
+out the same way: its bucket's memory of failed walks lasts one host call, so
+a drive whose other members match often would re-walk them on every call.
+Start-anywhere members are chosen
 smallest tables first while their tables total at most `max_split_table_size`
 (4 MB, 64 MB for a Unicode-mode set, whose tables are larger: 12 members like
 `\pL*\p{Greek}\pN{3}` put 5 on Backtracking at 4 MB, and their `find` cost
@@ -843,7 +867,12 @@ That one-pass form serves the scan pair on any literal-less set of up to **256
 ids**. Up to 64 it accumulates an `i64` id bitmask; above that the automaton
 carries a per-state representative id and a bitmap row instead, which is a
 different body but the same exports, the same signatures and the same answers.
-Past 256 ids the set keeps the per-position bucket walk, which costs roughly
+The limit counts ids, not members: a set of at most 64 members whose ids run
+past 256 (a set selecting a few of many top-level patterns, or its own
+`regexps:` behind them) numbers its members 0-63 inside the automaton and maps
+each answer back to its id, and gets the one-pass form too, behind the same
+`out_ptr` form of `scan_all` that any id space over 64 has. Past 256 ids and
+64 members the set keeps the per-position bucket walk, which costs roughly
 seven times as much per byte — so a very wide literal-less set is worth
 splitting into several sets if its scan capabilities are hot. The full report
 says which body a set got under `union_scan`; there is no other way to see
@@ -1026,11 +1055,11 @@ whether the scan pair got the one-pass start-anywhere automaton or the
 per-position bucket walk — a difference of roughly seven times in per-byte cost
 that is invisible at runtime, since both produce the same answers through the
 same exports. `used: false` names the reason in `refused`: `id_space` (over 256
-ids), `frontend` (the set has literals, so the two-phase split applies instead)
+ids and over 64 members), `frontend` (the set has literals, so the two-phase split applies instead)
 or `construction` (a word boundary, a `(?m)` line anchor, or a determinisation
 over the state budget — none of which a single forward pass can answer).
-`wide` is the >64-id accept form, and `phase2` marks an automaton serving only
-the fallback half of a mixed set.
+`wide` is the >64-id accept form, `local_ids` the member-numbered one, and
+`phase2` marks an automaton serving only the fallback half of a mixed set.
 
 ```json
 "union_scan": {"used": true, "wide": true, "states": 74, "mask_words": 2}

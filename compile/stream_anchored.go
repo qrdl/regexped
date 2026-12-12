@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/binary"
+	"fmt"
 	"regexp/syntax"
 	"slices"
 )
@@ -155,13 +156,38 @@ func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 // itself — the push's one dead test relies on that. The merged states are
 // numbered by their first state, as a Moore pass numbers its classes.
 func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
-	n, nc := len(a.states), len(a.reps)
+	label := make([]int32, len(a.states))
+	for s := range a.states {
+		switch {
+		case a.dead[s]:
+			label[s] = 0
+		case a.accept[s]:
+			label[s] = 1
+		default:
+			label[s] = 2
+		}
+	}
+	to, num := hopcroftClasses(len(a.states), len(a.reps), a.trans, label)
+	if num == len(a.states) {
+		return a
+	}
+	return mergeAnchored(a, to, num)
+}
+
+// hopcroftClasses is the coarsest partition of n states (transitions trans,
+// state × nc classes) that separates states of different label and is stable
+// under every class: Hopcroft's refinement, n·log n splitter work. A label
+// carries everything a state is judged by apart from where it goes — its
+// outputs on each class included, so a transition's output (an action, the
+// members found) counts as the state's. to[s] is s's block, blocks numbered
+// by their first state (state 0 keeps 0), num the block count.
+func hopcroftClasses(n, nc int, trans, label []int32) (to []int32, num int) {
 	// Inverse transitions per class: inv[invOff[c*(n+1)+t] : invOff[c*(n+1)+t+1]]
 	// are the states that move to t on class c.
 	invOff := make([]int32, nc*(n+1)+1)
 	for s := range n {
 		for c := range nc {
-			invOff[c*(n+1)+int(a.trans[s*nc+c])+1]++
+			invOff[c*(n+1)+int(trans[s*nc+c])+1]++
 		}
 	}
 	for i := 1; i < len(invOff); i++ {
@@ -171,7 +197,7 @@ func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
 	fill := slices.Clone(invOff)
 	for s := range n {
 		for c := range nc {
-			k := c*(n+1) + int(a.trans[s*nc+c])
+			k := c*(n+1) + int(trans[s*nc+c])
 			inv[fill[k]] = int32(s) //nolint:gosec // below n
 			fill[k]++
 		}
@@ -182,27 +208,26 @@ func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
 	pos := make([]int32, n)
 	blk := make([]int32, n)
 	var bstart, bend, marked []int32
-	kind := func(s int) int {
-		switch {
-		case a.dead[s]:
-			return 0
-		case a.accept[s]:
-			return 1
+	// The initial blocks: one per label, in order of first appearance.
+	labelBlock := map[int32]int32{}
+	byBlock := [][]int32{}
+	for s := range n {
+		b, ok := labelBlock[label[s]]
+		if !ok {
+			b = int32(len(byBlock)) //nolint:gosec // below n
+			labelBlock[label[s]] = b
+			byBlock = append(byBlock, nil)
 		}
-		return 2
+		byBlock[b] = append(byBlock[b], int32(s)) //nolint:gosec // below n
 	}
-	for k := range 3 {
+	for b, ss := range byBlock {
 		first := int32(len(elems)) //nolint:gosec // below n
-		for s := range n {
-			if kind(s) == k {
-				pos[s] = int32(len(elems))      //nolint:gosec // below n
-				blk[s] = int32(len(bstart))     //nolint:gosec // at most 3
-				elems = append(elems, int32(s)) //nolint:gosec // below n
-			}
+		for _, s := range ss {
+			pos[s] = int32(len(elems)) //nolint:gosec // below n
+			blk[s] = int32(b)          //nolint:gosec // below n
+			elems = append(elems, s)
 		}
-		if last := int32(len(elems)); last > first { //nolint:gosec // below n
-			bstart, bend, marked = append(bstart, first), append(bend, last), append(marked, 0)
-		}
+		bstart, bend, marked = append(bstart, first), append(bend, int32(len(elems))), append(marked, 0) //nolint:gosec // below n
 	}
 	// The splitters waiting: (block, class), and which are waiting.
 	type splitter struct{ b, c int32 }
@@ -269,16 +294,13 @@ func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
 			}
 		}
 	}
-	num := len(bstart)
-	if num == n {
-		return a
-	}
+	num = len(bstart)
 	// Blocks numbered by their first state.
 	id := make([]int32, num)
 	for i := range id {
 		id[i] = -1
 	}
-	to := make([]int32, n)
+	to = make([]int32, n)
 	next := int32(0)
 	for s := range n {
 		if id[blk[s]] < 0 {
@@ -287,7 +309,7 @@ func minimizeAnchored(a *anchoredAuto) *anchoredAuto {
 		}
 		to[s] = id[blk[s]]
 	}
-	return mergeAnchored(a, to, num)
+	return to, num
 }
 
 // mergeAnchored is a with state s renamed to to[s], over num states; states
@@ -395,4 +417,44 @@ func buildAnchoredProduct(autos []*anchoredAuto, members []int, limit int) *anch
 		p.done[si] = done
 	}
 	return p
+}
+
+// stateLabels numbers the distinct keys key(s) of n states, for
+// hopcroftClasses.
+func stateLabels(n int, key func(s int) string) []int32 {
+	ids := map[string]int32{}
+	label := make([]int32, n)
+	for s := range n {
+		k := key(s)
+		id, ok := ids[k]
+		if !ok {
+			id = int32(len(ids)) //nolint:gosec // below n
+			ids[k] = id
+		}
+		label[s] = id
+	}
+	return label
+}
+
+// minimizeAnchoredProduct merges p's indistinguishable states: the same
+// members matching at the end, the same doneness, transitions into the same
+// blocks. A merged state keeps its first state's tuple.
+func minimizeAnchoredProduct(p *anchoredProduct) *anchoredProduct {
+	n, nc := len(p.tuples), len(p.reps)
+	label := stateLabels(n, func(s int) string { return fmt.Sprint(p.done[s], p.accept[s]) })
+	to, num := hopcroftClasses(n, nc, p.trans, label)
+	if num == n {
+		return p
+	}
+	q := *p
+	q.tuples, q.trans, q.accept, q.done = make([][]int32, num), make([]int32, num*nc), make([][]int32, num), make([]bool, num)
+	q.start = to[p.start]
+	for s := n - 1; s >= 0; s-- { // the first state of a block written last
+		k := int(to[s])
+		q.tuples[k], q.accept[k], q.done[k] = p.tuples[s], p.accept[s], p.done[s]
+		for c := range nc {
+			q.trans[k*nc+c] = to[p.trans[s*nc+c]]
+		}
+	}
+	return &q
 }

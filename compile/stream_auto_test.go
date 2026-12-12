@@ -278,3 +278,49 @@ func TestStreamStartOverLimit(t *testing.T) {
 		t.Error("anchored built under 0 states")
 	}
 }
+
+// TestStreamDominanceSharedChecksAnswerAlike: the checks of one build share
+// their memoised tables and DOOMED nodes, which must change no answer: every
+// verdict of one shared domProg equals the verdict of a fresh one, which
+// knows nothing earlier checks found. Thread pcs are what the builder asks
+// about — the start and every consuming instruction's Out.
+func TestStreamDominanceSharedChecksAnswerAlike(t *testing.T) {
+	for _, c := range []struct {
+		pattern string
+		unicode bool
+	}{
+		{`AKIA[0-9A-Z]{16}`, false},
+		{`AKIA[0-9A-Z]{16}\b`, false},
+		{`a\w*z|a`, false},
+		{`(?m)^[^\n]* ERROR [^\n]*`, false},
+		{`((a\pL{1,5})[^,]+){2,}[^ \n]{3,4} c|c[^ \n]*`, true},
+		{`\pL+@\pL+\.com`, true},
+	} {
+		prog := sfProgTest(t, c.pattern, c.unicode).prog
+		pcs := []uint32{uint32(prog.Start)}
+		for pc := range prog.Inst {
+			if isConsuming(&prog.Inst[pc]) {
+				pcs = append(pcs, prog.Inst[pc].Out)
+			}
+		}
+		rnd := rand.New(rand.NewSource(1))
+		shared := newDomProg(prog)
+		trues, falses := 0, 0
+		for k := 0; k < 150; k++ {
+			a, b := pcs[rnd.Intn(len(pcs))], pcs[rnd.Intn(len(pcs))]
+			ctx := int8(rnd.Intn(4))
+			got := shared.dominates(a, b, ctx)
+			if want := newDomProg(prog).dominates(a, b, ctx); got != want {
+				t.Fatalf("%q: dominates(%d, %d, %d) = %v shared, %v alone", c.pattern, a, b, ctx, got, want)
+			}
+			if got {
+				trues++
+			} else {
+				falses++
+			}
+		}
+		if trues == 0 || falses == 0 || len(shared.doomed) == 0 {
+			t.Fatalf("%q: vacuous: %d true, %d false, %d doomed nodes", c.pattern, trues, falses, len(shared.doomed))
+		}
+	}
+}

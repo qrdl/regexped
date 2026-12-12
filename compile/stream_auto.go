@@ -134,7 +134,7 @@ const (
 type streamAuto struct {
 	prog     *syntax.Prog
 	unicode  bool
-	anchored bool // a PREFIX match: one attempt, from position 0 (no export yet, TODO 146)
+	anchored bool // a PREFIX match: one attempt, from position 0 (match_prefix, stream_prefix.go)
 	// uE: the program can match empty inside a character, so the state
 	// carries the UTF-8 decoder and pending starts (see above).
 	uE bool

@@ -133,6 +133,45 @@ func TestDrive(t *testing.T) {
 	}
 }
 
+// A match_prefix stream's undecided push (status 0, no answer) writes its
+// keep count to the answer area; NEED INPUT carries it until the next push.
+func TestPrefixKeep(t *testing.T) {
+	f := &fake{mem: make([]byte, 4096)}
+	keep := []uint32{3, 0}
+	f.ans = map[string]func([]int32) (int64, error){
+		"m_push": func(a []int32) (int64, error) {
+			binary.LittleEndian.PutUint32(f.mem[a[3]:], keep[0])
+			keep = keep[1:]
+			return 0, nil
+		},
+	}
+	size := oneShot
+	size.Prefix = true
+	s, err := Open(f, "m", size, bump(f, 0), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []uint32{3, 0} {
+		if _, err := s.Push([]byte("ab")); err != nil {
+			t.Fatal(err)
+		}
+		if o := s.Step(); o != (Outcome{NeedInput, want}) {
+			t.Errorf("keep %d: %v", want, o)
+		}
+	}
+	// A stream without match_prefix leaves the answer area unread.
+	keep = []uint32{5}
+	if s, err = Open(f, "m", oneShot, bump(f, 0), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Push([]byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	if o := s.Step(); o != (Outcome{Kind: NeedInput}) {
+		t.Errorf("no match_prefix: %v", o)
+	}
+}
+
 // COMPLETE from push: no error, the stream is done.
 func TestComplete(t *testing.T) {
 	f := &fake{mem: make([]byte, 4096)}

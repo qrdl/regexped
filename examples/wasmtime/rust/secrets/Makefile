@@ -12,7 +12,20 @@ STUB      := stubs.rs
 GUEST     := target/wasm32-wasip2/release/secrets.wasm
 FINAL     := composed.wasm
 
-.PHONY: all compile generate build compose run clean
+# --- the MERGED build ---------------------------------------------------------
+# The same main.rs and patterns, also ending as one component, but the regexp
+# code is merged into the app's core module first, so it reads the input in
+# place instead of copying it into a second component. Everything it produces
+# lives under merged/ so the two builds cannot collide.
+MERGED_CFG   := regexped-merged.yaml
+MERGED_DIR   := merged
+MERGED_STUB  := $(MERGED_DIR)/stubs.rs
+MERGED_REGEX := $(MERGED_DIR)/secrets.wasm
+MERGED_GUEST := $(MERGED_DIR)/target/wasm32-wasip2/release/secrets.wasm
+MERGED_CORE  := $(MERGED_DIR)/core.wasm
+MERGED_FINAL := $(MERGED_DIR)/app.wasm
+
+.PHONY: all compile generate build compose run merged merged-run clean
 
 all: compose
 
@@ -51,23 +64,57 @@ $(FINAL): $(GUEST) $(COMPONENT)
 
 compose: $(FINAL)
 
-# Step 5 – run with test inputs
-run: $(FINAL)
+# Step 5 – run with test inputs; `make run` and `make merged-run` share them
+define run_inputs
 	@echo "=== clean text ==="
-	wasmtime run $(FINAL) "nothing sensitive here"
+	wasmtime run $(1) "nothing sensitive here"
 	@echo ""
 	@echo "=== GitHub personal access token ==="
-	wasmtime run $(FINAL) "Authorization: Bearer ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789Ab"
+	wasmtime run $(1) "Authorization: Bearer ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789Ab"
 	@echo ""
 	@echo "=== JWT ==="
-	wasmtime run $(FINAL) "token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	wasmtime run $(1) "token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 	@echo ""
 	@echo "=== AWS access key ==="
-	wasmtime run $(FINAL) "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"
+	wasmtime run $(1) "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"
 	@echo ""
 	@echo "=== multiple secrets in one string (demonstrates the generated iterator) ==="
-	wasmtime run $(FINAL) "key=AKIAIOSFODNN7EXAMPLE token=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789Ab"
+	wasmtime run $(1) "key=AKIAIOSFODNN7EXAMPLE token=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789Ab"
+endef
+
+run: $(FINAL)
+	$(call run_inputs,$(FINAL))
+
+# Merged step 1 – compile the patterns into a core module (wasm_format: module).
+$(MERGED_REGEX): $(MERGED_CFG) $(REGEXPED)
+	$(REGEXPED) compile --config=$(MERGED_CFG)
+
+# Merged step 2 – generate the module-format stub, with the same API.
+$(MERGED_STUB): $(MERGED_CFG) $(REGEXPED)
+	$(REGEXPED) generate --config=$(MERGED_CFG)
+
+# Merged step 3 – build the app, stopping at its CORE module. rustc links
+# wasm32-wasip2 through wasm-component-ld, which would go on to wrap the module
+# into a component; --skip-wit-component tells it not to.
+$(MERGED_GUEST): main.rs $(MERGED_STUB) Cargo.toml
+	cargo rustc --target wasm32-wasip2 --release --features merged \
+	  --target-dir $(MERGED_DIR)/target -- -C link-arg=--skip-wit-component
+
+# Merged step 4 – merge the two core modules (wasm-merge).
+$(MERGED_CORE): $(MERGED_GUEST) $(MERGED_REGEX)
+	$(REGEXPED) merge --config=$(MERGED_CFG) --main=$(MERGED_GUEST) $(MERGED_REGEX)
+
+# Merged step 5 – wrap the result into a component. The interface description
+# it needs is already inside the app's module, and no adapter is needed.
+$(MERGED_FINAL): $(MERGED_CORE)
+	wasm-tools component new $(MERGED_CORE) -o $@
+
+merged: $(MERGED_FINAL)
+
+merged-run: $(MERGED_FINAL)
+	$(call run_inputs,$(MERGED_FINAL))
 
 clean:
 	cargo clean
 	rm -f $(COMPONENT) $(WIT) $(STUB) $(FINAL)
+	rm -rf $(MERGED_DIR)

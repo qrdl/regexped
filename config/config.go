@@ -698,6 +698,11 @@ func validateHints(cfg *BuildConfig) error {
 		if re.AnchorLiteral != "" && re.FindFunc == "" && re.GroupsFunc == "" && !inSet[i] {
 			return fmt.Errorf("pattern %q: anchor_literal requires find_func or groups_func on the same entry, or a set with find, scan_any or scan_all that selects the pattern", label)
 		}
+		// match_prefix changes what match_func answers; with no match_func
+		// it would change nothing.
+		if re.MatchPrefix && re.MatchFunc == "" {
+			return fmt.Errorf("pattern %q: match_prefix requires match_func on the same entry", label)
+		}
 		if err := validateHintList(re.Hints); err != nil {
 			return fmt.Errorf("pattern %q: hints: %w", label, err)
 		}
@@ -965,6 +970,14 @@ type PatternEntry struct {
 	MatchFunc  string `yaml:"match_func"`  // anchored match → the end position, or none
 	FindFunc   string `yaml:"find_func"`   // non-anchored find → an iterator of (start, end)
 	GroupsFunc string `yaml:"groups_func"` // captures → an iterator of matches, each carrying its groups
+
+	// MatchPrefix makes match_func a PREFIX match: a match that starts at
+	// the input's first byte and may end before its end — `\A(?:regexp)`,
+	// leftmost-first, Go's FindIndex of it (`a|ab` over "ab" answers 1). The
+	// whole-input export and the stream give the same answers; a stream
+	// answers as soon as the end is decided. Off: match_func matches the whole
+	// input. Requires match_func on the same entry.
+	MatchPrefix bool `yaml:"match_prefix"`
 
 	// `named_groups_func:` was RETIRED and is a load error,
 	// which strict YAML decoding gives for free. It was never a separate

@@ -2844,7 +2844,7 @@ func TestUnicodeModeLimits(t *testing.T) {
 	}
 
 	r, err := compileReport(config.PatternEntry{Name: "p", Regexp: `\pL{5}x`, FindFunc: "f"}, CompileOptions{})
-	if err != nil || !strings.Contains(r, "engine: DFA") || !strings.Contains(r, "DFA states 1452 of 16384") {
+	if err != nil || !strings.Contains(r, "engine: DFA") || !strings.Contains(r, "DFA states 1502 of 16384") {
 		t.Errorf("\\pL{5}x at the Unicode default: err %v, report:\n%s", err, r)
 	}
 
@@ -2854,22 +2854,22 @@ func TestUnicodeModeLimits(t *testing.T) {
 		want []string
 	}{
 		{"find", config.PatternEntry{Name: "p", Regexp: `\pL{25}`, FindFunc: "f"},
-			[]string{"the find body went to Backtracking", "needs 7251 states, over 1024 (max_dfa_states; raise it",
-				"over max_bt_instructions (20000); raise max_bt_instructions to at least 23302"}},
+			[]string{"the find body went to Backtracking", "needs 7501 states, over 1024 (max_dfa_states; raise it",
+				"over max_bt_instructions (20000); raise max_bt_instructions to at least 24352"}},
 		{"match", config.PatternEntry{Name: "p", Regexp: `\pL{25}`, MatchFunc: "m"},
-			[]string{"the match body went to Backtracking", "needs 7251 states, over 1024 (max_dfa_states; raise it",
-				"over max_bt_instructions (20000); raise max_bt_instructions to at least 23302"}},
+			[]string{"the match body went to Backtracking", "needs 7501 states, over 1024 (max_dfa_states; raise it",
+				"over max_bt_instructions (20000); raise max_bt_instructions to at least 24352"}},
 		// groups_func alone: the body that finds where a match starts is named
 		// for what the config declared, not as a find it never declared.
 		{"groups", config.PatternEntry{Name: "p", Regexp: `\pL{25}(x)`, GroupsFunc: "g"},
 			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
-				"because its search DFA needs 7252 states, over 1024 (max_dfa_states; raise it",
-				"over max_bt_instructions (20000); raise max_bt_instructions to at least 23303"}},
+				"because its search DFA needs 7502 states, over 1024 (max_dfa_states; raise it",
+				"over max_bt_instructions (20000); raise max_bt_instructions to at least 24353"}},
 		// The same beside a STREAMING find_func, which builds no whole-input
 		// find: the search body is still the groups_func's.
 		{"groups beside a streaming find", config.PatternEntry{Name: "p", Regexp: `\pL{25}(x)`, GroupsFunc: "g", FindFunc: "f", Streaming: streamOn()},
 			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
-				"because its search DFA needs 7252 states"}},
+				"because its search DFA needs 7502 states"}},
 	} {
 		r, err := compileReport(c.re, CompileOptions{MaxDFAStates: 1024})
 		if !errors.Is(err, ErrBTProgramTooLarge) {
@@ -2888,7 +2888,7 @@ func TestUnicodeModeLimits(t *testing.T) {
 	// The capture body: anchored, so it has no find body, and the non-greedy
 	// `\pL+?` makes the captures TDFA-ineligible (a wide class alone no longer
 	// does in Unicode mode); their Backtracking program is over the ceiling —
-	// twenty-five `\pL`s of about 930 instructions each.
+	// twenty-five `\pL`s of about 970 instructions each.
 	_, err = compileReport(config.PatternEntry{Name: "p", Regexp: `^(\pL+?)(\pL{24})`, GroupsFunc: "g"}, CompileOptions{})
 	if !errors.Is(err, ErrBTProgramTooLarge) || !strings.Contains(err.Error(), "the capture body went to Backtracking because TDFA could not take it") {
 		t.Errorf("capture: err = %v, want the capture body's ErrBTProgramTooLarge", err)
@@ -4012,6 +4012,35 @@ func TestSetSplitPaths(t *testing.T) {
 		validateWASM(t, wasm)
 		if u := diags[0].ScanUnion; u == nil || !u.Counter || !u.Wide || u.Direct {
 			t.Errorf("scan union %+v, want a wide automaton behind the counter", u)
+		}
+	})
+
+	t.Run("suffix members in every capability", func(t *testing.T) {
+		// Members whose every match ends at the input's end are searched by
+		// the backward pass alone, in the find's merge and the scan pair's —
+		// with and without an assertion beside them; the full report names
+		// their search.
+		for _, pats := range [][]string{
+			{`foo[0-9]+`, `[a-z]+\.(?:exe|dll)$`, `a\w*z`, `admin[a-z]*@example\.com$`},
+			{`foo[0-9]+`, `\b[a-z]+\.(?:exe|dll)$`, `a\w*z\b`, `admin[a-z]*@example\.com$`},
+		} {
+			for _, out := range []string{"", "merged.wasm"} {
+				cfg := setConfigWith(pats, false, "find", "scan_any", "scan_all")
+				cfg.Output = out
+				rep := &Reporter{}
+				wasm, err := CompileModule(cfg, rep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				validateWASM(t, wasm)
+				var b strings.Builder
+				if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(b.String(), "(suffix)") {
+					t.Errorf("%v, output %q: the report names no suffix search:\n%s", pats, out, b.String())
+				}
+			}
 		}
 	})
 

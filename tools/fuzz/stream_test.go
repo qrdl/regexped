@@ -11,26 +11,44 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
 
 	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/generate"
 	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/streamstub"
 )
 
-// FuzzStreamCuts: STREAMS against Go. A pattern — or a set of three — from
-// FuzzLongInput's generator, compiled with every stream it can have
-// (find_func and match_func; a set's find, scan_any, scan_all, match_any and
-// match_all), the input from the same generator pushed whole, one byte at a
-// time and cut at random places, a find stream rebased at every NEED INPUT
-// or never, under one of three settings (none, unbounded_buffer, and that
-// with a small max_input_buffer, so pushes take only part of their chunk).
-// Every answer is checked against Go's regexp over the whole input (in
-// Unicode mode without U+FFFD, so an invalid byte matches nothing). A
-// pattern a stream cannot be built for (over max_states, a read-past with no
-// unbounded_buffer, a buffer under the bound) is skipped.
+// FuzzStreamCuts: STREAMS against Go. A pattern — or a set of 1-8 members,
+// some of them its own `regexps:`, some top-level patterns left unselected —
+// from FuzzLongInput's generator, compiled with every stream it can have
+// (find_func, match_func, and match_func with match_prefix on a second entry;
+// a set's find, scan_any, scan_all, match_any and match_all), the input from
+// the same generator pushed whole, one byte at a time and cut at random
+// places, a find stream rebased at every NEED INPUT or never (a match_prefix
+// stream at random ones, below its keep count too), under one of three
+// settings (none, unbounded_buffer, and that with a small max_input_buffer, so
+// pushes take only part of their chunk), with results_per_call and a set's
+// set_switch_window at random, as a standalone module or an
+// embedded one (the input in the host's memory), and in byte mode a third of
+// the cases under byte_mode: true, the patterns naming bytes 0x80-0xFF (Go
+// runs them over the input read as Latin-1). A setting the patterns cannot
+// take is changed to one they can (unbounded_buffer for an unbounded
+// read-past, no max_input_buffer under the bytes the find needs, the largest
+// max_states), so the case is driven rather than skipped. Every drive but the
+// first takes random memory switches as a stub's caller may cause them
+// (streamFuzzOptions: the state block, the input buffer and the notes moved,
+// the caller's buffer overwritten after a push) and arms a find stream's
+// notes from its first byte at random; a quarter of the find drives start at
+// position 0xFFFFFFF0 and rebase when a push would cross 4 GiB. Every answer
+// is checked against Go's regexp over the whole input (in Unicode mode
+// without U+FFFD, so an invalid byte matches nothing). A third of the cases
+// are also built as a component's core module and their stream resources
+// driven through its canonical-ABI adapters over the random cuts, rebased or
+// not, against the same answers.
 func FuzzStreamCuts(f *testing.F) {
 	for _, seed := range []int64{1, 11, 21, 33, 44, 55} {
 		for _, uni := range []bool{false, true} {
@@ -39,129 +57,528 @@ func FuzzStreamCuts(f *testing.F) {
 		}
 	}
 	f.Fuzz(func(t *testing.T, seed int64, uni, set bool) {
-		defer func(v bool) { *unicodeMode = v }(*unicodeMode)
-		*unicodeMode = uni
-		defer func(v bool) { budgetByteMode = v }(budgetByteMode)
-		budgetByteMode = true
-		beginFuzzInput()
-		r := rand.New(rand.NewSource(seed))
-		g := longGen{r: r, uni: uni}
-		n := 1
-		if set {
-			n = 3
+		streamFuzzCase(t, seed, uni, set, false)
+	})
+}
+
+// FuzzStreamLong: FuzzStreamCuts over LONG inputs, 1-32 KB of the generator's
+// inputs end to end, cut into chunks of up to 64 bytes or up to 4 KB, under
+// unbounded_buffer caps of 32 B, 256 B, 8 KiB, and 8 KiB with max_input_buffer
+// 9 KiB: what a short input never reaches — a kept stretch past its cap
+// (the stream's −15, checked to come only from a stream with notes, after
+// more bytes than the cap, and with every result before it right), notes
+// grown over many records, the input buffer moved and grown many times.
+func FuzzStreamLong(f *testing.F) {
+	for _, seed := range []int64{2, 12, 22, 34, 45, 56} {
+		for _, uni := range []bool{false, true} {
+			f.Add(seed, uni, false)
+			f.Add(seed, uni, true)
 		}
-		var pats []string
-		var parsed []*syntax.Regexp
-		for tries := 0; len(pats) < n; tries++ {
-			if tries == 50 {
-				t.Skip()
-			}
-			p := g.alt(2)
-			if len(p) > 60 || slices.Contains(pats, p) { // equal members are a load error
-				continue
-			}
-			if _, err := regexp.Compile(p); err != nil {
-				continue
-			}
-			tree, err := syntax.Parse(p, syntax.Perl)
-			if err != nil {
-				continue
-			}
-			if prog, err := syntax.Compile(tree.Simplify()); err != nil || len(prog.Inst) > maxNFAInsts() {
-				continue
-			}
-			pats = append(pats, p)
-			parsed = append(parsed, tree)
+	}
+	f.Fuzz(func(t *testing.T, seed int64, uni, set bool) {
+		streamFuzzCase(t, seed, uni, set, true)
+	})
+}
+
+// streamFuzzSetting is one `streaming:` value of a fuzz case: limit is its
+// max_input_buffer, ubuf its unbounded_buffer, results its results_per_call,
+// window its set_switch_window and states its max_states (each 0: unset).
+type streamFuzzSetting struct {
+	limit, ubuf, results, window, states int
+}
+
+func (s streamFuzzSetting) yaml() string {
+	var kv []string
+	for _, f := range []struct {
+		key string
+		v   int
+	}{{"unbounded_buffer", s.ubuf}, {"max_input_buffer", s.limit}, {"results_per_call", s.results},
+		{"set_switch_window", s.window}, {"max_states", s.states}} {
+		if f.v > 0 {
+			kv = append(kv, fmt.Sprintf("%s: %d", f.key, f.v))
 		}
-		settings := []string{"true", "{unbounded_buffer: 64KiB}", "{unbounded_buffer: 64KiB, max_input_buffer: 256}"}
-		setting := r.Intn(len(settings))
-		limit := 0
-		if setting == 2 {
-			limit = 256
+	}
+	if len(kv) == 0 {
+		return "true"
+	}
+	return "{" + strings.Join(kv, ", ") + "}"
+}
+
+// streamFuzzShape is one fuzz case's config: its top-level patterns, and
+// for a set the ones it selects (sel; nil: all) and its own regexps.
+type streamFuzzShape struct {
+	uni, byteMode, set, embedded bool
+	top                          []string
+	sel                          []int
+	own                          []string
+	setting                      streamFuzzSetting
+	// core and names: the config built as a component's core module (a
+	// third of the cases), driven through its canonical-ABI adapters by
+	// streamHarness; nil otherwise.
+	core  []byte
+	names map[string]generate.PatternResourceNames
+}
+
+// componentConfig is the config as a component: wasm_format: component, and
+// no output: (a component holds its own memory).
+func (c *streamFuzzShape) componentConfig() string {
+	return "wasm_format: component\n" + strings.Replace(c.config(), "output: merged.wasm\n", "", 1)
+}
+
+// members is the set's members — one pattern's only entry — and their ids:
+// a top-level pattern's index in patterns:, a set's own regexp's after every
+// top-level pattern.
+func (c *streamFuzzShape) members() (ids []uint32, pats []string) {
+	if !c.set {
+		return []uint32{0}, c.top[:1]
+	}
+	sel := c.sel
+	if sel == nil {
+		for i := range c.top {
+			sel = append(sel, i)
 		}
-		yml := streamFuzzConfig(pats, uni, set, settings[setting])
-		res, err := streamCompile(yml)
-		if err != nil {
+	}
+	for _, i := range sel {
+		ids = append(ids, uint32(i)) //nolint:gosec // an index
+		pats = append(pats, c.top[i])
+	}
+	for j, p := range c.own {
+		ids = append(ids, uint32(len(c.top)+j)) //nolint:gosec // an index
+		pats = append(pats, p)
+	}
+	return ids, pats
+}
+
+// config is the case's YAML: a pattern with every stream it can have
+// (find_func and match_func on one entry, match_func with match_prefix on a
+// second), or a set with all five capabilities.
+func (c *streamFuzzShape) config() string {
+	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	var b strings.Builder
+	b.WriteString("import_module: t\n")
+	if c.embedded {
+		b.WriteString("output: merged.wasm\n")
+	}
+	mode := "    unicode: " + fmt.Sprint(c.uni) + "\n"
+	if c.byteMode {
+		mode = "    byte_mode: true\n"
+	}
+	b.WriteString("patterns:\n")
+	for i, p := range c.top {
+		fmt.Fprintf(&b, "  - name: p%d\n    regexp: %s\n%s", i, q(p), mode)
+		if !c.set {
+			fmt.Fprintf(&b, "    find_func: f\n    match_func: m\n    streaming: %s\n", c.setting.yaml())
+			fmt.Fprintf(&b, "  - regexp: %s\n%s    match_func: mp\n    match_prefix: true\n    streaming: true\n", q(p), mode)
+		}
+	}
+	if c.set {
+		b.WriteString("sets:\n  - name: s\n    find: sf\n    scan_any: ssa\n    scan_all: ssl\n    match_any: sma\n    match_all: sml\n")
+		if c.sel == nil {
+			b.WriteString("    patterns: all\n")
+		} else {
+			var names []string
+			for _, i := range c.sel {
+				names = append(names, fmt.Sprintf("p%d", i))
+			}
+			b.WriteString("    patterns: [" + strings.Join(names, ", ") + "]\n")
+		}
+		if len(c.own) > 0 {
+			var rs []string
+			for _, p := range c.own {
+				rs = append(rs, q(p))
+			}
+			b.WriteString("    regexps: [" + strings.Join(rs, ", ") + "]\n")
+		}
+		fmt.Fprintf(&b, "    unicode: %v\n    streaming: %s\n", c.uni, c.setting.yaml())
+	}
+	return b.String()
+}
+
+// streamFuzzText is an input as Go reads it (text) and as the engine does
+// (b), with at mapping an offset of text to one of b: the same bytes, except
+// under byte_mode, where each rune of text up to U+00FF is the one byte it
+// means (text is what Go's regexp, which reads UTF-8, can run).
+type streamFuzzText struct {
+	text string
+	b    []byte
+	at   map[int]uint32
+}
+
+func newStreamFuzzText(text string, byteMode bool) streamFuzzText {
+	if !byteMode {
+		return streamFuzzText{text: text, b: []byte(text)}
+	}
+	t := streamFuzzText{text: text, at: map[int]uint32{}}
+	for i, c := range text {
+		t.at[i] = uint32(len(t.b)) //nolint:gosec // inputs under 4 GiB
+		t.b = append(t.b, byte(c))
+	}
+	t.at[len(text)] = uint32(len(t.b)) //nolint:gosec // inputs under 4 GiB
+	return t
+}
+
+func (t streamFuzzText) pos(i int) uint32 {
+	if t.at == nil {
+		return uint32(i) //nolint:gosec // inputs under 4 GiB
+	}
+	return t.at[i]
+}
+
+// streamFuzzCase is one case of FuzzStreamCuts (long: FuzzStreamLong).
+func streamFuzzCase(t *testing.T, seed int64, uni, set, long bool) {
+	defer func(v bool) { *unicodeMode = v }(*unicodeMode)
+	*unicodeMode = uni
+	defer func(v bool) { budgetByteMode = v }(budgetByteMode)
+	budgetByteMode = true
+	beginFuzzInput()
+	r := rand.New(rand.NewSource(seed))
+	c, g, parsed, res := streamFuzzBuild(t, r, uni, set, long)
+	streamFuzzDriveAll(t, r, c, g, parsed, res, seed, long)
+}
+
+// streamFuzzBuild draws one case's config from r and compiles it, skipping
+// the case (t.Skip) when no config the patterns can take compiles.
+func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFuzzShape, longGen, []*syntax.Regexp, compileResult) {
+	c := &streamFuzzShape{uni: uni, set: set, byteMode: !uni && r.Intn(3) == 0}
+	g := longGen{r: r, uni: uni, byteMode: c.byteMode}
+	// A set: 1-8 members, a third of them with regexps of its own (not under
+	// byte_mode, where a bare regexp naming a high byte would ask for Unicode
+	// mode) and a third selecting a subset of the top-level patterns.
+	n, own, extra := 1, 0, 0
+	if set {
+		n = []int{1, 2, 2, 3, 3, 3, 4, 4, 5, 6, 8}[r.Intn(11)]
+		if !c.byteMode && n > 1 && r.Intn(3) == 0 {
+			own = 1 + r.Intn(n-1)
+		}
+		if r.Intn(3) == 0 {
+			extra = 1 + r.Intn(2)
+		}
+	}
+	var pats []string
+	var parsed []*syntax.Regexp
+	for tries := 0; len(pats) < n+extra; tries++ {
+		if tries == 50+20*(n+extra) {
 			t.Skip()
 		}
-		engine, _ := sharedEngine()
-		mod, err := wasmtime.NewModule(engine, res.Wasm)
+		p := g.alt(2)
+		if len(p) > 60 || slices.Contains(pats, p) { // equal members are a load error
+			continue
+		}
+		if _, err := regexp.Compile(p); err != nil {
+			continue
+		}
+		tree, err := syntax.Parse(p, syntax.Perl)
 		if err != nil {
-			t.Fatalf("module: %v", err)
+			continue
 		}
-		defer mod.Close()
-
-		oracle := make([]*regexp.Regexp, len(pats))
-		whole := make([]*regexp.Regexp, len(pats))
-		for i, p := range pats {
-			if uni {
-				p = noReplacement(t, p)
+		if prog, err := syntax.Compile(tree.Simplify()); err != nil || len(prog.Inst) > maxNFAInsts() {
+			continue
+		}
+		pats = append(pats, p)
+		parsed = append(parsed, tree)
+	}
+	// pats[:n-own] are the selected top-level patterns, pats[n-own:n] the
+	// set's own regexps and pats[n:] top-level patterns it does not select,
+	// placed among the selected ones.
+	c.top = slices.Clone(pats[:n-own])
+	c.own = slices.Clone(pats[n-own : n])
+	if extra > 0 {
+		var sel []int
+		for _, p := range pats[n:] {
+			at := r.Intn(len(c.top) + 1)
+			c.top = slices.Insert(c.top, at, p)
+		}
+		for i, p := range c.top {
+			if slices.Index(pats[:n-own], p) >= 0 {
+				sel = append(sel, i)
 			}
-			oracle[i] = regexp.MustCompile(p)
-			whole[i] = regexp.MustCompile(`\A(?:` + p + `)\z`)
 		}
-		for k := range 4 {
-			i := k % len(pats)
-			in := g.input(parsed[i], g.alphabet(parsed[i]), k%2 == 0)
-			b := []byte(in)
-			cuts := [][][]byte{{b}, streamOnes(b), streamCuts(r, b), streamCuts(r, b)}
-			for c, chunks := range cuts {
-				rebase := c%2 == 1
-				d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, limit: limit, rebase: rebase}
-				fail := func(what string, got, want any) {
-					t.Errorf("%s: seed %d unicode=%v set=%v setting %s rebase=%v\n  patterns %q\n  input    %q\n  chunks   %d\n  got      %v\n  want     %v",
-						what, seed, uni, set, settings[setting], rebase, pats, in, len(chunks), got, want)
-				}
-				if !set {
-					var want [][3]uint32
-					for _, m := range oracle[0].FindAllStringIndex(in, -1) {
-						want = append(want, [3]uint32{0, uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
-					}
-					if got := d.find("f", chunks); fmt.Sprint(got) != fmt.Sprint(want) {
-						fail("find_func", got, want)
-					}
-					var end []uint32
-					if whole[0].MatchString(in) {
-						end = []uint32{uint32(len(in))} //nolint:gosec // short inputs
-					}
-					if got := d.oneShot("m", chunks); fmt.Sprint(got) != fmt.Sprint(end) {
-						fail("match_func", got, end)
-					}
-					continue
-				}
+		c.sel = sel
+	}
+	parsed = parsed[:n]
+	settings := []streamFuzzSetting{{}, {ubuf: 64 << 10}, {ubuf: 64 << 10, limit: 256}}
+	capUbuf := 64 << 10
+	if long {
+		settings = []streamFuzzSetting{{}, {ubuf: 32}, {ubuf: 256}, {ubuf: 8 << 10}, {ubuf: 8 << 10, limit: 9 << 10}}
+		capUbuf = 8 << 10
+	}
+	c.setting = settings[r.Intn(len(settings))]
+	c.setting.results = []int{0, 0, 2, 8, 64}[r.Intn(5)]
+	if set {
+		c.setting.window = []int{0, 0, 1, 64, 4096}[r.Intn(5)]
+	}
+	c.embedded = r.Intn(2) == 0
+	// A setting the patterns cannot take is changed to one they can, so the
+	// case is driven rather than skipped: unbounded_buffer for an unbounded
+	// read-past, no max_input_buffer under the bytes the find needs, the
+	// largest max_states for an automaton over the default.
+	var res compileResult
+	for try := 0; ; try++ {
+		var err error
+		if res, err = streamCompile(c.config()); err == nil {
+			break
+		}
+		msg := err.Error()
+		switch {
+		case try == 3:
+			t.Skip()
+		case strings.Contains(msg, "unbounded number of bytes") && c.setting.ubuf == 0:
+			c.setting.ubuf = capUbuf
+		case strings.Contains(msg, "max_input_buffer") && c.setting.limit > 0:
+			c.setting.limit = 0
+		case strings.Contains(msg, "over max_states") && c.setting.states == 0:
+			c.setting.states = config.MaxStreamStates
+		default:
+			t.Skip()
+		}
+	}
+	// A third of the cases also as a component's core module: a config whose
+	// module compiles must compile as a component too.
+	if r.Intn(3) == 0 {
+		yml := c.componentConfig()
+		j := compileJob{Kind: jobStreamComponent, YAML: yml}
+		var cr compileResult
+		var err error
+		if budgeted() {
+			cr, _, err = runBudgeted(j)
+		} else {
+			cr, err = j.run()
+		}
+		switch {
+		case errors.Is(err, errCompileTooSlow):
+		case err != nil:
+			t.Fatalf("the component of a config whose module compiles: %v\n%s", err, yml)
+		default:
+			cfg, err := loadYAML(yml)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.core, c.names = cr.Wasm, names
+		}
+	}
+	return c, g, parsed, res
+}
+
+// streamFuzzDriveAll drives every stream of a built case over its inputs,
+// each pushed whole, a byte at a time and cut at random, against Go.
+func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGen, parsed []*syntax.Regexp, res compileResult, seed int64, long bool) {
+	uni, set := c.uni, c.set
+	setting := c.setting
+	ids, members := c.members()
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+
+	oracle := make([]*regexp.Regexp, len(members))
+	whole := make([]*regexp.Regexp, len(members))
+	prefix := make([]*regexp.Regexp, len(members))
+	for i, p := range members {
+		if uni {
+			p = noReplacement(t, p)
+		}
+		oracle[i] = regexp.MustCompile(p)
+		whole[i] = regexp.MustCompile(`\A(?:` + p + `)\z`)
+		prefix[i] = regexp.MustCompile(`\A(?:` + p + `)`)
+	}
+	inputs := 4
+	if long {
+		inputs = 2
+	}
+	// compH is the component harness for chunking ci: the random cuts (2 and
+	// 3, without and with rebase) of a case built as a component; a fresh
+	// instance for each, as a resource holds its input.
+	compH := func(ci int) *streamHarness {
+		if c.core == nil || ci < 2 {
+			return nil
+		}
+		store, inst, mem := instantiateCore(t, c.core)
+		return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: c.names}
+	}
+	// compCapped: a component find may stop at the unbounded_buffer cap only
+	// past that many bytes.
+	compCapped := func(capped bool, n int) bool { return capped && setting.ubuf > 0 && n > setting.ubuf }
+	for k := range inputs {
+		var text string
+		if long {
+			text = streamLongInput(g, parsed)
+		} else {
+			i := k % len(parsed)
+			text = g.input(parsed[i], g.alphabet(parsed[i]), k%2 == 0)
+		}
+		in := newStreamFuzzText(text, c.byteMode)
+		b := in.b
+		cuts := [][][]byte{{b}, streamOnes(b), streamCuts(r, b, 40), streamCuts(r, b, 40)}
+		if long {
+			cuts = [][][]byte{{b}, streamCuts(r, b, 64), streamCuts(r, b, 4096), streamCuts(r, b, 64)}
+		}
+		for ci, chunks := range cuts {
+			rebase := ci%2 == 1
+			var opts streamstub.FindOptions
+			if ci > 0 {
+				opts = streamFuzzOptions(r)
+			}
+			opts.Limit = setting.limit
+			d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, opts: opts, ubuf: setting.ubuf, rebase: rebase,
+				embedded: c.embedded, high: r.Intn(4) == 0}
+			shown := text
+			if len(shown) > 400 {
+				shown = shown[:200] + "…" + shown[len(shown)-200:]
+			}
+			fail := func(what string, got, want any) {
+				t.Errorf("%s: seed %d unicode=%v set=%v long=%v\n  config:\n%s  rebase=%v near 4 GiB=%v options %+v\n  input    %q (%d bytes)\n  chunks   %d\n  got      %v\n  want     %v",
+					what, seed, uni, set, long, c.config(), rebase, d.high, opts, shown, len(b), len(chunks), got, want)
+			}
+			if !set {
 				var want [][3]uint32
-				var scan, anchored []uint32
-				for id := range pats {
-					for _, m := range oracle[id].FindAllStringIndex(in, -1) {
-						want = append(want, [3]uint32{uint32(id), uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+				for _, m := range oracle[0].FindAllStringIndex(text, -1) {
+					want = append(want, [3]uint32{0, in.pos(m[0]), in.pos(m[1])})
+				}
+				got, capped := d.find("f", chunks)
+				if !streamFindAgrees(got, want, capped) {
+					fail("find_func", got, want)
+				}
+				var end []uint32
+				if whole[0].MatchString(text) {
+					end = []uint32{uint32(len(b))} //nolint:gosec // inputs under 4 GiB
+				}
+				if got := d.oneShot("m", chunks); fmt.Sprint(got) != fmt.Sprint(end) {
+					fail("match_func", got, end)
+				}
+				pend := int64(-1)
+				if loc := prefix[0].FindStringIndex(text); loc != nil {
+					pend = int64(in.pos(loc[1]))
+				}
+				var rr *rand.Rand
+				if rebase {
+					rr = r
+				}
+				if got := d.prefix("mp", chunks, rr); got != pend {
+					fail("match_func (match_prefix)", got, pend)
+				}
+				if h := compH(ci); h != nil {
+					if got, capped, err := h.findDriveRebase("f", false, chunks, rebase); err != nil && !compCapped(capped, len(b)) {
+						fail("component find_func", err, want)
+					} else if !streamFindAgrees(got, want, capped) {
+						fail("component find_func", got, want)
 					}
-					if oracle[id].MatchString(in) {
-						scan = append(scan, uint32(id)) //nolint:gosec // an id
+					if got, err := h.oneShotDrive("m", "match_func", chunks); err != nil || fmt.Sprint(got) != fmt.Sprint(end) {
+						fail("component match_func", fmt.Sprint(got, err), end)
 					}
-					if whole[id].MatchString(in) {
-						anchored = append(anchored, uint32(id)) //nolint:gosec // an id
+					if got, err := h.prefixDrive("mp", chunks, rr); err != nil || got != pend {
+						fail("component match_func (match_prefix)", fmt.Sprint(got, err), pend)
 					}
 				}
-				if got := sortTriples(d.find("sf", chunks)); fmt.Sprint(got) != fmt.Sprint(sortTriples(want)) {
-					fail("set find", got, sortTriples(want))
+				continue
+			}
+			var want [][3]uint32
+			var scan, anchored []uint32
+			for i, id := range ids {
+				for _, m := range oracle[i].FindAllStringIndex(text, -1) {
+					want = append(want, [3]uint32{id, in.pos(m[0]), in.pos(m[1])})
 				}
-				for _, c := range []struct {
-					fn   string
-					want []uint32
-					any  bool
-				}{{"ssa", scan, true}, {"ssl", scan, false}, {"sma", anchored, true}, {"sml", anchored, false}} {
-					got := d.oneShot(c.fn, chunks)
+				if oracle[i].MatchString(text) {
+					scan = append(scan, id)
+				}
+				if whole[i].MatchString(text) {
+					anchored = append(anchored, id)
+				}
+			}
+			slices.Sort(scan)
+			slices.Sort(anchored)
+			got, capped := d.find("sf", chunks)
+			if !streamFindAgrees(sortTriples(got), sortTriples(want), capped) {
+				fail("set find", sortTriples(got), sortTriples(want))
+			}
+			h := compH(ci)
+			if h != nil {
+				if got, capped, err := h.findDriveRebase("sf", true, chunks, rebase); err != nil && !compCapped(capped, len(b)) {
+					fail("component set find", err, sortTriples(want))
+				} else if !streamFindAgrees(sortTriples(got), sortTriples(want), capped) {
+					fail("component set find", sortTriples(got), sortTriples(want))
+				}
+			}
+			for _, cc := range []struct {
+				fn, field string
+				want      []uint32
+				any       bool
+			}{{"ssa", "scan_any", scan, true}, {"ssl", "scan_all", scan, false}, {"sma", "match_any", anchored, true}, {"sml", "match_all", anchored, false}} {
+				check := func(what string, got []uint32) {
 					slices.Sort(got)
 					switch {
-					case c.any && (len(got) > 1 || (len(got) == 1) != (len(c.want) > 0) || len(got) == 1 && !slices.Contains(c.want, got[0])):
-						fail(c.fn, got, fmt.Sprint("one of ", c.want))
-					case !c.any && fmt.Sprint(got) != fmt.Sprint(c.want):
-						fail(c.fn, got, c.want)
+					case cc.any && (len(got) > 1 || (len(got) == 1) != (len(cc.want) > 0) || len(got) == 1 && !slices.Contains(cc.want, got[0])):
+						fail(what, got, fmt.Sprint("one of ", cc.want))
+					case !cc.any && fmt.Sprint(got) != fmt.Sprint(cc.want):
+						fail(what, got, cc.want)
+					}
+				}
+				check(cc.fn, d.oneShot(cc.fn, chunks))
+				if h != nil {
+					got, err := h.oneShotDrive(cc.fn, cc.field, chunks)
+					if err != nil {
+						fail("component "+cc.fn, err, cc.want)
+					} else {
+						check("component "+cc.fn, got)
 					}
 				}
 			}
 		}
-	})
+	}
+}
+
+// streamFuzzOptions is a random choice of the memory switches a stub's
+// caller may cause, and of notes armed from the first byte (a `find`
+// stream's; a one-shot stream takes MoveState and Overwrite only).
+func streamFuzzOptions(r *rand.Rand) streamstub.FindOptions {
+	bits := r.Intn(32)
+	return streamstub.FindOptions{
+		Options:   streamstub.Options{MoveState: bits&1 != 0, Overwrite: bits&2 != 0},
+		MoveInput: bits&4 != 0,
+		MoveNotes: bits&8 != 0,
+		Armed:     bits&16 != 0,
+	}
+}
+
+// streamLongInput is 1-32 KB of the generator's inputs end to end, each
+// walking one of the patterns (half of them with witnesses).
+func streamLongInput(g longGen, parsed []*syntax.Regexp) string {
+	n := (1 << 10) << g.r.Intn(5)
+	n += g.r.Intn(n)
+	var b strings.Builder
+	for b.Len() < n {
+		re := parsed[g.r.Intn(len(parsed))]
+		b.WriteString(g.input(re, g.alphabet(re), g.r.Intn(2) == 0))
+	}
+	return b.String()
+}
+
+// streamFindAgrees reports whether a find stream's results got are Go's
+// want — or, when the stream stopped at its unbounded_buffer cap (capped),
+// each pattern's results a prefix of its own in want. got and want are in
+// the same order: a pattern's, or a set's by id.
+func streamFindAgrees(got, want [][3]uint32, capped bool) bool {
+	if !capped {
+		return fmt.Sprint(got) == fmt.Sprint(want)
+	}
+	for i := 0; i < len(got); {
+		id := got[i][0]
+		j := i
+		for j < len(got) && got[j][0] == id {
+			j++
+		}
+		k := slices.IndexFunc(want, func(w [3]uint32) bool { return w[0] == id })
+		if k < 0 || k+j-i > len(want) || !slices.Equal(got[i:j], want[k:k+j-i]) {
+			return false
+		}
+		i = j
+	}
+	return true
 }
 
 // streamFuzzConfig is the YAML of one FuzzStreamCuts compile.
@@ -173,6 +590,7 @@ func streamFuzzConfig(pats []string, uni, set bool, setting string) string {
 		fmt.Fprintf(&b, "  - name: p%d\n    regexp: %s\n    unicode: %v\n", i, q(p), uni)
 		if !set {
 			fmt.Fprintf(&b, "    find_func: f\n    match_func: m\n    streaming: %s\n", setting)
+			fmt.Fprintf(&b, "  - regexp: %s\n    unicode: %v\n    match_func: mp\n    match_prefix: true\n    streaming: true\n", q(p), uni)
 		}
 	}
 	if set {
@@ -200,11 +618,12 @@ func streamOnes(b []byte) [][]byte {
 	return out
 }
 
-// streamCuts is b cut at random places, empty chunks included.
-func streamCuts(r *rand.Rand, b []byte) [][]byte {
+// streamCuts is b cut at random places into chunks of up to max bytes,
+// empty chunks included.
+func streamCuts(r *rand.Rand, b []byte, max int) [][]byte {
 	var out [][]byte
 	for at := 0; at < len(b); {
-		n := r.Intn(min(len(b)-at, 40) + 1)
+		n := r.Intn(min(len(b)-at, max) + 1)
 		out = append(out, b[at:at+n])
 		at += n
 	}
@@ -223,19 +642,41 @@ func sortTriples(m [][3]uint32) [][3]uint32 {
 }
 
 // streamFuzzDrive drives one compiled module's streams, each on a fresh
-// instance.
+// instance, with opts (a one-shot stream its Options); ubuf is the entry's
+// unbounded_buffer (0: none). embedded: the module imports the host's memory,
+// which the drive makes and holds the streams' memory in. high: a find
+// stream starts at position 0xFFFFFFF0, and is rebased to its keep count
+// when a push would take a position past 4 GiB.
 type streamFuzzDrive struct {
-	t      *testing.T
-	engine *wasmtime.Engine
-	mod    *wasmtime.Module
-	res    compileResult
-	limit  int
-	rebase bool
+	t        *testing.T
+	engine   *wasmtime.Engine
+	mod      *wasmtime.Module
+	res      compileResult
+	opts     streamstub.FindOptions
+	ubuf     int
+	rebase   bool
+	embedded bool
+	high     bool
 }
 
 func (d *streamFuzzDrive) instance() (*streamFuelModule, func()) {
 	st := wasmtime.NewStore(d.engine)
 	st.SetEpochDeadline(1 << 40)
+	if d.embedded {
+		mt, err := wasmtime.NewMemoryType(1, false, 0, false)
+		if err != nil {
+			d.t.Fatalf("memory type: %v", err)
+		}
+		mem, err := wasmtime.NewMemory(st, mt)
+		if err != nil {
+			d.t.Fatalf("host memory: %v", err)
+		}
+		inst, err := wasmtime.NewInstance(st, d.mod, []wasmtime.AsExtern{mem})
+		if err != nil {
+			d.t.Fatalf("instantiate: %v", err)
+		}
+		return &streamFuelModule{st: st, inst: inst, mem: mem, cur: 64}, st.Close
+	}
 	inst, err := wasmtime.NewInstance(st, d.mod, nil)
 	if err != nil {
 		d.t.Fatalf("instantiate: %v", err)
@@ -244,54 +685,103 @@ func (d *streamFuzzDrive) instance() (*streamFuelModule, func()) {
 }
 
 // find is every result of the find stream fn over chunks, in stream
-// positions from the input's start.
-func (d *streamFuzzDrive) find(fn string, chunks [][]byte) [][3]uint32 {
+// positions from the input's start; capped: the stream stopped at its
+// unbounded_buffer cap (−15), which only a stream with notes may answer,
+// and only after more bytes than the cap. An armed stream with notes that
+// never asks for them fails the test.
+func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, capped bool) {
 	m, done := d.instance()
 	defer done()
-	s, err := streamstub.OpenFind(m, fn, d.res.Streams[fn], m.alloc, streamstub.FindOptions{Limit: d.limit})
+	size := d.res.Streams[fn]
+	s, err := streamstub.OpenFind(m, fn, size, m.alloc, d.opts)
 	if err != nil {
 		d.t.Fatalf("%s open: %v", fn, err)
 	}
-	var got [][3]uint32
 	base, pushed := uint32(0), uint32(0)
-	drain := func() {
+	// pos is the stream position of the next byte pushed, keep the keep
+	// count of the last NEED INPUT (where a rebase is allowed).
+	pos, keep := uint64(0), uint32(0)
+	if d.high {
+		y := uint32(0xFFFFFFF0)
+		if err := s.Rebase(y); err != nil {
+			d.t.Fatalf("%s rebase a new stream to %d: %v", fn, y, err)
+		}
+		base, pos = -y, uint64(y)
+	}
+	stepped := false
+	// stop reports whether err is the unbounded_buffer cap, failing the
+	// test when it is anything else or comes where it cannot.
+	stop := func(what string, err error) bool {
+		var se *streamstub.Error
+		if !errors.As(err, &se) || se.Code != abi.StreamUnboundedBufferCap {
+			d.t.Fatalf("%s %s: %v", fn, what, err)
+		}
+		if size.NotesMax == 0 || d.ubuf == 0 || int(pushed) <= d.ubuf {
+			d.t.Fatalf("%s %s: the unbounded_buffer cap after %d bytes (unbounded_buffer %d, notes %d)", fn, what, pushed, d.ubuf, size.NotesMax)
+		}
+		return true
+	}
+	drain := func() bool {
 		for {
 			o, r, err := s.Step()
+			stepped = true
 			if err != nil {
-				d.t.Fatalf("%s step: %v", fn, err)
+				return stop("step", err)
 			}
 			switch o.Kind {
 			case streamstub.Match:
 				got = append(got, [3]uint32{r.ID, r.Start + base, r.End + base})
 				continue
 			case streamstub.NeedInput:
+				keep = o.Value
 				if d.rebase {
 					if err := s.Rebase(o.Value); err != nil {
 						d.t.Fatalf("%s rebase %d: %v", fn, o.Value, err)
 					}
-					base = pushed - o.Value
+					base, pos = pushed-o.Value, uint64(o.Value)
 				}
 			}
-			return
+			return false
 		}
 	}
 	for _, ch := range chunks {
 		for stalls := 0; ; {
-			n, complete, err := s.Push(ch)
+			// A copy: an Overwrite drive changes the chunk push was given.
+			n, complete, err := s.Push(slices.Clone(ch))
+			var se *streamstub.Error
+			if d.high && errors.As(err, &se) && se.Code == abi.StreamPositionOverflow {
+				if pos+uint64(len(ch)) <= 0xFFFFFFFF {
+					d.t.Fatalf("%s: a push of %d bytes at position %d refused as past 4 GiB", fn, len(ch), pos)
+				}
+				if err := s.Rebase(keep); err != nil {
+					d.t.Fatalf("%s rebase %d after the 4 GiB refusal: %v", fn, keep, err)
+				}
+				base, pos = pushed-keep, uint64(keep)
+				if stalls++; stalls > 2 {
+					d.t.Fatalf("%s: push refused as past 4 GiB after a rebase to %d", fn, keep)
+				}
+				continue
+			}
 			if err != nil {
 				d.t.Fatalf("%s push: %v", fn, err)
 			}
 			if complete {
 				break
 			}
+			if pos+uint64(n) > 0xFFFFFFFF {
+				d.t.Fatalf("%s: a push took %d bytes at position %d, past 4 GiB", fn, n, pos)
+			}
+			pos += uint64(n)
 			if n == 0 && len(ch) > 0 {
 				if stalls++; stalls > 2 {
 					d.t.Fatalf("%s: push takes nothing after a step", fn)
 				}
 			}
 			ch = ch[n:]
-			pushed += uint32(n) //nolint:gosec // short inputs
-			drain()
+			pushed += uint32(n) //nolint:gosec // inputs under 4 GiB
+			if drain() {
+				return got, true
+			}
 			if len(ch) == 0 {
 				break
 			}
@@ -302,15 +792,19 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) [][3]uint32 {
 	}
 	for {
 		o, r, err := s.Step()
+		stepped = true
 		if err != nil {
-			d.t.Fatalf("%s step: %v", fn, err)
+			return got, stop("step after finish", err)
 		}
 		if o.Kind != streamstub.Match {
 			break
 		}
 		got = append(got, [3]uint32{r.ID, r.Start + base, r.End + base})
 	}
-	return got
+	if d.opts.Armed && size.NotesMax > 0 && stepped && s.NotesAsked == 0 {
+		d.t.Errorf("%s: an armed stream with notes never asked for them", fn)
+	}
+	return got, false
 }
 
 // oneShot is every answer of the one-shot stream fn over chunks: a step
@@ -318,7 +812,7 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) [][3]uint32 {
 func (d *streamFuzzDrive) oneShot(fn string, chunks [][]byte) []uint32 {
 	m, done := d.instance()
 	defer done()
-	s, err := streamstub.Open(m, fn, d.res.Streams[fn], m.alloc, streamstub.Options{})
+	s, err := streamstub.Open(m, fn, d.res.Streams[fn], m.alloc, d.opts.Options)
 	if err != nil {
 		d.t.Fatalf("%s open: %v", fn, err)
 	}
@@ -404,6 +898,94 @@ sets:
 	if !slices.Equal(got, want) {
 		t.Errorf("results before the error: %v, want %v", got, want)
 	}
+}
+
+// A set's scan_any stream over SEVERAL existence products walks a push in
+// 4 KiB strides, every product a stride before the next. Three products
+// (max_states 32), one member matching at stride edges, in a later stride,
+// across one, in the short last one, after an earlier product's attempt
+// alive across an edge, or none: pushed whole and in chunks around the
+// stride, the answer is Go's.
+func TestStreamScanAnyStrides(t *testing.T) {
+	regexps := []string{`ab{0,9}c`, `xy{0,9}z`, `pq{0,9}r`}
+	bcfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", ScanAny: "ssa", Regexps: regexps,
+		Streaming: config.StreamingConfig{On: true, MaxStates: 32}}}}
+	rep := &compile.Reporter{}
+	if _, err := compile.CompileModule(bcfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	var report strings.Builder
+	if err := rep.Write(&report, compile.VerboseFull, compile.VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.String(), "existence products (3)") {
+		t.Fatalf("not three products, no strides:\n%s", report.String())
+	}
+	const yml = `import_module: t
+sets:
+  - name: s
+    scan_any: ssa
+    regexps: ['ab{0,9}c', 'xy{0,9}z', 'pq{0,9}r']
+    streaming: {max_states: 32}
+`
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+	d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+	oracle := make([]*regexp.Regexp, len(regexps))
+	for i, p := range regexps {
+		oracle[i] = regexp.MustCompile(p)
+	}
+	const n = 2*4096 + 1000 // a short last stride
+	put := func(in []byte, at int, s string) []byte { copy(in[at:], s); return in }
+	filler := func() []byte { return []byte(strings.Repeat("k", n)) }
+	var inputs [][]byte
+	for _, m := range []string{"abbbc", "xyyyz", "pqqqr"} {
+		for _, at := range []int{0, 4091, 4094, 4096, 8189, 8192, n - 5} {
+			inputs = append(inputs, put(filler(), at, m))
+		}
+	}
+	inputs = append(inputs,
+		filler(),
+		put(filler(), n-5, "pqqqq"), // an attempt alive at the end
+		put(put(filler(), 4090, "abbbbbb"), 8500, "pqr"), // product 0 alive across an edge, then dead
+		put(put(filler(), 4094, "xyy"), 9000, "pqqr"),
+		put(put(filler(), 100, "pqr"), 8300, "abc"), // two members
+	)
+	for _, in := range inputs {
+		var want []uint32
+		for id, re := range oracle {
+			if re.Match(in) {
+				want = append(want, uint32(id)) //nolint:gosec // an id
+			}
+		}
+		for _, size := range []int{n, 4096, 4097, 5000, 100, 1} {
+			var chunks [][]byte
+			for p := 0; p < len(in); p += size {
+				chunks = append(chunks, in[p:min(p+size, len(in))])
+			}
+			got := d.oneShot("ssa", chunks)
+			if len(got) > 1 || (len(got) == 1) != (len(want) > 0) || len(got) == 1 && !slices.Contains(want, got[0]) {
+				t.Fatalf("scan_any in chunks of %d, matches at %v: %v, want one of %v", size, matchSpots(oracle, in), got, want)
+			}
+		}
+	}
+}
+
+// matchSpots is every member's matches over in, for a failure message.
+func matchSpots(oracle []*regexp.Regexp, in []byte) [][]int {
+	var out [][]int
+	for _, re := range oracle {
+		out = append(out, re.FindAllIndex(in, -1)...)
+	}
+	return out
 }
 
 // A match_func stream walks 8 bytes between dead tests and crosses a run that
@@ -573,9 +1155,9 @@ func TestStreamFindLoopSkipChunks(t *testing.T) {
 			want = sortTriples(want)
 			for _, size := range sizes {
 				for _, rebase := range []bool{false, true} {
-					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, limit: limit, rebase: rebase}
-					if got := sortTriples(d.find(fn, fixed(in, size))); fmt.Sprint(got) != fmt.Sprint(want) {
-						t.Fatalf("%s over %q, chunks of %d, rebase %v:\n  got  %v\n  want %v", name, in, size, rebase, got, want)
+					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, opts: streamstub.FindOptions{Limit: limit}, rebase: rebase}
+					if found, _ := d.find(fn, fixed(in, size)); fmt.Sprint(sortTriples(found)) != fmt.Sprint(want) {
+						t.Fatalf("%s over %q, chunks of %d, rebase %v:\n  got  %v\n  want %v", name, in, size, rebase, sortTriples(found), want)
 					}
 				}
 			}
@@ -618,6 +1200,120 @@ func TestStreamFindLoopSkipChunks(t *testing.T) {
 		[][]byte{[]byte("a ERROR " + strings.Repeat("the rest of a long line ", 100) + "\nb\n")})
 }
 
+// The INNER LITERAL skip (compile/stream_innerlit.go): a find stream and a
+// set's scan pair scan for a literal behind a bounded prefix and resume lead
+// bytes before a hit, or lead + len − 1 bytes before the chunk's end. Every
+// chunk size around those edges, notes armed or not, the buffer moved, inputs
+// with the literal at every position, cut, doubled, near a start and a
+// previous match, in both modes: each answer is Go's.
+func TestStreamInnerLiteralChunks(t *testing.T) {
+	type tc struct {
+		pat  string
+		good string
+		bad  []byte // put at each position in turn
+	}
+	cases := []tc{
+		{`[a-zA-Z]{2,8}://[^\s]+`, "see http://a.b and ftp://x, abcdefghij://k, ://, x://y z://", []byte{':', '/', 'h', ' '}},
+		{`(?i)(?:\.)?class\.[a-z]*`, "x.Class.forName y class.z .CLASS. clas.s classclass.", []byte{'.', 'c', 'S'}},
+		{`(a|bc)xyz(d|ef)`, "axyzd bcxyzef xyzd axyz bcxyzd abcxyzefxyzd", []byte{'x', 'a', 'd'}},
+		{`x(?:ab|cd)yz`, "xabyz xcdyz xabyzxcdyz yz xyz", []byte{'x', 'y'}},
+		{`\bfo\b.?bar`, "fo bar fo-bar fobar xfo bar fo  bar", []byte{' ', 'f', 'b'}},
+		{`[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:80`, "10.0.0.1:80 1.2.3.4:8 255.255.255.255:80", []byte{'.', ':', '8'}},
+	}
+	engine, _ := sharedEngine()
+	sizes := []int{1, 2, 3, 5, 7, 15, 16, 17, 33, 64, 256, 1 << 20}
+	fixed := func(b []byte, size int) [][]byte {
+		var out [][]byte
+		for p := 0; p < len(b); p += size {
+			out = append(out, b[p:min(p+size, len(b))])
+		}
+		return out
+	}
+	run := func(name string, pats []string, uni, set bool, inputs [][]byte) {
+		res, err := streamCompile(streamFuzzConfig(pats, uni, set, "true"))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		mod, err := wasmtime.NewModule(engine, res.Wasm)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer mod.Close()
+		oracle := make([]*regexp.Regexp, len(pats))
+		for i, p := range pats {
+			if uni {
+				p = noReplacement(t, p) // an invalid byte matches nothing in Unicode mode
+			}
+			oracle[i] = regexp.MustCompile(p)
+		}
+		for _, in := range inputs {
+			var want [][3]uint32
+			var ids []uint32
+			for id, re := range oracle {
+				ms := re.FindAllIndex(in, -1)
+				for _, m := range ms {
+					want = append(want, [3]uint32{uint32(id), uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+				}
+				if len(ms) > 0 {
+					ids = append(ids, uint32(id)) //nolint:gosec // an id
+				}
+			}
+			want = sortTriples(want)
+			for _, size := range sizes {
+				for k, opts := range []streamstub.FindOptions{{}, {Armed: true, MoveInput: true}} {
+					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, opts: opts, rebase: k == 1}
+					if !set {
+						if found, _ := d.find("f", fixed(in, size)); fmt.Sprint(sortTriples(found)) != fmt.Sprint(want) {
+							t.Fatalf("%s over %q, chunks of %d, options %+v:\n  got  %v\n  want %v", name, in, size, opts, sortTriples(found), want)
+						}
+						continue
+					}
+					got := d.oneShot("ssl", fixed(in, size))
+					slices.Sort(got) // the order of scan_all's ids is not part of the contract
+					if fmt.Sprint(got) != fmt.Sprint(ids) {
+						t.Fatalf("%s scan_all over %q, chunks of %d: %v, want %v", name, in, size, got, ids)
+					}
+					got = d.oneShot("ssa", fixed(in, size))
+					if len(got) > 1 || (len(got) == 1) != (len(ids) > 0) || len(got) == 1 && !slices.Contains(ids, got[0]) {
+						t.Fatalf("%s scan_any over %q, chunks of %d: %v, want one of %v", name, in, size, got, ids)
+					}
+				}
+			}
+		}
+	}
+	mutated := func(c tc) [][]byte {
+		inputs := [][]byte{[]byte(c.good), []byte(c.good + c.good), []byte(strings.Repeat("-", 40) + c.good)}
+		for i := range len(c.good) {
+			for _, b := range c.bad {
+				in := []byte(c.good)
+				in[i] = b
+				inputs = append(inputs, in)
+			}
+		}
+		return inputs
+	}
+	var pats []string
+	var all [][]byte
+	for _, c := range cases {
+		run(c.pat, []string{c.pat}, false, false, mutated(c))
+		pats = append(pats, c.pat)
+		all = append(all, mutated(c)...)
+	}
+	// A set's scan pair: each such member in a product of its own, beside
+	// one with no inner literal.
+	run("a set", append(pats, `q[0-9]+`), false, true, append(all, []byte("q1 http://x"), []byte("q"+strings.Repeat("9", 300))))
+	// Unicode mode: a lead counted in bytes, a hit after a multi-byte
+	// character, a resume inside one.
+	uni := []string{`.é:[a-z]+`, `\pL{1,3}://\S+`}
+	uin := [][]byte{[]byte("aé:x ééé:yy €é:z é:q"), []byte("ж://x αβγ://y ab://z \xff://w"), []byte("€://é:a")}
+	for i := range len(uin[2]) {
+		uin = append(uin, append(append([]byte{}, uin[2][:i]...), append([]byte{0xe2}, uin[2][i:]...)...))
+	}
+	run("Unicode mode", uni[:1], true, false, uin)
+	run("Unicode mode", uni[1:], true, false, uin)
+	run("a Unicode set", uni, true, true, uin)
+}
+
 // A RECORDING loop skip leaves the recorded match's end where the walk would:
 // at the run's last byte. The module needs its input only from there
 // (`_discardable`), so inside a long recording run it needs one byte of what
@@ -656,5 +1352,68 @@ func TestStreamFindRecordSkipKeepsEnd(t *testing.T) {
 			}
 		}
 		done()
+	}
+}
+
+// A streaming set's members that read SEVERAL bytes past a match before it is
+// decided, stepped in one product (compile/stream_lock.go): a longer match
+// that drops the bytes' own matches, matches inside those bytes, a class of
+// multi-byte characters (Unicode mode decides at the next whole character),
+// chunks that end at every byte of them, the results buffer full in between:
+// every result is Go's.
+func TestStreamSetReadPastProducts(t *testing.T) {
+	engine, _ := sharedEngine()
+	for _, c := range []struct {
+		pats     []string
+		uni      bool
+		alphabet string
+	}{
+		{[]string{`abcd|ab`, `bc|c`, `abababab|a|b`, `[a-d]{3}|d`}, false, "abcd"},
+		{[]string{`a(?:bcde)?`, `b(?:cdef|cd)?`, `cde\b|c`}, false, "abcdef "},
+		{[]string{`\p{Cyrillic}+`, `я|яз`, `[а-я]{2}ok|[а-я]`, `[^a-z]я|.`, `(?i)при(?:вет)?`}, true, "яжПривет ok中😀"},
+		{[]string{`\pL{3}|\pL`, `😀ж|😀|ж`, `\p{Han}+`}, true, "aж中文😀 "},
+	} {
+		for _, setting := range []string{"true", "{results_per_call: 1}", "{results_per_call: 7}"} {
+			res, err := streamCompile(streamFuzzConfig(c.pats, c.uni, true, setting))
+			if err != nil {
+				t.Fatalf("%q: %v", c.pats, err)
+			}
+			if n := res.Streams["sf"].InputMin; n != 5 {
+				t.Fatalf("%q: an input buffer of at least %d bytes, 5 where every member is in a product", c.pats, n)
+			}
+			mod, err := wasmtime.NewModule(engine, res.Wasm)
+			if err != nil {
+				t.Fatalf("%q: %v", c.pats, err)
+			}
+			oracle := make([]*regexp.Regexp, len(c.pats))
+			for i, p := range c.pats {
+				if c.uni {
+					p = noReplacement(t, p)
+				}
+				oracle[i] = regexp.MustCompile(p)
+			}
+			r := rand.New(rand.NewSource(1))
+			letters := []rune(c.alphabet)
+			for trial := 0; trial < 150; trial++ {
+				var in []byte
+				for n := r.Intn(24); n > 0; n-- {
+					in = utf8.AppendRune(in, letters[r.Intn(len(letters))])
+				}
+				var want [][3]uint32
+				for id, re := range oracle {
+					for _, m := range re.FindAllIndex(in, -1) {
+						want = append(want, [3]uint32{uint32(id), uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+					}
+				}
+				want = sortTriples(want)
+				for k, chunks := range [][][]byte{{in}, streamOnes(in), streamCuts(r, in, 5), streamCuts(r, in, 3)} {
+					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, opts: streamstub.FindOptions{MoveInput: k == 2}, rebase: k%2 == 1}
+					if found, _ := d.find("sf", chunks); fmt.Sprint(sortTriples(found)) != fmt.Sprint(want) {
+						t.Fatalf("%q %s over %q, chunks %d:\n  got  %v\n  want %v", c.pats, setting, in, k, sortTriples(found), want)
+					}
+				}
+			}
+			mod.Close()
+		}
 	}
 }

@@ -1449,6 +1449,33 @@ func TestValidateHintsAnchorLiteral(t *testing.T) {
 	}
 }
 
+// match_prefix changes what match_func answers: without one it is refused.
+func TestValidateHintsMatchPrefix(t *testing.T) {
+	const want = `pattern "p": match_prefix requires match_func on the same entry`
+	for _, c := range []struct {
+		name    string
+		re      PatternEntry
+		refused bool
+	}{
+		{"no function", PatternEntry{Name: "p", Regexp: "ab", MatchPrefix: true}, true},
+		{"find_func only", PatternEntry{Name: "p", Regexp: "ab", FindFunc: "f", MatchPrefix: true}, true},
+		{"match_func", PatternEntry{Name: "p", Regexp: "ab", MatchFunc: "m", MatchPrefix: true}, false},
+	} {
+		cfg := BuildConfig{Patterns: []PatternEntry{c.re}}
+		err := validateHints(&cfg)
+		switch {
+		case c.refused && (err == nil || err.Error() != want):
+			t.Errorf("%s: got %v, want %q", c.name, err, want)
+		case !c.refused && err != nil:
+			t.Errorf("%s: refused: %v", c.name, err)
+		}
+	}
+	if err := loadYAML(t, "import_module: m\npatterns:\n  - name: p\n    regexp: 'ab'\n    find_func: f\n    match_prefix: true\n"); err == nil ||
+		!strings.Contains(err.Error(), want) {
+		t.Errorf("through LoadConfig: got %v", err)
+	}
+}
+
 // TestSetBatchPatternCount covers SetCursorMaxPatterns' bound without building
 // a slice of 16,777,217 names — see setBatchPatternCount's doc comment.
 func TestSetBatchPatternCount(t *testing.T) {

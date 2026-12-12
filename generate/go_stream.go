@@ -143,10 +143,23 @@ func genGoStream(cfg config.BuildConfig, field, f string, sz *compile.StreamSize
 	return genGoIDStream(cfg, field, f, sz, mc), nil
 }
 
+// goPrefixEdits make the Go match_func stream a match_prefix one.
+var goPrefixEdits = []string{
+	"// {T} is a stream of {F}: the whole input pushed in chunks; its answer — the\n// end of the input, when the whole input matches — from the Step after\n// Finish. Close is mandatory.",
+	"// {T} is a stream of {F} (match_prefix): the input pushed in chunks; its\n// answer — the end of the match that starts at the first byte — from the\n// Step after the Push that decides it, or after Finish. Close is mandatory.",
+	"\theld     uint64\n}", "\theld     uint64\n\tkeep     uint32\n}",
+	"\treturn uint(len(chunk)), false, nil\n}", "\ts.keep = s.out[0]\n\treturn uint(len(chunk)), false, nil\n}",
+	"// Rebase makes the next byte pushed position y.",
+	"// Rebase makes the next byte pushed position y. Under the keep count (the\n// floor) it fails and changes nothing.",
+	"// Step is the answer once it is known, then {STEPDONE}; {STEPNEED} before.",
+	"// Step is the answer once it is known, then {STEPDONE}; {STEPNEED} (Keep\n// set: the last bytes pushed the answer may end in, Rebase's floor) before.",
+	"\treturn {STEP}[uint]{Kind: {STEPNEED}}, nil", "\treturn {STEP}[uint]{Kind: {STEPNEED}, Keep: uint(s.keep)}, nil",
+}
+
 func genGoMatchStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, mc *memCount) string {
 	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{OUTW}", fmt.Sprint((sz.OutBytes+3)/4),
 		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.OutBytes))
-	return r.Replace(`//go:wasmimport {IM} {F}_open
+	return r.Replace(prefixEdit(sz.Prefix, `//go:wasmimport {IM} {F}_open
 //go:noescape
 func ffi_{F}_open(a unsafe.Pointer, aSize int32) int32
 
@@ -246,7 +259,7 @@ func (s *{T}) Close() {
 	s.giveAll()
 }
 
-`)
+`, goPrefixEdits...))
 }
 
 func genGoFindStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, mc *memCount, set bool) string {

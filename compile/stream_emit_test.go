@@ -4,9 +4,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
@@ -596,7 +599,9 @@ func TestStreamFindReport(t *testing.T) {
 		{`secret[0-9]+`, `prefix literal "secret", SIMD scan`},
 		{`[A-Z]{8,}`, "SIMD probe for 26 bytes that leave idleness"},
 		{`(?:x|y)z`, "SIMD probe for 2 bytes that leave idleness, then 3 that keep the attempt"}, // z, and x / y starting a new one
-		{`[a-zA-Z]{2,8}://x`, ""}, // letters: too dense in text
+		{`[a-zA-Z]{2,8}[0-9]`, ""},                                                               // letters: too dense in text
+		{`[a-zA-Z]{2,8}://x`, `inner literal "://x", at most 8 B into a match, SIMD scan`},
+		{`(?i)(?:\.)?class\.`, `case-insensitive inner literal "class.", at most 1 B into a match, SIMD scan`},
 	} {
 		cfg = config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: c.re, Name: "s", FindFunc: "sf", Streaming: on}}}
 		if got := reportOf(t, cfg).Patterns[0].Streams[0].IdleSkip; !strings.HasPrefix(got, c.want) || (c.want == "") != (got == "") {
@@ -725,6 +730,82 @@ func TestStreamPrefix(t *testing.T) {
 		if got := string(streamPrefix(prog)); got != c.want {
 			t.Errorf("%s: %q, want %q", c.re, got, c.want)
 		}
+	}
+}
+
+// The inner literal the idle skip scans for (stream_innerlit.go): a chain
+// every match passes, the most bytes before it bounded; the longest, then the
+// nearest; none of one byte, none at the start, none a match can avoid or
+// reach after a loop.
+func TestStreamInnerLiteral(t *testing.T) {
+	for _, c := range []struct {
+		re, lit, fold string // fold: "x" per folded byte, "." per exact one
+		lead          int32
+		unicode       bool
+	}{
+		{re: `[a-zA-Z]{2,8}://[^\s]+`, lit: "://", fold: "...", lead: 8},
+		{re: `(?i)(?:\.)?class\..*`, lit: "class.", fold: "xxxxx.", lead: 1},
+		{re: `(?i)x?[s]Q`, lit: "sq", fold: "xx", lead: 1},        // byte mode: (?i)[s]'s U+017F is no byte
+		{re: `(a|bc)xyz(d|ef)`, lit: "xyz", fold: "...", lead: 2}, // the longest path before it
+		{re: `ab?cde`, lit: "cde", fold: "...", lead: 2},          // longer than "ab" at the start
+		{re: `x(?:ab|cd)yz`, lit: "yz", fold: "..", lead: 3},
+		{re: `\bfo\b.?bar`, lit: "bar", fold: "...", lead: 3},
+		{re: `\bfoo\b.?bar`}, // a tie: the nearest, foo, at the start
+		{re: `.é`, lit: "\xc3\xa9", fold: "..", lead: 4, unicode: true}, // `.` is 1-4 bytes
+		{re: `.(?:é|è)x`},    // a continuation byte first: none in Unicode mode
+		{re: `abc`},          // a prefix
+		{re: `[a-z]+://`},    // a loop before it
+		{re: `x?(?:ab|cd)`},  // no chain every match passes
+		{re: `xa?b`},         // the chains are one byte
+		{re: `(?:ab)?cd|ef`}, // a match avoids it
+		{re: `(?i)xyz`},      // a folded prefix: none
+	} {
+		opts := CompileOptions{ForceByteMode: !c.unicode, Unicode: c.unicode}
+		rp, err := resolvePattern(c.re, nil, &opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := rp.parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pg, _ := compileProg(tr)
+		l := streamInnerLiteral(pg.prog, c.unicode)
+		if l == nil {
+			if c.lit != "" {
+				t.Errorf("%s: none, want %q", c.re, c.lit)
+			}
+			continue
+		}
+		fold := ""
+		for _, f := range l.fold {
+			fold += map[bool]string{true: "x", false: "."}[f]
+		}
+		if string(l.lit) != c.lit || fold != c.fold || l.lead != c.lead {
+			t.Errorf("%s: %q %s lead %d, want %q %s lead %d", c.re, l.lit, fold, l.lead, c.lit, c.fold, c.lead)
+		}
+	}
+}
+
+// The search for an inner literal stays cheap over a long one, where nearly
+// every instruction is a candidate: 3,200 bytes took 28 s when each candidate
+// rescanned the program until nothing changed, 0.1 s now.
+func TestStreamInnerLiteralLong(t *testing.T) {
+	re, err := syntax.Parse(`[a-z]`+strings.Repeat("abcdefghij", 320), syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := syntax.Compile(re.Simplify())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	l := streamInnerLiteral(p, false)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %v", took)
+	}
+	if l == nil || string(l.lit) != "abcdefghijabcdef" || l.lead != 1 {
+		t.Errorf("%+v, want abcdefghijabcdef, lead 1", l)
 	}
 }
 
@@ -978,6 +1059,7 @@ func TestStreamEmitterShapes(t *testing.T) {
 		{Regexp: many, MatchFunc: "mmany", FindFunc: "fmany", Streaming: on},
 		{Regexp: `<[^>]* e=[^>]*>`, FindFunc: "lpair", Streaming: on},                       // a loop pair probed at once: ' ' and 'e' are common
 		{Regexp: `(?m)^` + strings.Repeat(`[^,\n]*,`, 40), FindFunc: "cols", Streaming: on}, // more loops than maxLoopSkips
+		{Regexp: many + `(?:[^\n]*!)?`, FindFunc: "fmanyu", Streaming: unb},                 // notes over separate tables
 	}
 	sets := []config.SetConfig{
 		{Name: "lines", Find: "slf", Regexps: []string{`(?m)^[^\n]* ERROR [^\n]*`, `(?m)^[^\n]* WARN [^\n]*`, `(?m)^[^\n]*timeout[^\n]*`}, Streaming: on},
@@ -985,6 +1067,8 @@ func TestStreamEmitterShapes(t *testing.T) {
 		{Name: "side", Find: "ssf", Regexps: []string{`--[^\n]*!|--`, `b+`}, Streaming: unb},
 		{Name: "first", Find: "sxf", ScanAny: "sxa", Regexps: []string{`x`, `ab+`, `foo$`}, Streaming: on}, // `foo$`: an action at the end of input only
 		{Name: "many", Find: "smf", ScanAny: "sma", MatchAll: "smm", Regexps: []string{many, many[1:] + "~"}, Streaming: on},
+		// Three existence products under max_states 32: scan_any walks strides.
+		{Name: "prods", ScanAny: "spa", Regexps: []string{`ab{0,9}c`, `xy{0,9}z`, `pq{0,9}r`}, Streaming: config.StreamingConfig{On: true, MaxStates: 32}},
 	}
 	cfg := config.BuildConfig{Patterns: pats, Sets: sets}
 	rep := &Reporter{}
@@ -1004,7 +1088,7 @@ func TestStreamEmitterShapes(t *testing.T) {
 	if err := rep.Write(&report, VerboseFull, VerbosePlain); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"recording states", "only before one of", "product 1: ", "member "} {
+	for _, want := range []string{"recording states", "only before one of", "product 1: ", "member ", "existence products (3)"} {
 		if !strings.Contains(report.String(), want) {
 			t.Errorf("the report lacks %q:\n%s", want, report.String())
 		}
@@ -1030,4 +1114,150 @@ func TestStreamEmitterShapes(t *testing.T) {
 		t.Fatalf("component: %v", err)
 	}
 	validateWASM(t, core)
+}
+
+// walkPrefixTables walks a streaming match_prefix match_func's tables as push
+// and finish do: the end of the match from the input's first byte, or -1.
+func walkPrefixTables(m *streamPrefixEmit, data []byte, in []byte) int {
+	if m.startDead {
+		return -1
+	}
+	row, end, recorded := uint32(m.start), 0, false //nolint:gosec // a row offset
+	for i, c := range in {
+		cls := uint32(data[c])
+		if !m.cm4 {
+			cls *= 4
+		}
+		e := binary.LittleEndian.Uint32(data[uint32(m.transOff-m.cmapOff)+row+cls:]) //nolint:gosec // a table offset
+		if e >= pfNoMatch {
+			if e&pfRec != 0 {
+				end, recorded = i, true
+			}
+			if e&pfReport != 0 {
+				return end
+			}
+			if e&pfNoMatch != 0 {
+				return -1
+			}
+		}
+		row = e & pfRowMask
+	}
+	switch data[256+row/uint32(m.rowBytes)] { //nolint:gosec // a row size
+	case pfEOFHit:
+		return len(in)
+	case pfEOFRecorded:
+		if !recorded {
+			return -2 // the table records no end it answers
+		}
+		return end
+	}
+	return -1
+}
+
+// A streaming match_prefix match_func's tables answer as Go's FindIndex of
+// `\A(?:p)`: decided mid-stream (a report), at the end of the input, or no
+// match — in byte and Unicode mode, over 64 classes (no × 4 in the class
+// map) and for a pattern that cannot match at all.
+func TestStreamPrefixTables(t *testing.T) {
+	many := `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#%&'` // over 64 byte classes
+	cases := []struct {
+		pat     string
+		unicode bool
+		ins     []string
+	}{
+		{`a(?:b*c)?`, false, []string{"", "a", "abbb", "abbc", "abbcx", "abx", "x"}},
+		{`a+`, false, []string{"aab", "aaa", "b"}},
+		{`a|ab`, false, []string{"ab", "abc", "b"}},
+		{`(?:a|aa)*b|a`, false, []string{"aaab", "aaa", "aax", "b"}},
+		{`ab$`, false, []string{"ab", "abc", "a"}},
+		{`x*`, false, []string{"", "y", "xxy"}},
+		{`\bfoo\b`, false, []string{"foo", "foox", "foo bar"}},
+		{`[^\x00-\x{10FFFF}]`, false, []string{"", "a"}},
+		{many, false, []string{many, many + "x", many[:10]}},
+		{`\pL+`, true, []string{"пример x", "x", "1", "ab\xff"}},
+		{`(?:é|e)\w*`, true, []string{"école", "ex", "é!"}},
+	}
+	for _, c := range cases {
+		re := config.PatternEntry{Regexp: c.pat, MatchFunc: "m", MatchPrefix: true, Streaming: config.StreamingConfig{On: true}}
+		m, seg, _, err := buildStreamPrefixEmit(re, sfProgTest(t, c.pat, c.unicode), 64)
+		if err != nil {
+			t.Fatalf("%s: %v", c.pat, err)
+		}
+		if c.pat == many && m.cm4 {
+			t.Errorf("%s: a class map × 4 over %d classes", c.pat, m.auto.nclass())
+		}
+		data := parseDataSegments(seg)[0].data
+		goRe := regexp.MustCompile(`\A(?:` + c.pat + `)`)
+		for _, in := range c.ins {
+			want := -1
+			if loc := goRe.FindStringIndex(in); loc != nil {
+				want = loc[1]
+			}
+			if got := walkPrefixTables(m, data, []byte(in)); got != want {
+				t.Errorf("%s over %q: tables %d, Go %d", c.pat, in, got, want)
+			}
+		}
+	}
+}
+
+// A streaming match_prefix match_func compiles to match_func's four stream
+// exports — standalone, embedded, beside a set and in a component — its
+// StreamSize says Prefix, the report names its automaton, and over
+// max_states it is a compile error naming match_prefix.
+func TestStreamPrefixModule(t *testing.T) {
+	on := config.StreamingConfig{On: true}
+	pats := []config.PatternEntry{
+		{Name: "p", Regexp: `a(?:b*c)?`, MatchFunc: "pm", MatchPrefix: true, Streaming: on},
+		{Name: "q", Regexp: `[^\x00-\x{10FFFF}]`, MatchFunc: "qm", MatchPrefix: true, Streaming: on},
+		{Name: "r", Regexp: `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#%&'`, MatchFunc: "rm", MatchPrefix: true, Streaming: on}, // over 64 classes
+	}
+	for _, sets := range [][]config.SetConfig{nil, {{Name: "s", MatchAny: "s_any", Patterns: config.PatternSelector{All: true}}}} {
+		for _, out := range []string{"", "merged.wasm"} {
+			cfg := config.BuildConfig{Output: out, Patterns: pats, Sets: sets}
+			rep := &Reporter{}
+			w, err := CompileModule(cfg, rep)
+			if err != nil {
+				t.Fatalf("sets %d, output %q: %v", len(sets), out, err)
+			}
+			validateWASM(t, w)
+			for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push"} {
+				if !moduleExports(w, name) {
+					t.Errorf("sets %d, output %q: no export %q", len(sets), out, name)
+				}
+			}
+			var b strings.Builder
+			if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(b.String(), "anchored, prefix (match_prefix)") {
+				t.Errorf("the report lacks the prefix automaton:\n%s", b.String())
+			}
+		}
+	}
+	m, err := SearchSizes(config.BuildConfig{Patterns: pats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := m["pm"].Stream; s == nil || !s.Prefix || !s.OneShot || s.StateBytes != spBlockBytes {
+		t.Errorf("pm: %+v", s)
+	}
+
+	const pat = "regexped:t/matcher"
+	ccfg := config.BuildConfig{WasmFormat: "component", ImportModule: "t", WitPackage: "t", Patterns: pats[:1]}
+	core, _, err := CompileFileComponent(ccfg, pat, nil,
+		map[string]ComponentPatternResource{"pm": streamResourceNamesForTest(pat, "pm", "match_func")}, nil, nil)
+	if err != nil {
+		t.Fatalf("component: %v", err)
+	}
+	validateWASM(t, core)
+
+	big := config.PatternEntry{Regexp: `(?:a|b)*a(?:a|b){10}`, Name: "big", MatchFunc: "m", MatchPrefix: true,
+		Streaming: config.StreamingConfig{On: true, MaxStates: 64}}
+	if _, _, err := Compile([]config.PatternEntry{big}, 0, true); err == nil || !strings.Contains(err.Error(), "match_prefix") {
+		t.Errorf("over max_states: %v", err)
+	}
+	big.Streaming.MaxStates = config.Count(config.MaxStreamStates + 1)
+	if _, _, err := Compile([]config.PatternEntry{big}, 0, true); err == nil || !strings.Contains(err.Error(), "the most a streaming table can number") {
+		t.Errorf("max_states over the table's: %v", err)
+	}
 }

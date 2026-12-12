@@ -164,8 +164,31 @@ impl {T} {
 	if field == "scan_all" || field == "match_all" {
 		foundField, foundInit = "", ""
 	}
+	prefix := field == "match_func" && sz != nil && sz.Prefix
+	if prefix {
+		push = fmt.Sprintf(`Ok(p) => match p {
+                %[1]s::PrefixPush::NeedInput(k) => {
+                    self.keep = k;
+                    false
+                }
+                %[1]s::PrefixPush::Matched(e) => {
+                    if !self.found {
+                        self.found = true;
+                        self.pending.push_back(e as usize);
+                    }
+                    self.complete = true;
+                    true
+                }
+                %[1]s::PrefixPush::Complete => {
+                    self.complete = true;
+                    true
+                }
+            },`, iface)
+		rebase = strings.Replace(rebase, "    /// Err(Error::PositionOverflow) when y does not fit 32 bits.",
+			"    /// Err(Error::PositionOverflow) when y does not fit 32 bits;\n    /// Err(Error::BelowFloor) when y is under the keep count (nothing changed).", 1)
+	}
 	return strings.NewReplacer("{PUSH}", push, "{FINISH}", finish, "{REBASE}", rebase,
-		"{FOUND}\n", foundField, " {FOUNDINIT}", foundInit).Replace(r.Replace(`/// A stream of {F}: the whole input pushed in chunks, its answers one step
+		"{FOUND}\n", foundField, " {FOUNDINIT}", foundInit).Replace(r.Replace(prefixEdit(prefix, `/// A stream of {F}: the whole input pushed in chunks, its answers one step
 /// at a time. The stream lives in the regexp component.
 pub struct {T} {
     inner: {I}::{R},
@@ -223,7 +246,18 @@ impl {T} {
     }
 }
 
-`))
+`, rustComponentPrefixEdits...)))
+}
+
+// rustComponentPrefixEdits make the Rust component stub's match_func stream
+// a match_prefix one.
+var rustComponentPrefixEdits = []string{
+	"/// A stream of {F}: the whole input pushed in chunks, its answers one step\n/// at a time.",
+	"/// A stream of {F} (match_prefix): the input pushed in chunks, its answer —\n/// the end of the match that starts at the first byte — from the push that\n/// decides it, or from finish.",
+	"    complete: bool,\n    finished: bool,\n}", "    complete: bool,\n    finished: bool,\n    keep: u32,\n}",
+	"complete: false, finished: false })", "complete: false, finished: false, keep: 0 })",
+	"    /// NeedInput(0) before.", "    /// NeedInput(keep) before: the last bytes pushed the answer may end in,\n    /// rebase's floor.",
+	"        Ok(Step::NeedInput(0))\n    }\n}", "        Ok(Step::NeedInput(self.keep as usize))\n    }\n}",
 }
 
 // rustComponentStreamErrors are the From arms of the stream error cases, for

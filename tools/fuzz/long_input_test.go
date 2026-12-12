@@ -42,24 +42,45 @@ import (
 	"github.com/qrdl/regexped/internal/searchblock"
 )
 
-// longGen draws patterns and inputs from one seeded source.
+// longGen draws patterns and inputs from one seeded source. byteMode (byte
+// mode only): patterns may name runes 0x80-0xFF, which mean those bytes under
+// `byte_mode: true`, and inputs may hold them.
 type longGen struct {
-	r   *rand.Rand
-	uni bool
+	r        *rand.Rand
+	uni      bool
+	byteMode bool
 }
 
 var (
-	longLits    = []string{"a", "b", "c", "x", "z", " ", `\n`, "@", "=", ",", `\.`, "k", "ey", "ab"}
+	longLits = []string{"a", "b", "c", "x", "z", " ", `\n`, "@", "=", ",", `\.`, "k", "ey", "ab",
+		"://", "abc", "key", `(?i:ab)`, `(?i:key)`}
 	longClasses = []string{`[a-c]`, `[^ ]`, `[^\n]`, `[^,]`, `\w`, `\d`, `\s`, `.`, `[a-z]`, `[^ab]`,
 		`[^a]`, `[ab]`, `[^@]`, `\W`, `[a-z0-9]`, `[^ \n]`}
 	longAsserts = []string{`\b`, `\B`, `^`, `$`, `(?m:^)`, `(?m:$)`}
 
 	// The Unicode leg's additions: multi-byte literals and classes, and the
 	// non-ASCII members of ASCII letters' fold orbits as (?i) literals.
-	longUniLits    = []string{"é", "ж", "日", "ß", "α", `(?i:ſ)`, "(?i:\u212A)", `(?i:k)`, `(?i:s)`, `(?i:ж)`}
+	longUniLits = []string{"é", "ж", "日", "ß", "α", `(?i:ſ)`, "(?i:\u212A)", `(?i:k)`, `(?i:s)`, `(?i:ж)`,
+		"жж", "日本", `(?i:жа)`}
 	longUniClasses = []string{`[а-я]`, `\pL`, `[^ж]`, `[α-ω]`, `\p{Cyrillic}`, `[é-ü]`, `[^a-zа-я]`}
 	longUniAlpha   = []rune("éжЖ日ßſ\u212AkKsSα")
+
+	// The byte_mode leg's additions: runes 0x80-0xFF, which mean bytes.
+	longByteLits    = []string{`\xe9`, `\xc9`, `\xff`, `\x80`, `(?i:\xe9)`, `caf\xe9`}
+	longByteClasses = []string{`[\x80-\xff]`, `[^\x80-\xbf]`, `[\xe0-\xef]`, `[a\xe9]`}
+	longByteAlpha   = []rune{0x80, 0xbf, 0xc9, 0xe0, 0xe9, 0xff}
 )
+
+// top is the highest rune a pattern or an input of g may hold.
+func (g longGen) top() rune {
+	switch {
+	case g.uni:
+		return unicode.MaxRune
+	case g.byteMode:
+		return 0xFF
+	}
+	return 0x7F
+}
 
 func (g longGen) pick(v []string) string { return v[g.r.Intn(len(v))] }
 
@@ -70,10 +91,16 @@ func (g longGen) atom(d int) string {
 		if g.uni && g.r.Intn(3) == 0 {
 			return g.pick(longUniLits)
 		}
+		if g.byteMode && g.r.Intn(3) == 0 {
+			return g.pick(longByteLits)
+		}
 		return g.pick(longLits)
 	case n < 65:
 		if g.uni && g.r.Intn(3) == 0 {
 			return g.pick(longUniClasses)
+		}
+		if g.byteMode && g.r.Intn(3) == 0 {
+			return g.pick(longByteClasses)
 		}
 		return g.pick(longClasses)
 	case n < 72:
@@ -160,9 +187,14 @@ func (g longGen) alphabet(re *syntax.Regexp) []rune {
 			set[c] = true
 		}
 	}
+	if g.byteMode {
+		for _, c := range longByteAlpha {
+			set[c] = true
+		}
+	}
 	var out []rune
 	for c := range set {
-		if !g.uni && c > 0x7F {
+		if c > g.top() {
 			continue
 		}
 		out = append(out, c)
@@ -199,7 +231,7 @@ func (g longGen) classRunes(re *syntax.Regexp, alpha []rune) []rune {
 	var lows []rune
 	for i := 0; i+1 < len(re.Rune); i += 2 {
 		lo := re.Rune[i]
-		if (lo < 0x7F || g.uni) && utf8.ValidRune(lo) && lo != 0 {
+		if (lo < 0x7F || lo <= g.top() && g.top() > 0x7F) && utf8.ValidRune(lo) && lo != 0 {
 			lows = append(lows, lo)
 		}
 	}
@@ -219,11 +251,11 @@ func (g longGen) witness(re *syntax.Regexp, b *strings.Builder, alpha []rune) {
 	case syntax.OpLiteral:
 		for _, r := range re.Rune {
 			if re.Flags&syntax.FoldCase != 0 && g.r.Intn(2) == 0 {
-				if f := unicode.SimpleFold(r); g.uni || f < 0x80 {
+				if f := unicode.SimpleFold(r); f <= g.top() {
 					r = f
 				}
 			}
-			if g.uni || r < 0x80 {
+			if r <= g.top() {
 				b.WriteRune(r)
 			}
 		}

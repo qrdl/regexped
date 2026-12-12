@@ -7,23 +7,22 @@ import (
 )
 
 // PRODUCTS of streaming find automata: a set's `find` members stepped in
-// LOCKSTEP by one automaton. A member qualifies when its read-past is at most
-// 1 — every decision is made by the byte right after the match's end, so the
-// member restarts at the position every other member is at and never re-reads
-// an earlier byte — and it has no pending starts. Members that do not qualify run SIDE BY SIDE, each its own
-// automaton. The qualifying members are grouped greedily, in declaration
-// order, into as many products as fit the entry's max_states.
+// LOCKSTEP by one automaton. A member qualifies when it has a lockstep
+// automaton (stream_lock.go): its read-past is bounded and it has no pending
+// starts. Members that do not qualify run SIDE BY SIDE, each its own
+// automaton, and so does one whose product is over the limits alone. The
+// qualifying members are grouped greedily, in declaration order, into as few
+// products as fit the entry's max_states and streamProductMaxOps.
 //
 // A member's registers are renumbered into the product's: member k's start
 // registers follow member k−1's. A transition EMITS a member's decided match
-// with its member index and the register holding its start (or "here" for an
-// empty match), its end the current position; the member's own restart is
-// folded into the product's next state.
+// with its member index, the register holding its start (or "here" for an
+// empty match), and how many bytes before the current position it ends.
 
 // spAction is a product transition's work: emits first (against the old
 // registers), then copies, then fresh registers.
 type spAction struct {
-	emit   [][2]int32 // (member index in the product, start register or sfFreshReg)
+	emit   [][3]int32 // (member index in the product, start register or sfFreshReg — the end itself —, how many bytes back the end is)
 	copies [][2]int32 // new ← old, dst < src within a member's range
 	fresh  []int32    // registers ← the current position
 }
@@ -32,10 +31,23 @@ func (a spAction) key() string { return fmt.Sprint(a) }
 
 func (a spAction) empty() bool { return len(a.emit) == 0 && len(a.copies) == 0 && len(a.fresh) == 0 }
 
+// streamProductMaxOps limits a product's OPERATIONS (spAction.ops, summed
+// over its distinct actions), beside max_states: each action is a block of code
+// in one function, and members that can begin a match almost anywhere multiply
+// each other's actions with few states to show for it. Unlimited, an 11-member
+// set passed WebAssembly's function size cap, and modules under the cap (5 MB)
+// took wasmtime past 8 GB to compile; at the limit it needs 3.5 GB. A
+// variable for the tests alone.
+var streamProductMaxOps = 65536
+
+// ops is how many operations a's code takes: 4 for each match written, 1 for
+// each register set.
+func (a spAction) ops() int { return 4*len(a.emit) + len(a.copies) + len(a.fresh) }
+
 // streamProduct is a built product of lockstep find members.
 type streamProduct struct {
 	members []int // the members' indices in the set (local)
-	autos   []*streamAuto
+	autos   []*lockAuto
 	offs    []int32 // each member's first register
 	classOf [256]uint8
 	reps    []int
@@ -43,26 +55,12 @@ type streamProduct struct {
 	trans   []int32
 	act     []int32
 	actions []spAction
-	eof     [][][2]int32 // product state → the emits at the end of the input
+	eof     [][][3]int32 // product state → the emits at the end of the input
 	dead    []bool       // product state → no member can report again
 	maxRegs int
 }
 
 func (p *streamProduct) at(state, c int) int { return state*len(p.reps) + int(p.classOf[c]) }
-
-// lockstepOK reports whether d can be stepped in a product.
-func (d *streamAuto) lockstepOK() bool {
-	if d.anchored || d.uE {
-		return false
-	}
-	// Read-past <= 1 also means no match recorded earlier is decided at the
-	// end of the input: every state holding a match is entered by a recording
-	// transition and records again before every byte — of every kind, word,
-	// newline and other — and no assertion holds before all three of those
-	// and not at the end.
-	rp := d.readPast()
-	return rp >= 0 && rp <= 1
-}
 
 // productClasses refines the members' byte classes into the product's.
 func productClasses(classOfs [][256]uint8) (classOf [256]uint8, reps []int) {
@@ -84,52 +82,36 @@ func productClasses(classOfs [][256]uint8) (classOf [256]uint8, reps []int) {
 	return classOf, reps
 }
 
-// memberStep steps one lockstep member from state s on byte c: its next
-// state, and its part of the product's action.
-func memberStep(d *streamAuto, s int, c int, k int32, off int32, a *spAction) int32 {
-	i := d.at(s, c)
-	to := int(d.trans[i])
-	ma := &d.actions[d.act[i]]
-	if to != d.final {
-		for _, cp := range ma.copies {
-			a.copies = append(a.copies, [2]int32{cp[0] + off, cp[1] + off})
-		}
-		if ma.fresh >= 0 {
-			a.fresh = append(a.fresh, ma.fresh+off)
-		}
-		return int32(to)
+// memberStep steps member k, its registers from off, from state s on byte c:
+// its next state, and its part of the product's action.
+func memberStep(l *lockAuto, s, c int, k, off int32, a *spAction) int32 {
+	i := l.at(s, c)
+	ma := &l.act[i]
+	for _, e := range ma.emit {
+		a.emit = append(a.emit, productEmit(k, off, e))
 	}
-	// Decided at this byte: with read-past <= 1 the deciding transition is
-	// the one that records.
-	if !ma.rej {
-		src := ma.rec
-		if src != sfFreshReg {
-			src += off
-		}
-		a.emit = append(a.emit, [2]int32{k, src})
+	for _, cp := range ma.copies {
+		a.copies = append(a.copies, [2]int32{cp[0] + off, cp[1] + off})
 	}
-	if ma.rec == sfFreshReg {
-		// An empty match here: the next attempt starts after this byte.
-		return d.restart[streamKind(c)][0][0]
+	for _, f := range ma.fresh {
+		a.fresh = append(a.fresh, f+off)
 	}
-	// A non-empty match ending here: the next attempt starts here, behind the
-	// guard, and reads this byte.
-	r := int(d.restart[d.states[s].ctx][1][0])
-	j := d.at(r, c)
-	t2 := int(d.trans[j])
-	if t2 == d.final {
-		// Only the guard's rejected empty match: skip to after this byte.
-		return d.restart[streamKind(c)][0][0]
-	}
-	if a2 := &d.actions[d.act[j]]; a2.fresh >= 0 {
-		a.fresh = append(a.fresh, a2.fresh+off)
-	}
-	return int32(t2)
+	return l.trans[i]
 }
 
-// buildStreamProduct builds the product of autos (every one lockstepOK), the
-// set's members members, within limit states; nil when over it.
-func buildStreamProduct(autos []*streamAuto, members []int, limit int) *streamProduct {
+// productEmit is member k's emit e, its registers from off, in the product.
+func productEmit(k, off int32, e [2]int32) [3]int32 {
+	src := e[0]
+	if src != sfFreshReg {
+		src += off
+	}
+	return [3]int32{k, src, e[1]}
+}
+
+// buildStreamProduct builds the product of the set's members members, by
+// their lockstep automata autos, within limit states and streamProductMaxOps
+// operations; nil when over either.
+func buildStreamProduct(autos []*lockAuto, members []int, limit int) *streamProduct {
 	p := &streamProduct{members: members, autos: autos}
 	var regs int32
 	cos := make([][256]uint8, len(autos))
@@ -160,12 +142,13 @@ func buildStreamProduct(autos []*streamAuto, members []int, limit int) *streamPr
 	}
 	start := make([]int32, len(autos))
 	for i, d := range autos {
-		start[i] = d.restart[skBound][0][0]
+		start[i] = d.restart[skBound]
 	}
 	if _, ok := add(start); !ok {
 		return nil
 	}
 	p.actions = []spAction{{}}
+	ops := 0
 	actIdx := map[string]int32{p.actions[0].key(): 0}
 	for si := 0; si < len(p.tuples); si++ {
 		cur := p.tuples[si]
@@ -184,6 +167,9 @@ func buildStreamProduct(autos []*streamAuto, members []int, limit int) *streamPr
 				k := a.key()
 				v, ok := actIdx[k]
 				if !ok {
+					if ops += a.ops(); ops > streamProductMaxOps {
+						return nil
+					}
 					v = int32(len(p.actions))
 					actIdx[k] = v
 					p.actions = append(p.actions, a)
@@ -193,15 +179,10 @@ func buildStreamProduct(autos []*streamAuto, members []int, limit int) *streamPr
 			p.trans = append(p.trans, to)
 			p.act = append(p.act, ai)
 		}
-		var emits [][2]int32
+		var emits [][3]int32
 		for i, d := range autos {
-			e := d.eof[cur[i]]
-			if e.kind == sfEOFHit && !e.rej {
-				src := e.rec
-				if src != sfFreshReg {
-					src += p.offs[i]
-				}
-				emits = append(emits, [2]int32{int32(i), src})
+			for _, e := range d.eof[cur[i]] {
+				emits = append(emits, productEmit(int32(i), p.offs[i], e)) //nolint:gosec // a member index
 			}
 		}
 		p.eof = append(p.eof, emits)
@@ -243,4 +224,48 @@ func partitionGreedy[T any](items []int, build func(group []int) (T, bool)) (gro
 		groups, built = append(groups, cur), append(built, curB)
 	}
 	return groups, built
+}
+
+// minimizeStreamProduct merges p's indistinguishable states: the same action
+// on each class, the same emits at the end, the same deadness, the same live
+// members' registers (the keep count reads them), transitions into the same
+// blocks. A restart tuple — each kind's idle state, which the idle skip finds
+// by its tuple — merges with no other state. State 0 (the start) stays 0; a
+// merged state keeps its first state's tuple.
+func minimizeStreamProduct(p *streamProduct) *streamProduct {
+	n, nc := len(p.tuples), len(p.reps)
+	restart := map[string]string{}
+	for k := int8(0); k < 4; k++ {
+		t := make([]int32, len(p.autos))
+		for i, d := range p.autos {
+			t[i] = d.restart[k]
+		}
+		restart[fmt.Sprint(t)] += fmt.Sprint(k)
+	}
+	label := stateLabels(n, func(s int) string {
+		v := p.tuples[s]
+		var regs []int32
+		for i, d := range p.autos {
+			if !d.dead[v[i]] && d.nregs[v[i]] > 0 {
+				regs = append(regs, p.offs[i])
+			}
+		}
+		return fmt.Sprint(p.dead[s], p.eof[s], regs, restart[fmt.Sprint(v)], p.act[s*nc:(s+1)*nc])
+	})
+	to, num := hopcroftClasses(n, nc, p.trans, label)
+	if num == n {
+		return p
+	}
+	q := *p
+	q.tuples, q.trans, q.act = make([][]int32, num), make([]int32, num*nc), make([]int32, num*nc)
+	q.eof, q.dead = make([][][3]int32, num), make([]bool, num)
+	for s := n - 1; s >= 0; s-- { // the first state of a block written last
+		k := int(to[s])
+		q.tuples[k], q.eof[k], q.dead[k] = p.tuples[s], p.eof[s], p.dead[s]
+		for c := range nc {
+			q.trans[k*nc+c] = to[p.trans[s*nc+c]]
+			q.act[k*nc+c] = p.act[s*nc+c]
+		}
+	}
+	return &q
 }

@@ -551,8 +551,12 @@ type compiledPattern struct {
 
 	// label is the pattern's name, or its source when it has none: who owns
 	// its function bodies, for messages (codeOwners).
-	label        string
-	matchExport  string // empty = not exported
+	label       string
+	matchExport string // empty = not exported
+	// prefixMatch: matchExport is a match_prefix match_func, served by this
+	// pattern's find — of `\A(?:regexp)`, internal — called from 0
+	// (prefixMatchEntry, slotPrefixMatch); matchBody is nil.
+	prefixMatch  bool
 	findExport   string // empty = internal-only (for wrapper use)
 	groupsExport string
 
@@ -912,6 +916,7 @@ const (
 	slotBatchGroups
 	slotFindWrapper       // the exported (ptr, len, from) find wrapper
 	slotGroupsFromWrapper // the exported (ptr, len, out_ptr, from) groups wrapper
+	slotPrefixMatch       // a match_prefix match_func: the find wrapper from 0 (prefixMatch)
 	slotMatchFallback     // a Backtracking matchBody's fallback, right after it
 	slotFindFallback      // a Backtracking findBody's fallback, after it and its twin
 	slotCaptureFallback   // a Backtracking captureBody's fallback, right after it
@@ -1045,6 +1050,9 @@ func (p *compiledPattern) funcLayout() []funcSlot {
 	if p.hasGroupsFromWrapper() {
 		add(slotGroupsFromWrapper)
 	}
+	if p.prefixMatch {
+		add(slotPrefixMatch)
+	}
 	for _, k := range p.streamSlots() {
 		add(k)
 	}
@@ -1146,6 +1154,9 @@ func (p *compiledPattern) batchOffsets() (batchFindOff, batchGroupsOff int) {
 // dispatcher, laid out after all branch functions.
 func (p *compiledPattern) offsets() (matchOff, backwardScanOff, findOff, captureOff, wrapperOff int) {
 	matchOff = p.slotIndex(slotMatch)
+	if p.prefixMatch {
+		matchOff = p.slotIndex(slotPrefixMatch)
+	}
 	backwardScanOff = p.slotIndex(slotLitAnchorBackScan)
 	captureOff = p.slotIndex(slotCapture)
 	wrapperOff = p.slotIndex(slotGroupsWrapper)
@@ -3548,6 +3559,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		slotBatchGroups:           0x04,
 		slotFindWrapper:           0x03,
 		slotGroupsFromWrapper:     byte(groupsFromTypeIdx), // (i32×4)→i32
+		slotPrefixMatch:           0x00,                    // (i32,i32)→i32
 		slotSAFwd:                 0x00,
 		slotSARev:                 0x00,
 		slotSAGlue:                0x01,
@@ -3869,6 +3881,9 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			assertGroupsFromWrapperMode(p, anchoredOnly)
 			cs = appendGroupsFromWrapperCodeEntry(cs, inner, anchoredOnly, p.defGroups, p.numGroups, p.outGroups())
 		}
+		if p.prefixMatch {
+			cs = appendPrefixMatchCodeEntry(cs, base+p.findWrapperOffset(), globals)
+		}
 		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base)
 	}
 	opts.owners.mark(len(cs), "")
@@ -3972,10 +3987,18 @@ func compileAll(patterns []config.PatternEntry, tableBase int64, standalone bool
 		return nil, 0, fmt.Errorf("%w: the table base is %d", ErrTablesOutOfRange, tableBase)
 	}
 	cur := tableBase
-	for _, re := range patterns {
-		p, err := compilePattern(re, cur, forceGroupsEngine, opts)
+	for _, entry := range patterns {
+		re, prefix := prefixMatchEntry(entry)
+		restOpts, alone := prefixRestOpts(re, prefix, false, opts)
+		p, err := compilePattern(re, cur, forceGroupsEngine, restOpts)
 		if err != nil {
 			return nil, 0, patternError(re, err)
+		}
+		if alone {
+			// It has no report entry and no code: its owner mark must not
+			// take the entry its prefix match reports under the same name
+			// (report.go noteCode).
+			p.label = ""
 		}
 		// Batch find/groups export trigger. Sole
 		// trigger for batchFindExport/batchGroupsExport — independent of
@@ -3993,6 +4016,17 @@ func compileAll(patterns []config.PatternEntry, tableBase int64, standalone bool
 		compiled = append(compiled, p)
 		if p.tableEnd > cur {
 			cur = utils.PageAlign(p.tableEnd)
+		}
+		if prefix != nil {
+			// The match_prefix match_func: its own pattern, after this one.
+			q, err := compilePrefixMatch(*prefix, entry, alone, cur, opts)
+			if err != nil {
+				return nil, 0, patternError(entry, err)
+			}
+			compiled = append(compiled, q)
+			if q.tableEnd > cur {
+				cur = utils.PageAlign(q.tableEnd)
+			}
 		}
 	}
 	fillSearchSizes(compiled, opts.searchSizes)

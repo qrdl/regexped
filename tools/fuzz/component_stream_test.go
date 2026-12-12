@@ -3,6 +3,7 @@ package fuzz
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	"regexp"
 	"slices"
 	"sort"
@@ -76,14 +77,38 @@ func (h *streamHarness) b8(addr int32) byte { return h.mem.UnsafeData(h.store)[a
 // findDrive pushes the chunks into a find stream, stepping after each push,
 // and returns its matches as {id, start, end} (id 0 for a pattern's).
 func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]uint32, error) {
+	got, capped, err := h.findDriveRebase(res, set, chunks, false)
+	if capped {
+		return nil, fmt.Errorf("next: error %d", witUnboundedBufferCap)
+	}
+	return got, err
+}
+
+// The error-code cases a stream drive reads (the WIT enum's order).
+const (
+	witStreamFinished     = 3
+	witBelowFloor         = 4
+	witUnboundedBufferCap = 6
+)
+
+// findDriveRebase is findDrive, rebasing at every need-input when rebase is
+// set (the matches are given as input offsets all the same), and stopping
+// with capped when next answers the unbounded_buffer cap.
+func (h *streamHarness) findDriveRebase(res string, set bool, chunks [][]byte, rebase bool) (got [][3]uint32, capped bool, err error) {
 	n := h.names[res]
 	handle := h.call(n.Constructor)
-	var got [][3]uint32
+	// base: the input offset of stream position 0; pushed: the bytes taken.
+	base, pushed := uint32(0), uint32(0)
 	step := func(finished bool) error {
 		for {
 			ret := h.call(n.Next, handle)
 			if h.b8(ret) == 1 {
-				return fmt.Errorf("next: error %d", h.b8(ret+4))
+				code := h.b8(ret + 4)
+				h.post(n.Next, ret)
+				if code == witUnboundedBufferCap {
+					capped = true
+				}
+				return fmt.Errorf("next: error %d", code)
 			}
 			kind := h.b8(ret + 4)
 			ptr, cnt := int32(h.u32(ret+8)), int32(h.u32(ret+12))
@@ -92,18 +117,30 @@ func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]u
 				for i := int32(0); i < cnt; i++ {
 					if set {
 						at := ptr + 12*i
-						got = append(got, [3]uint32{h.u32(at), h.u32(at + 4), h.u32(at + 8)})
+						got = append(got, [3]uint32{h.u32(at), h.u32(at+4) + base, h.u32(at+8) + base})
 					} else {
 						at := ptr + 8*i
-						got = append(got, [3]uint32{0, h.u32(at), h.u32(at + 4)})
+						got = append(got, [3]uint32{0, h.u32(at) + base, h.u32(at+4) + base})
 					}
 				}
 				h.post(n.Next, ret)
 				continue
 			case 1:
+				keep := h.u32(ret + 8)
 				h.post(n.Next, ret)
 				if finished {
 					return fmt.Errorf("need-input after finish")
+				}
+				if keep > pushed {
+					return fmt.Errorf("need-input keeps %d of %d bytes pushed", keep, pushed)
+				}
+				if rebase {
+					r := h.call(n.Rebase, handle, int32(keep)) //nolint:gosec // inputs under 2 GiB
+					if h.b8(r) == 1 {
+						return fmt.Errorf("rebase(%d): error %d", keep, h.b8(r+1))
+					}
+					h.post(n.Rebase, r)
+					base = pushed - keep
 				}
 				return nil
 			}
@@ -117,7 +154,7 @@ func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]u
 			ptr, l := h.lower(rest)
 			ret := h.call(n.Push, handle, ptr, l)
 			if h.b8(ret) == 1 {
-				return nil, fmt.Errorf("push: error %d", h.b8(ret+4))
+				return nil, false, fmt.Errorf("push: error %d", h.b8(ret+4))
 			}
 			complete := h.b8(ret+4) == 1
 			taken := int(h.u32(ret + 8))
@@ -126,36 +163,101 @@ func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]u
 				break
 			}
 			rest = rest[taken:]
+			pushed += uint32(taken) //nolint:gosec // inputs under 4 GiB
 			if err := step(false); err != nil {
-				return nil, err
+				return got, capped, err
 			}
 			if len(rest) == 0 {
 				break
 			}
 			if taken == 0 {
 				if stuck++; stuck > 2 {
-					return nil, fmt.Errorf("no byte taken with %d left", len(rest))
+					return nil, false, fmt.Errorf("no byte taken with %d left", len(rest))
 				}
 			}
 		}
 	}
 	ret := h.call(n.Finish, handle)
 	if h.b8(ret) == 1 {
-		return nil, fmt.Errorf("finish: error %d", h.b8(ret+1))
+		return nil, false, fmt.Errorf("finish: error %d", h.b8(ret+1))
 	}
 	h.post(n.Finish, ret)
 	if err := step(true); err != nil {
-		return nil, err
+		return got, capped, err
 	}
-	// A push after finish: stream-finished (3).
+	// A push after finish: stream-finished.
 	ptr, l := h.lower([]byte("x"))
 	ret = h.call(n.Push, handle, ptr, l)
-	if h.b8(ret) != 1 || h.b8(ret+4) != 3 {
-		return nil, fmt.Errorf("push after finish: %d %d", h.b8(ret), h.b8(ret+4))
+	if h.b8(ret) != 1 || h.b8(ret+4) != witStreamFinished {
+		return nil, false, fmt.Errorf("push after finish: %d %d", h.b8(ret), h.b8(ret+4))
 	}
 	h.post(n.Push, ret)
 	h.call(n.Dtor, handle)
-	return got, nil
+	return got, false, nil
+}
+
+// prefixDrive pushes the chunks into a match_prefix stream and returns its
+// answer as an input offset (-1: none). With r, it rebases at random
+// need-inputs: below the keep count it must answer below-floor, at or above
+// it the answer moves with the origin, which prefixDrive undoes.
+func (h *streamHarness) prefixDrive(res string, chunks [][]byte, r *rand.Rand) (int64, error) {
+	n := h.names[res]
+	handle := h.call(n.Constructor)
+	var got []int64
+	pushed, origin := int64(0), int64(0)
+	for _, ch := range chunks {
+		ptr, l := h.lower(ch)
+		ret := h.call(n.Push, handle, ptr, l)
+		if h.b8(ret) == 1 {
+			return 0, fmt.Errorf("push: error %d", h.b8(ret+4))
+		}
+		kind, v := h.b8(ret+4), h.u32(ret+8)
+		h.post(n.Push, ret)
+		pushed += int64(len(ch))
+		if kind == 1 { // matched
+			got = append(got, int64(v)+origin)
+		}
+		if kind == 2 { // complete
+			break
+		}
+		if kind != 0 || r == nil || r.Intn(2) == 0 {
+			continue
+		}
+		// need-input(keep): rebase's floor.
+		if v > uint32(pushed) { //nolint:gosec // inputs under 4 GiB
+			return 0, fmt.Errorf("keep count %d over the %d bytes pushed", v, pushed)
+		}
+		if v > 0 {
+			rr := h.call(n.Rebase, handle, int32(v-1)) //nolint:gosec // inputs under 2 GiB
+			if h.b8(rr) != 1 || h.b8(rr+1) != witBelowFloor {
+				return 0, fmt.Errorf("rebase(%d) under the keep count %d: %d %d", v-1, v, h.b8(rr), h.b8(rr+1))
+			}
+			h.post(n.Rebase, rr)
+		}
+		y := v + uint32(r.Intn(3))               //nolint:gosec // small
+		rr := h.call(n.Rebase, handle, int32(y)) //nolint:gosec // inputs under 2 GiB
+		if h.b8(rr) == 1 {
+			return 0, fmt.Errorf("rebase(%d) at the keep count %d: error %d", y, v, h.b8(rr+1))
+		}
+		h.post(n.Rebase, rr)
+		origin = pushed - int64(y)
+	}
+	ret := h.call(n.Finish, handle)
+	if h.b8(ret) == 1 {
+		return 0, fmt.Errorf("finish: error %d", h.b8(ret+4))
+	}
+	if h.b8(ret+4) == 1 {
+		got = append(got, int64(h.u32(ret+8))+origin)
+	}
+	h.post(n.Finish, ret)
+	h.call(n.Dtor, handle)
+	switch len(got) {
+	case 0:
+		return -1, nil
+	case 1:
+		return got[0], nil
+	}
+	return 0, fmt.Errorf("%d answers %v", len(got), got)
 }
 
 // oneShotDrive pushes the chunks into a one-shot stream: the ids (or
@@ -381,6 +483,57 @@ func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
 	}
 	h.post(n.Finish, ret)
 	h.call(n.Dtor, handle)
+}
+
+// A one-shot stream's push after finish answers err(stream-finished) — an
+// even module code (−12): the adapter's error test once and-ed st with a
+// boolean, tested st's low bit only, and answered ok with the chunk dropped.
+// Every one-shot shape: match_func, a match_prefix match_func, scan_any,
+// scan_all, match_any, match_all.
+func TestComponentStreamPushAfterFinish(t *testing.T) {
+	cfgYAML := strings.Replace(componentStreamConfig, "sets:\n", `  - name: p
+    regexp: 'foo[0-9]+'
+    match_func: pm
+    match_prefix: true
+    streaming: true
+sets:
+`, 1)
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem := instantiateCore(t, core)
+	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	for _, c := range []struct {
+		fn  string
+		off int32 // the error payload's offset
+	}{{"am", 1}, {"pm", 4}, {"ssa", 4}, {"ssl", 4}, {"sma", 1}, {"sml", 4}} {
+		n, ok := names[c.fn]
+		if !ok {
+			t.Fatalf("%s: no resource", c.fn)
+		}
+		handle := h.call(n.Constructor)
+		ret := h.call(n.Finish, handle)
+		if h.b8(ret) != 0 {
+			t.Fatalf("%s finish: error %d", c.fn, h.b8(ret+4))
+		}
+		h.post(n.Finish, ret)
+		ptr, l := h.lower([]byte("foo1"))
+		ret = h.call(n.Push, handle, ptr, l)
+		if h.b8(ret) != 1 || h.b8(ret+c.off) != 3 {
+			t.Errorf("%s push after finish: %v, want err(stream-finished)", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16])
+		}
+		h.post(n.Push, ret)
+		h.call(n.Dtor, handle)
+	}
 }
 
 // Under max_memory a find stream's push that cannot grow its input buffer

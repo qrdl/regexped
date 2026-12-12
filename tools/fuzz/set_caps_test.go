@@ -5477,6 +5477,11 @@ var splitCases = [][]string{
 	// used to keep on a Backtracking bucket: split out onto the Backtracking
 	// find, since the bucket re-walks its failed walks on every call.
 	{`[a-z]*a[a-z]{9}c[0-9]X`, `foo`},
+	// Members every match of which ends at the input's end: their search is
+	// the backward pass alone (splitMemberSuffix), beside a start-anywhere
+	// member and kept ones — and with `\b` on either side.
+	{`foo[0-9]+`, `[a-z]+\.(?:exe|dll)$`, `a\w*z`, `admin[a-z]*@example\.com$`},
+	{`foo[0-9]+`, `\b[a-z]+\.(?:exe|dll)$`, `a\w*z\b`, `admin[a-z]*@example\.com$`},
 	splitMany(),
 }
 
@@ -5497,6 +5502,8 @@ var splitInputs = []string{
 	"abQ1 cQ12xQ5 aaQ23Q2", "a a aX", "foo aX b", "aax", "aax bx", "aab\nqabz", "q\nqaz b",
 	"aXb aX", "abQ39 xQ38Q1", "abbbbbbbbbbbcqX", "aabababababababcX qY", "abbbbbbbbbbbcabbbbbbbbbbbcX",
 	"xyabcdefghijkac7X foo", "abfooabfooaqwertyuiopac1X", "zzabcdefghijc5X foo zabcdefghijc5X",
+	"run setup.exe", "foo12 ax.dll", "admin@example.com", "adminx@example.com x", "azfoo1 abz.exe",
+	"a.dll", "foo9 adminq@example.com", "x.exe.dll", "foo1foo2 azaz",
 }
 
 // splitDiag compiles pats as a gated set and returns its split member ids.
@@ -5568,7 +5575,7 @@ func TestSetSplitMembersAgainstOracle(t *testing.T) {
 	// Both ways a split set's scan pair is served must be reached: by a union
 	// automaton over every member, and — where none can be built (the `\b`
 	// member) — by the merge wrappers.
-	direct, merged := 0, 0
+	direct, merged, suffix := 0, 0, 0
 	for _, pats := range splitCases {
 		entries := make([]config.PatternEntry, len(pats))
 		names := make([]string, len(pats))
@@ -5583,6 +5590,9 @@ func TestSetSplitMembersAgainstOracle(t *testing.T) {
 			t.Fatal(err)
 		}
 		if d := diags[0]; len(d.SplitMembers) > 0 {
+			if len(d.SplitSuffix) > 0 {
+				suffix++
+			}
 			if d.ScanUnion != nil && d.ScanUnion.Direct {
 				direct++
 			} else {
@@ -5592,6 +5602,9 @@ func TestSetSplitMembersAgainstOracle(t *testing.T) {
 	}
 	if direct == 0 || merged == 0 {
 		t.Errorf("split scan pair served by a union in %d cases and merged in %d: both must be reached", direct, merged)
+	}
+	if suffix == 0 {
+		t.Error("no case split a member onto the suffix search (splitMemberSuffix)")
 	}
 	for _, pats := range splitCases {
 		if len(splitDiag(t, pats)) == 0 {

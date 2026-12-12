@@ -352,13 +352,13 @@ func (s *error_linesStream) Close()              // MANDATORY
 type Step[M any] struct {
 	Kind  StepKind // StepMatch, StepNeedInput, StepDone
 	Match M
-	Keep  uint     // StepNeedInput on a find stream: the keep count
+	Keep  uint     // StepNeedInput on a find stream or a match_prefix one: the keep count
 }
 ```
 
 `Step`'s `Match` is a `StreamSpan{Start, End}` for `find_func`, a `SetMatch`
 for a set's `find`, a `uint` (the input's end, or a member's id) for the
-others. `Push` returns the bytes it took — fewer than the chunk when the input
+others. A `match_func` with [`match_prefix: true`](cli.md#match_prefix--a-match-from-the-first-byte) streams the same way, but its answer — the match's end — comes from the push that decides it, and its NEED INPUT carries a keep count too: rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)). `Push` returns the bytes it took — fewer than the chunk when the input
 buffer is at `max_input_buffer`: step, then push the rest — and `complete` once
 nothing more can be reported. It copies the chunk, so the slice is free when it
 returns. `Close` is mandatory: it gives the stream's buffers back, and with

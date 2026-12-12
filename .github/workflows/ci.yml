@@ -45,14 +45,16 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  # The RE2 suite is two jobs, because one job with every target of
-  # tools/re2test's `make test` no longer fits a job's 6-hour limit: the
-  # whole-input targets here, the stream targets in re2-stream-tests. Both run
+  # The RE2 suite is four jobs, because one job with every target of
+  # tools/re2test's `make test` no longer fits a job's 6-hour limit: whole-input
+  # and stream targets, each split into byte mode and Unicode mode. All four run
   # only on a push to main (a merge), in parallel, after the build job.
-  # KEEP THE TWO LISTS IN STEP WITH THAT `make test` TARGET: a target added
-  # there and to neither job is not run in CI.
+  # stream-custom runs in the byte stream job although its second leg is
+  # Unicode mode (custom-tests-unicode.txt): it is one target, and short.
+  # KEEP THE FOUR LISTS IN STEP WITH THAT `make test` TARGET: a target added
+  # there and to no job is not run in CI.
   re2-tests:
-    name: RE2 test suite
+    name: RE2 test suite, byte mode
     runs-on: ubuntu-latest
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -71,9 +73,6 @@ jobs:
       # progress.
       - name: exhaustive
         run: make exhaustive
-
-      - name: unicode
-        run: make unicode
 
       - name: custom
         run: make custom
@@ -114,11 +113,8 @@ jobs:
       - name: sets-likely
         run: make sets-likely
 
-      - name: sets-unicode
-        run: make sets-unicode
-
-  re2-stream-tests:
-    name: RE2 test suite, streams
+  re2-unicode-tests:
+    name: RE2 test suite, Unicode mode
     runs-on: ubuntu-latest
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -133,18 +129,61 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # One step per stream target, in `make test`'s order.
+      # One step per target, in `make test`'s order, so the run shows its
+      # progress.
+      - name: unicode
+        run: make unicode
+
+      - name: sets-unicode
+        run: make sets-unicode
+
+  re2-stream-tests:
+    name: RE2 test suite, streams, byte mode
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    defaults:
+      run:
+        working-directory: tools/re2test
+    steps:
+
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # One step per target, in `make test`'s order, so the run shows its
+      # progress.
       - name: stream
         run: make stream
-
-      - name: stream-unicode
-        run: make stream-unicode
 
       - name: stream-custom
         run: make stream-custom
 
       - name: setcaps-stream
         run: make setcaps-stream
+
+  re2-stream-unicode-tests:
+    name: RE2 test suite, streams, Unicode mode
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    defaults:
+      run:
+        working-directory: tools/re2test
+    steps:
+
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # One step per target, in `make test`'s order, so the run shows its
+      # progress.
+      - name: stream-unicode
+        run: make stream-unicode
 
       - name: setcaps-unicode-stream
         run: make setcaps-unicode-stream

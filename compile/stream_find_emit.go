@@ -88,9 +88,14 @@ func (c sfCode) key() string { return fmt.Sprint(c) }
 // streamFindEmit is a streaming find_func: its tables, laid out, and what its
 // bodies need.
 type streamFindEmit struct {
-	export   string
-	pend     bool   // a state holds a pending start (Unicode mode)
-	prefix   []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
+	export string
+	pend   bool   // a state holds a pending start (Unicode mode)
+	prefix []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
+	// lead: prefix is an INNER literal (stream_innerlit.go) with at most
+	// lead bytes of a match before it; 0: a prefix. fold: its case-folded
+	// letters, nil for none.
+	lead     int32
+	fold     []bool
 	auto     *streamAuto
 	readPast int
 	limit    config.MemorySize // max_input_buffer
@@ -99,7 +104,23 @@ type streamFindEmit struct {
 	cmapOff  int32
 	infoOff  int32
 	transOff int32
-	start    int32
+	start    int32 // the start state, in the walk's terms (stateOf)
+	// rowR: the state kept as a ROW OFFSET (rowR bytes a row), in the walk,
+	// the state block and every table a body reads; 0: as a state number.
+	// One table at transOff: a row is the state's nc entries (the next row's
+	// offset | the action index << roActShift; a step into an idle state with
+	// no action carries roIdle, so the unrolled walk leaves for the skip),
+	// then its info (infoOff is that column's offset), then, unbounded, its
+	// notes row entry (rowOff); the class map at cmapOff holds class × 4. A
+	// step is then a load, a load, an add and a load, and the walk takes
+	// eight of them a turn. Where the offsets do not fit roRowBits, over 64
+	// classes or with roIdle actions or more, the walk keeps state numbers
+	// over separate tables: the class map, info at infoOff (4 bytes a state),
+	// the entries at transOff (next state | action << 16), the notes rows at
+	// rowOff (u16). Measured (perftest finds, 64 KB chunks): total fuel
+	// −6.3%, email-domain-find 29.9 → 14.9 fuel/byte, url-find +9.3%; WAF
+	// sets with side-by-side members on dense input median −11.5%.
+	rowR int32
 
 	// An UNBOUNDED read-past (unbounded_buffer): the kept bytes' cap, and the
 	// notes (stream_notes.go) — a record of recBytes per byte, one bit per
@@ -178,6 +199,23 @@ const sfbArmed = abi.StreamFindArmed
 
 // sfRowRejected marks a row whose recorded match a guard drops.
 const sfRowRejected = 0x8000
+
+// The row-offset table's entries (streamFindEmit.rowR): the next row's
+// offset in the low roRowBits, the action index above roActShift; roIdle is a
+// step into an idle state with no action.
+const (
+	roRowBits  = 20
+	roActShift = 20
+	roIdle     = 0xFFF
+)
+
+// stateOf is the emitted state s in the walk's terms: its row offset, or s.
+func (f *streamFindEmit) stateOf(s int32) int32 {
+	if f.rowR > 0 {
+		return s * f.rowR
+	}
+	return s
+}
 
 func (f *streamFindEmit) notesBase() uint32 {
 	return uint32(sfbRegs+4*f.auto.maxRegs+7) &^ 7 //nolint:gosec // a small offset
@@ -334,12 +372,25 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		return nil, nil, 0, fmt.Errorf("%s: its streaming find automaton has %d actions, over 65,535; turn streaming off for it", owner, len(f.codes)-1)
 	}
 	f.cmapOff = int32(tableBase) //nolint:gosec // a table address
-	f.infoOff = f.cmapOff + 256
-	f.transOff = f.infoOff + int32(4*n) //nolint:gosec // a state count
-	size := 256 + 4*n + 4*n*nc
+	cols := nc + 1               // the entries, then the info column
 	if unbounded {
-		f.rowOff = f.transOff + int32(4*n*nc) //nolint:gosec // a table size
-		size += 2 * n
+		cols++ // the notes row column
+	}
+	var size int
+	if nc <= 64 && len(f.codes) < roIdle && n*cols*4 <= 1<<roRowBits {
+		f.rowR = int32(cols * 4) //nolint:gosec // ≤ 264
+		f.transOff = f.cmapOff + 256
+		f.infoOff = f.transOff + int32(4*nc) //nolint:gosec // ≤ 256
+		f.rowOff = f.infoOff + 4
+		size = 256 + 4*n*cols
+	} else {
+		f.infoOff = f.cmapOff + 256
+		f.transOff = f.infoOff + int32(4*n) //nolint:gosec // a state count
+		size = 256 + 4*n + 4*n*nc
+		if unbounded {
+			f.rowOff = f.transOff + int32(4*n*nc) //nolint:gosec // a table size
+			size += 2 * n
+		}
 	}
 	if f.skip {
 		f.idleOff = f.cmapOff + int32(size) //nolint:gosec // a table size
@@ -350,21 +401,51 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		size += 512
 	}
 	data := make([]byte, size)
-	copy(data, d.classOf[:])
-	for s, v := range info {
-		binary.LittleEndian.PutUint32(data[256+4*s:], v)
-	}
-	for i, v := range trans {
-		binary.LittleEndian.PutUint32(data[256+4*n+4*i:], v)
-	}
-	if unbounded {
-		at := 256 + 4*n + 4*n*nc
-		for r, st := range d.rows {
-			v := uint16(r + 1) //nolint:gosec // ≤ 2,040 rows
-			if d.states[st].rejected {
-				v |= sfRowRejected
+	rowEntry := func(st int32) uint32 {
+		v := uint32(0)
+		for r, rs := range d.rows {
+			if rs == st {
+				v = uint32(r + 1) //nolint:gosec // ≤ 2,040 rows
+				if d.states[st].rejected {
+					v |= sfRowRejected
+				}
 			}
-			binary.LittleEndian.PutUint16(data[at+2*int(f.perm[st]):], v)
+		}
+		return v
+	}
+	if f.rowR > 0 {
+		for c := 0; c < 256; c++ {
+			data[c] = d.classOf[c] * 4
+		}
+		at := func(s, col int) []byte { return data[256+4*(s*cols+col):] }
+		for i, v := range trans {
+			to, act := v&0xFFFF, v>>16
+			if act == 0 && f.skip && int32(to) < f.nIdle { //nolint:gosec // under 2^16
+				act = roIdle
+			}
+			binary.LittleEndian.PutUint32(at(i/nc, i%nc), to*uint32(f.rowR)|act<<roActShift) //nolint:gosec // checked above
+		}
+		for s, v := range info {
+			binary.LittleEndian.PutUint32(at(s, nc), v)
+		}
+		if unbounded {
+			for _, st := range d.rows {
+				binary.LittleEndian.PutUint32(at(int(f.perm[st]), nc+1), rowEntry(st))
+			}
+		}
+	} else {
+		copy(data, d.classOf[:])
+		for s, v := range info {
+			binary.LittleEndian.PutUint32(data[256+4*s:], v)
+		}
+		for i, v := range trans {
+			binary.LittleEndian.PutUint32(data[256+4*n+4*i:], v)
+		}
+		if unbounded {
+			at := 256 + 4*n + 4*n*nc
+			for _, st := range d.rows {
+				binary.LittleEndian.PutUint16(data[at+2*int(f.perm[st]):], uint16(rowEntry(st))) //nolint:gosec // 16 bits
+			}
 		}
 	}
 	if f.skip {
@@ -381,7 +462,7 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			}
 		}
 	}
-	f.start = f.perm[d.restart[skBound][0][0]]
+	f.start = f.stateOf(f.perm[d.restart[skBound][0][0]])
 	return f, data, int64(f.cmapOff) + int64(size), nil
 }
 
@@ -483,8 +564,15 @@ func (w *wbuf) tLoad8(memIdx int, off int32)  { w.b = appendTableLoad8uAt(w.b, o
 // infoOf pushes info[st] for the state in local st.
 func (f *streamFindEmit) infoOf(w *wbuf, memIdx int, st uint32) {
 	w.get(st)
-	w.i32(2)
-	w.op(0x74) // i32.shl
+	f.info(w, memIdx)
+}
+
+// info replaces the state on the stack with its info.
+func (f *streamFindEmit) info(w *wbuf, memIdx int) {
+	if f.rowR == 0 {
+		w.i32(2)
+		w.op(0x74) // i32.shl
+	}
 	w.tLoad32(memIdx, f.infoOff)
 }
 
@@ -524,9 +612,7 @@ func (f *streamFindEmit) openBody(memIdx int) []byte {
 	w.get(0)
 	w.i32(sfbRebase)
 	w.i32(f.start)
-	w.i32(2)
-	w.op(0x74)
-	w.tLoad32(memIdx, f.infoOff)
+	f.info(w, memIdx)
 	w.i32(sfiDead)
 	w.op(0x71) // i32.and
 	w.i32(13 - 1)
@@ -545,9 +631,7 @@ func (f *streamFindEmit) openBody(memIdx int) []byte {
 // only when a state holds a pending start.
 func (f *streamFindEmit) need(w *wbuf, memIdx int, a, li uint32) {
 	w.aLoad(a, sfbState)
-	w.i32(2)
-	w.op(0x74)
-	w.tLoad32(memIdx, f.infoOff)
+	f.info(w, memIdx)
 	if f.pend {
 		w.tee(li)
 	}
@@ -876,7 +960,7 @@ const (
 func (f *streamFindEmit) skipKind() int {
 	n := 6 + f.baseLocals()
 	switch {
-	case f.prefix != nil && n+6 <= 128:
+	case f.prefix != nil && n+6+f.guardLocals() <= 128:
 		return skipPrefix
 	case f.prefix == nil && f.skip && n+4 <= 128:
 		return skipExit
@@ -884,10 +968,21 @@ func (f *streamFindEmit) skipKind() int {
 	return skipNone
 }
 
+// guardLocals is the inner literal's guard local: 1 with one, else 0.
+func (f *streamFindEmit) guardLocals() uint32 {
+	if f.lead > 0 {
+		return 1
+	}
+	return 0
+}
+
 // idleSkipNote is the report's line for the idle skip.
 func (f *streamFindEmit) idleSkipNote() string {
 	switch f.skipKind() {
 	case skipPrefix:
+		if f.lead > 0 {
+			return (&innerLit{lit: f.prefix, fold: f.fold, lead: f.lead}).note()
+		}
 		return fmt.Sprintf("prefix literal %q, SIMD scan (from %d bytes pushed; fewer: a SIMD probe for its first two bytes)", f.prefix, prefixScanMin)
 	case skipExit:
 		if f.pair {
@@ -919,8 +1014,9 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	}
 	switch kind {
 	case skipPrefix:
-		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, v0: byte(6 + nloc + 4), v1: byte(6 + nloc + 5)} //nolint:gosec // < 128
-		nloc += 4
+		g := f.guardLocals()
+		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, guard: 6 + nloc + 4, v0: byte(6 + nloc + 4 + g), v1: byte(6 + nloc + 5 + g)} //nolint:gosec // < 128
+		nloc += 4 + g
 		nv = 1
 		if f.pair {
 			nv = 2
@@ -1164,24 +1260,44 @@ func (x *sfNext) walk(marked bool, out int) {
 			w.brIf(loop)
 		})
 	}
-	// One byte: its transition and action.
-	w.get(nxSt)
-	w.i32(int32(d.nclass())) //nolint:gosec // at most 256
-	w.op(0x6C)
-	w.get(nxP)
-	w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
-	w.tLoad8(memIdx, f.cmapOff)
-	w.op(0x6A)
-	w.i32(2)
-	w.op(0x74)
-	w.tLoad32(memIdx, f.transOff)
-	w.tee(nxE)
-	w.i32(0xFFFF)
-	w.op(0x71)
-	w.set(nxSt)
-	w.get(nxE)
-	w.i32(16)
-	w.op(0x76)
+	if f.rowR > 0 {
+		if !marked {
+			x.unrolled(loop, disp)
+		}
+		// One byte: its entry, the state a row offset.
+		w.get(nxSt)
+		w.get(nxP)
+		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+		w.tLoad8(memIdx, f.cmapOff)
+		w.op(0x6A)
+		w.tLoad32(memIdx, f.transOff)
+		w.tee(nxE)
+		w.i32(1<<roRowBits - 1)
+		w.op(0x71)
+		w.set(nxSt)
+		w.get(nxE)
+		w.i32(roActShift)
+		w.op(0x76)
+	} else {
+		// One byte: its transition and action.
+		w.get(nxSt)
+		w.i32(int32(d.nclass())) //nolint:gosec // at most 256
+		w.op(0x6C)
+		w.get(nxP)
+		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+		w.tLoad8(memIdx, f.cmapOff)
+		w.op(0x6A)
+		w.i32(2)
+		w.op(0x74)
+		w.tLoad32(memIdx, f.transOff)
+		w.tee(nxE)
+		w.i32(0xFFFF)
+		w.op(0x71)
+		w.set(nxSt)
+		w.get(nxE)
+		w.i32(16)
+		w.op(0x76)
+	}
 	w.tee(nxAct)
 	w.op(0x45)
 	w.brIf(adv)
@@ -1198,7 +1314,11 @@ func (x *sfNext) walk(marked bool, out int) {
 	for k := 0; k < n; k++ {
 		w.b = utils.AppendULEB128(w.b, w.depth(blocks[k]))
 	}
-	w.b = utils.AppendULEB128(w.b, w.depth(blocks[0]))
+	if f.rowR > 0 {
+		w.b = utils.AppendULEB128(w.b, w.depth(adv)) // roIdle: a step with no action
+	} else {
+		w.b = utils.AppendULEB128(w.b, w.depth(blocks[0]))
+	}
 	w.end()    // block 0
 	w.op(0x00) // unreachable: action 0 never dispatches
 	for k := 1; k < n; k++ {
@@ -1388,7 +1508,7 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 			w.op(0x6A)
 		}
 		w.set(nxRP)
-		w.i32(c.rs)
+		w.i32(x.f.stateOf(c.rs))
 		w.set(nxRS)
 		if marked {
 			switch {
@@ -1455,6 +1575,10 @@ func (w *wbuf) tLoad16(memIdx int, off int32) {
 // bits (0: not a row), sfRowRejected.
 func (x *sfNext) rowOf(st uint32) {
 	x.w.get(st)
+	if x.f.rowR > 0 {
+		x.w.tLoad32(x.memIdx, x.f.rowOff) // the row's notes column
+		return
+	}
 	x.w.i32(1)
 	x.w.op(0x74)
 	x.w.tLoad16(x.memIdx, x.f.rowOff)
@@ -1950,18 +2074,25 @@ func (x *sfNext) noteTail() {
 		w.end()
 		// The next state: the transition on the byte at lt.
 		w.get(nxSt)
-		w.i32(int32(d.nclass())) //nolint:gosec // at most 256
-		w.op(0x6C)
+		if f.rowR == 0 {
+			w.i32(int32(d.nclass())) //nolint:gosec // at most 256
+			w.op(0x6C)
+		}
 		w.get(x.lt)
 		w.get(nxBias)
 		w.op(0x6B)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(x.memIdx, f.cmapOff)
 		w.op(0x6A)
-		w.i32(2)
-		w.op(0x74)
-		w.tLoad32(x.memIdx, f.transOff)
-		w.i32(0xFFFF)
+		if f.rowR > 0 {
+			w.tLoad32(x.memIdx, f.transOff)
+			w.i32(1<<roRowBits - 1)
+		} else {
+			w.i32(2)
+			w.op(0x74)
+			w.tLoad32(x.memIdx, f.transOff)
+			w.i32(0xFFFF)
+		}
 		w.op(0x71)
 		w.set(x.lrow)
 		w.get(x.lt)
@@ -2120,4 +2251,74 @@ func (x *sfNext) keptCapCheck(out int) {
 	x.fatal(abi.StreamUnboundedBufferCap, out)
 	w.end()
 	w.end()
+}
+
+// unrolled is the plain walk's eight steps a turn, the state a row offset,
+// while eight bytes are left: a step with an action, or into an idle state
+// (roIdle), leaves to the dispatch at its byte with its action and row; at
+// the end of what was pushed it goes back to the walk's top, which tests it;
+// with fewer than eight bytes left, on to the one-byte step.
+func (x *sfNext) unrolled(top, disp int) {
+	f, w, memIdx := x.f, x.w, x.memIdx
+	brk := w.block()
+	hdl := w.block()
+	es := make([]int, 8)
+	for k := 7; k >= 0; k-- {
+		es[k] = w.block()
+	}
+	turn := w.loop()
+	w.get(nxPE)
+	w.get(nxP)
+	w.op(0x6B)
+	w.i32(8)
+	w.op(0x49) // lt_u
+	w.ifThen()
+	w.get(nxP)
+	w.get(nxPE)
+	w.op(0x46)
+	w.brIf(top)
+	w.br(brk)
+	w.end()
+	for k := 0; k < 8; k++ {
+		w.get(nxSt)
+		w.get(nxP)
+		w.op(0x2D, 0x00, byte(k)) // i32.load8_u offset k (memory 0)
+		w.tLoad8(memIdx, f.cmapOff)
+		w.op(0x6A)
+		w.tLoad32(memIdx, f.transOff)
+		w.tee(nxSt)
+		w.i32(1 << roActShift)
+		w.op(0x4F) // ge_u: an action, or roIdle
+		w.brIf(es[k])
+	}
+	w.get(nxP)
+	w.i32(8)
+	w.op(0x6A)
+	w.set(nxP)
+	w.br(turn)
+	w.end() // turn
+	for k := 0; k < 8; k++ {
+		w.end() // es[k]: the step at p + k
+		if k > 0 {
+			w.get(nxP)
+			w.i32(int32(k)) //nolint:gosec // < 8
+			w.op(0x6A)
+			w.set(nxP)
+		}
+		if k < 7 {
+			w.br(hdl)
+		}
+	}
+	w.end() // hdl
+	w.get(nxSt)
+	w.tee(nxE)
+	w.i32(roActShift)
+	w.op(0x76)
+	w.set(nxAct)
+	w.get(nxE)
+	w.i32(1<<roRowBits - 1)
+	w.op(0x71)
+	w.set(nxSt)
+	w.br(disp)
+	w.end() // brk
 }
