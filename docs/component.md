@@ -50,23 +50,74 @@ never shrinking (`memory.grow` is one-way). Under `max_memory` the copy counts
 against the component's cap, and an input that does not fit traps the
 allocator.
 
-**Avoiding the copy** takes a module merged into the app's CORE module before
-the app becomes a component, which needs a toolchain that emits a core module
-first (C `--target=wasm32-wasip1`, Rust `wasm32-wasip1`):
+### Avoiding the copy
+
+Merge the regexp code into the app's CORE module BEFORE the app becomes a
+component. The result is still one component, but the regexp code reads the
+app's memory directly and nothing is copied. The config is a MODULE one — no
+`wasm_format:`, and an `output:` — and the app's source does not change: the
+module stub has the same API.
+
+Rust `wasm32-wasip2` links through `wasm-component-ld`, which wraps the app into
+a component as its last step. `--skip-wit-component` makes it stop at the core
+module:
 
 ```sh
-regexped merge --config=regexped.yaml --main=app-core.wasm regexps.wasm   # wasm_format: module, `output:` set
-wasm-tools component new merged.wasm --adapt wasi_snapshot_preview1=<adapter>.wasm -o app.wasm
+regexped compile  --config=regexped.yaml          # a core module
+regexped generate --config=regexped.yaml          # stubs.rs
+cargo rustc --target wasm32-wasip2 --release -- -C link-arg=--skip-wit-component
+regexped merge --config=regexped.yaml --main=target/wasm32-wasip2/release/app.wasm regexps.wasm
+wasm-tools component new merged.wasm -o app.wasm  # merged.wasm: the `output:` from your config
 ```
 
-The result is one component with two memories, and the regexp code reads the
-app's memory directly; `examples/wasmtime/c/url-parts` gives the same output
-built this way as its core module does. A toolchain that produces the component
-in one step — Rust `wasm32-wasip2`, C `--target=wasm32-wasip2`, componentize-go,
-the FastEdge JS SDK — has no core module to merge into, so with it the copy is
-the price of using regexped at all. See
-[Why the wasip1 target needs two extra commands](#why-the-wasip1-target-needs-two-extra-commands)
-for the adapter.
+`examples/wasmtime/rust/secrets` 🧩 builds the same `main.rs` both ways:
+`make run` composes two components, `make merged-run` takes this route.
+
+| Your toolchain | How to stop at the core module | `component new` needs |
+|---|---|---|
+| Rust `wasm32-wasip2` | `-C link-arg=--skip-wit-component` | nothing more |
+| C `--target=wasm32-wasip2` | `-Wl,--skip-wit-component` | `--adapt` if your code calls `wasi_snapshot_preview1` itself |
+| C `--target=wasm32-wasip1`, Rust `wasm32-wasip1` | it already does | `--adapt` |
+| the FastEdge JS SDK | it has no option to | — the copy stays |
+| componentize-go | not tried; `build` goes straight to a component | — |
+
+`--adapt wasi_snapshot_preview1=<adapter>.wasm` is the adapter described under
+[Why the wasip1 target needs two extra commands](#why-the-wasip1-target-needs-two-extra-commands).
+
+What it saves, measured with wasmtime 49 on one machine:
+
+| | Composed | Merged |
+|---|---|---|
+| `match_func`, 28-byte input | 125 ns per call | 43 ns per call |
+| `find_func`, 64 KB, no match | 0.6 ns per byte | 0.04 ns per byte |
+| `find_func`, 64 KB, a match every 10 bytes | 545-567 ns per match | 12 ns per match |
+| Peak process memory, one 64 MB input | 152 MB | 85 MB |
+
+**Two memories in one module.** The merged module has the app's memory and the
+regexp module's own, which holds its tables; each further regexp module adds
+one. `wasmtime run` accepts that, but wasmtime's pooling allocator, which
+`wasmtime serve` uses, allows ONE memory per module by default and refuses to
+load the component ("defined memories count of 2 exceeds the per-instance limit
+of 1"). Where you control the runtime, raise the limit to the number of
+memories:
+
+```sh
+wasmtime serve -Scli -O pooling-max-memories-per-module=2 app.wasm
+```
+
+An embedding sets the same limit with
+`PoolingAllocationConfig::max_memories_per_module`. Where you do not control the
+runtime — FastEdge's local runner, `fastedge-run`, keeps the default limit —
+fold the memories into one before `component new`, with Binaryen's `wasm-opt`:
+
+```sh
+wasm-opt --all-features --multi-memory-lowering merged.wasm -o one.wasm
+```
+
+Folding has a price: calls and scans get somewhat slower (still several times
+faster than composed), the regexp tables move whenever the app's memory grows,
+and a `max_memory` in the config then caps the app's memory and the regexp
+module's TOGETHER.
 
 ## What you get
 
@@ -344,7 +395,8 @@ which is what a directory building the guest twice needs.
 **Composing is not merging.** `wasm-merge` produces ONE module whose regexp code
 reads the host's memory directly. `wac plug` produces a component holding two
 instances with two memories, and every call crosses the canonical ABI and copies
-its input. Same command, different cost model — see [Costs](#costs).
+its input. Same command, different cost model — see [Costs](#costs), and
+[Avoiding the copy](#avoiding-the-copy) for a component without it.
 
 **Several regexp components in one call** works, and needs a distinct name per
 component, as the module format needs a distinct `import_module` per module.

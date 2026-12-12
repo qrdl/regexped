@@ -155,8 +155,16 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 	}
 	ss := &streamSet{}
 	if sc.Find != "" {
-		autos := make([]*streamAuto, len(members))
 		var lock []int
+		locks := make([]*lockAuto, len(members))
+		product := func(g []int) (*streamProduct, bool) {
+			as := make([]*lockAuto, len(g))
+			for k, i := range g {
+				as[k] = locks[i]
+			}
+			p := buildStreamProduct(as, g, limit)
+			return p, p != nil
+		}
 		for i := range members {
 			d, err := buildStreamFind(progs[i], limit, false)
 			if err != nil {
@@ -165,22 +173,19 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			if _, err := checkReadPast(d, owner, labels[i], sc.Streaming); err != nil {
 				return nil, err
 			}
-			autos[i] = d
-			if d.lockstepOK() {
+			locks[i] = d.lockstep(limit)
+			fits := locks[i] != nil
+			if fits {
+				_, fits = product([]int{i})
+			}
+			if fits {
 				lock = append(lock, i)
 			} else {
 				ss.findSide = append(ss.findSide, d)
 				ss.sideIdx = append(ss.sideIdx, i)
 			}
 		}
-		_, ss.findProducts = partitionGreedy(lock, func(g []int) (*streamProduct, bool) {
-			as := make([]*streamAuto, len(g))
-			for k, i := range g {
-				as[k] = autos[i]
-			}
-			p := buildStreamProduct(as, g, limit)
-			return p, p != nil
-		})
+		_, ss.findProducts = partitionGreedy(lock, product)
 		for i, p := range ss.findProducts {
 			ss.findProducts[i] = minimizeStreamProduct(p)
 		}

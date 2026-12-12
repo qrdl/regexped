@@ -168,11 +168,12 @@ func (r *spRun) run() {
 		i := p.at(r.st, int(r.in[r.pos]))
 		a := &p.actions[p.act[i]]
 		for _, e := range a.emit {
-			s := r.pos
+			end := r.pos - int(e[2])
+			s := end
 			if e[1] != sfFreshReg {
 				s = r.regs[e[1]]
 			}
-			r.out = append(r.out, [3]int{p.members[e[0]], s, r.pos})
+			r.out = append(r.out, [3]int{p.members[e[0]], s, end})
 		}
 		for _, cp := range a.copies {
 			r.regs[cp[0]] = r.regs[cp[1]]
@@ -185,11 +186,12 @@ func (r *spRun) run() {
 	}
 	if r.eof && !r.dead {
 		for _, e := range p.eof[r.st] {
-			s := r.pos
+			end := r.pos - int(e[2])
+			s := end
 			if e[1] != sfFreshReg {
 				s = r.regs[e[1]]
 			}
-			r.out = append(r.out, [3]int{p.members[e[0]], s, r.pos})
+			r.out = append(r.out, [3]int{p.members[e[0]], s, end})
 		}
 		r.dead = true
 	}

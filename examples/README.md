@@ -122,6 +122,11 @@ module-format version by the module name and one comment: switching
 component stub types; see [../docs/component.md](../docs/component.md) for what
 each `stub_type` does under `component`.
 
+`secrets` also builds the same app WITHOUT the copy of the input that composing
+costs: `make merged-run` merges a regexp module into the app's core module and
+turns the result into one component. See
+[../docs/component.md](../docs/component.md#avoiding-the-copy).
+
 `fastedge/ua-parser` 🧩 consumes a component from **Go**, with no regexped
 stub: componentize-go generates Go bindings from the `.wit` regexped writes,
 and the app calls them directly, with WIT's types — a `witTypes.Result` per

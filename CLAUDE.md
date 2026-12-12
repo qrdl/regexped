@@ -369,7 +369,22 @@ regexped/
 │   │                          #   stream_prune.go: dominance pruning (AKIA[0-9A-Z]{16} 2,475 → 28 states);
 │   │                          #   stream_readpast.go: bytes read past a match end, bounded or unbounded;
 │   │                          #   stream_notes.go: the notes rows that keep an unbounded one linear;
-│   │                          #   stream_product.go: a set find's read-past ≤ 1 members in lockstep;
+│   │                          #   stream_lock.go: a set find member with a BOUNDED read-past as a
+│   │                          #   lockstep automaton: while a recorded match waits for its decision the
+│   │                          #   state also carries the search restarted at the recorded end (a list of
+│   │                          #   LAYERS; a longer match drops the later ones), so nothing is re-read and
+│   │                          #   an emit's end is the position less a constant. Not for an unbounded
+│   │                          #   read-past or pending starts (uE). A search that records on every next
+│   │                          #   byte gets no second layer (recordsAgain), so a read-past ≤ 1 member
+│   │                          #   keeps one. In Unicode mode nearly every member ending in a multi-byte
+│   │                          #   class reads 4 past: homoglyph −27% to −34% fuel, script-detect
+│   │                          #   `scripts` −16% to −28%; 30 WAF sets −4% to −14% in total, 5 of them
+│   │                          #   slower at 4 KiB chunks (worst +24% on one input: a folded member's own
+│   │                          #   skips go), modules +9%;
+│   │                          #   stream_product.go: those automata stepped together by one, within
+│   │                          #   max_states AND streamProductMaxOps = 65,536 operations of code (4 per match
+│   │                          #   written, 1 per register set): unlimited, 11 patterns passed the function
+│   │                          #   size cap and 5 MB modules took wasmtime past 8 GB (real sets ≤ 17,942);
 │   │                          #   stream_exist.go: the scan pair's existence automata; stream_anchored.go:
 │   │                          #   match_any/match_all; stream_entry.go: an entry's automata and the
 │   │                          #   streaming compile errors. stream_oracle.go is the interpreter,
@@ -394,7 +409,7 @@ regexped/
 │   │                          #   or a quiet step into an idle state (taken, then the skip). A naive
 │   │                          #   turn, one test per 8 bytes, walked idle stretches: +9% to +72%.
 │   │                          #   csv match_any/match_all 25.0 → 15.4 fuel/byte, log scans −16%
-│   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (members read-past ≤ 1) and
+│   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (bounded read-past) and
 │   │                          #   SIDE-BY-SIDE members (the pattern find emitter in set mode,
 │   │                          #   sfSetMode: 12-byte {id, start, end} results, its walk stopped at a
 │   │                          #   window limit stored after its block, its notes one COLUMN of the
@@ -2298,12 +2313,15 @@ Implements Laurikari's tagged DFA algorithm — a direct alternative to PikeVM o
 
 ## Dependencies
 
-- **Go 1.26+** — a CORRECTNESS floor, not a convenience one. Every engine takes its
+- **Go 1.27+** — Go's Unicode version is the compiler's: 1.27 carries Unicode 17 (1.26: 15),
+  so `\pL` and the other classes, the fixtures and the state counts pinned in tests change
+  with it; the root `go.mod` pins the toolchain (`go1.27.3`) and says why not a later one.
+  1.26 is the CORRECTNESS floor underneath. Every engine takes its
   parse tree from `regexp/syntax`, and before 1.26 its `factor()` merged a folded
   and an unfolded leading literal as one prefix, so `B$|[Bb]` compiled as
   `B(?:$|)` and missed `"b"`. Go's own `regexp` gave the same wrong answer, so no
   Go-based oracle here could see it. `custom-tests.txt` Category 38 fails under
-  go1.25.9. Every `tools/*` module declares `go 1.26` too, and must stay in
+  go1.25.9. Every `tools/*` module declares `go 1.27` too, and must stay in
   step with the root: `go` refuses to build a module that declares an older version
   than a dependency requires
 - **github.com/goccy/go-yaml** — YAML parsing, in STRICT mode (`yaml.Strict()`):

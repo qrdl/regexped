@@ -242,7 +242,7 @@ func TestStreamFindLoopSkip(t *testing.T) {
 func productLoopEmit(t *testing.T, patterns []string) (*sfProductEmit, []byte) {
 	t.Helper()
 	st := config.StreamingConfig{On: true}
-	autos := make([]*streamAuto, len(patterns))
+	autos := make([]*lockAuto, len(patterns))
 	members := make([]int, len(patterns))
 	ids := make([]uint32, len(patterns))
 	limit := 0
@@ -262,10 +262,11 @@ func productLoopEmit(t *testing.T, patterns []string) (*sfProductEmit, []byte) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !d.lockstepOK() {
+		l := d.lockstep(limit)
+		if l == nil {
 			t.Fatalf("%s cannot be stepped in a product", pattern)
 		}
-		autos[i], members[i], ids[i] = d, i, uint32(i) //nolint:gosec // a few
+		autos[i], members[i], ids[i] = l, i, uint32(i) //nolint:gosec // a few
 	}
 	p := buildStreamProduct(autos, members, limit)
 	if p == nil {
@@ -294,11 +295,12 @@ func productLoopWalk(e *sfProductEmit, data, in []byte, skip bool) [][3]int {
 	regs := make([]uint32, e.p.maxRegs)
 	emit := func(a spAction, p uint32) {
 		for _, em := range a.emit {
-			start := p
+			end := p - uint32(em[2]) //nolint:gosec // a few bytes
+			start := end
 			if em[1] != sfFreshReg {
 				start = regs[em[1]]
 			}
-			out = append(out, [3]int{int(e.ids[em[0]]), int(start), int(p)})
+			out = append(out, [3]int{int(e.ids[em[0]]), int(start), int(end)})
 		}
 	}
 	st, p, end := uint32(0), uint32(0), uint32(len(in)) //nolint:gosec // short

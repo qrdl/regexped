@@ -96,7 +96,9 @@ Sizes take the units `max_memory` takes (`KB`/`MB` = 1,000, `KiB`/`MiB` =
 1,024). `max_dfa_states` has no effect on a stream: its automata are bounded by
 `max_states`, and an automaton over it is a compile error naming the entry.
 `max_states` is at most 65,536 (a load error above it): a streaming table
-numbers its states in 16 bits.
+numbers its states in 16 bits. A set's `find` has a second, fixed limit on the
+code of one combined automaton; a set over it is split, never refused
+([sets.md](sets.md#streaming-sets)).
 `results_per_call` is at most 268,435,455 on a pattern and 178,956,970 on a set
 (a load error above it): a result takes 8 bytes (12 in a set), and a stream's
 memory — its state block and results area — must fit in 2 GiB − 1, every

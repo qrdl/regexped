@@ -14,7 +14,7 @@ import (
 // find_func (stream_find_emit.go), its results {id, start, end} — 12 bytes.
 //
 // The set runs several AUTOMATA over the one input buffer I: PRODUCTS of the
-// members whose read-past is at most 1, stepped in lockstep and never
+// members whose read-past is bounded, stepped in lockstep and never
 // re-reading a byte (stream_product.go), and the other members SIDE BY SIDE,
 // each a pattern's find automaton in set mode (sfSetMode). Each automaton is
 // six internal functions over its own part of the state block, and the set's
@@ -271,7 +271,7 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 		var regs []uint32
 		for i, d := range p.autos {
 			// A dead member reports nothing more: its threads keep nothing.
-			if !d.dead[v[i]] && d.states[v[i]].nregs > 0 {
+			if !d.dead[v[i]] && d.nregs[v[i]] > 0 {
 				regs = append(regs, uint32(p.offs[i])) //nolint:gosec // a register
 			}
 		}
@@ -381,7 +381,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 	for k := int8(0); k < 4; k++ { // skBound (0) first: the start state
 		t := make([]int32, len(p.autos))
 		for i, d := range p.autos {
-			t[i] = d.restart[k][0][0]
+			t[i] = d.restart[k]
 		}
 		s, ok := idx[key(t)]
 		if !ok {
@@ -458,7 +458,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 	q.tuples = make([][]int32, n)
 	q.trans = make([]int32, len(p.trans))
 	q.act = make([]int32, len(p.act))
-	q.eof = make([][][2]int32, n)
+	q.eof = make([][][3]int32, n)
 	q.dead = make([]bool, n)
 	for s := 0; s < n; s++ {
 		ns := perm[s]
@@ -1378,14 +1378,21 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 			w.i32(int32(e.ids[em[0]])) //nolint:gosec // a pattern id
 			w.b = smStore(w.b, 0)
 			w.get(pnT1)
-			if em[1] == sfFreshReg {
+			end := func() {
 				pos()
+				if em[2] != 0 {
+					w.i32(em[2])
+					w.op(0x6B)
+				}
+			}
+			if em[1] == sfFreshReg {
+				end()
 			} else {
 				w.get(reg(em[1]))
 			}
 			w.b = smStore(w.b, 4)
 			w.get(pnT1)
-			pos()
+			end()
 			w.b = smStore(w.b, 8)
 			w.get(pnCnt)
 			w.i32(1)

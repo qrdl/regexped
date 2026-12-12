@@ -599,7 +599,7 @@ func TestStreamFindReport(t *testing.T) {
 		{`secret[0-9]+`, `prefix literal "secret", SIMD scan`},
 		{`[A-Z]{8,}`, "SIMD probe for 26 bytes that leave idleness"},
 		{`(?:x|y)z`, "SIMD probe for 2 bytes that leave idleness, then 3 that keep the attempt"}, // z, and x / y starting a new one
-		{`[a-zA-Z]{2,8}[0-9]`, ""}, // letters: too dense in text
+		{`[a-zA-Z]{2,8}[0-9]`, ""},                                                               // letters: too dense in text
 		{`[a-zA-Z]{2,8}://x`, `inner literal "://x", at most 8 B into a match, SIMD scan`},
 		{`(?i)(?:\.)?class\.`, `case-insensitive inner literal "class.", at most 1 B into a match, SIMD scan`},
 	} {

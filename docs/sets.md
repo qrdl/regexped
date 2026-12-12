@@ -530,11 +530,31 @@ answers as it reads them.
   array and no batching; `results_per_call` sets how many matches one step
   collects.
 
-Internally a streaming set's `find` runs its members in lockstep PRODUCTS where
-they fit and side by side where they do not, each automaton reading at most
+Internally a streaming set's `find` steps its members together, in as few
+combined automata (PRODUCTS) as fit two limits: `max_states`, and 65,536
+operations, a fixed limit on one product's code (below). A member runs on its
+own, side by side with them, when its read-past is unbounded (it needs
+`unbounded_buffer`), when it can match the empty string in Unicode mode, or
+when its own combined form is over either limit. Each automaton reads at most
 `set_switch_window` bytes ahead of the one furthest behind; the full
 `--verbose` report shows the split. `overlapping: true`, `hints: [batch-find]`
 and the `prefer-*` hints are load errors on a streaming set.
+
+The OPERATIONS limit has no setting. It counts the code of a product's distinct
+transitions: 1 for each register set, 4 for each match written.
+Members that can begin a match at almost any byte and need a few more to
+decide it (`\w+@\w|\w`, `[^@][^\n]\d.`, `0x[0-9a-f]{1,4}h|0`) multiply each
+other's transitions: eleven such patterns in one product made a function of
+8.2 MB, over WebAssembly's limit of 7,654,321 bytes, and a module of 5 MB took
+wasmtime more than 8 GB of memory to compile. Such a set is split into several
+products instead. No answer changes; every byte is then read once per product,
+so the set's `find` costs more fuel than one product would, and is still
+cheaper than its members side by side. Ordinary sets stay far under the limit:
+of some 300 WAF rule sets the largest takes 6,997 operations, and 22 Latin
+alphabets in one Unicode-mode set 17,942. A set near the limit is still a large
+module to load: the eleven patterns above compile to 1.6 MB, which wasmtime 49
+compiles in 20 s with 3.5 GB of memory, and Node loads a 5 MB one in 21 ms.
+Where that is too much, put such patterns in separate sets.
 
 ## The gate array
 

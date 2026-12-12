@@ -63,5 +63,5 @@ make doc       # every table of the doc, as Markdown
 `go run . -kinds` lists the generated kinds; `go run . -gen log -o my.log
 -size 4194304` writes one of another size. The configs are in `cases/`.
 
-Build with the Go toolchain the other tools use (`go 1.26`); the tool needs no
+Build with the Go toolchain the other tools use (`go 1.27`); the tool needs no
 other program.

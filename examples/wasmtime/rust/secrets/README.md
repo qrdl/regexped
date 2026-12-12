@@ -4,7 +4,9 @@ Searches text for three types of leaked credentials using three independent DFA
 find-mode patterns, compiled into a single **Component Model component** and
 consumed through a **regexped-generated Rust stub**.
 
-This is the component-format example. Every other Rust example here uses the
+This is the component-format example, with a second build of the same app that
+merges the regexp code into it instead of composing two components
+([below](#the-merged-build-no-copy-of-the-input)). Every other Rust example here uses the
 default module format — `wasm-merge` instead of `wac` — and `../url-validate` is the
 one to read for that.
 
@@ -46,8 +48,10 @@ The Makefile installs nothing. Install these first:
 | `wasm-tools` | a [release](https://github.com/bytecodealliance/wasm-tools/releases) on `PATH`, or `cargo install --locked wasm-tools` |
 | `wac` | a [release](https://github.com/bytecodealliance/wac/releases) (the `wac-cli-<platform>` binary, renamed to `wac`) on `PATH`, or `cargo install --locked wac-cli` |
 | `wasmtime` | `curl https://wasmtime.dev/install.sh -sSf \| bash` — see [wasmtime.dev](https://wasmtime.dev) |
+| `wasm-merge` (only for `make merged`) | from a [Binaryen release](https://github.com/WebAssembly/binaryen/releases), on `PATH` |
 
-This example has ONE build route, for a component. What each target needs:
+This example has TWO build routes, and both end as a component: composed (the
+default) and merged. What each target needs:
 
 | Target | What it does | Needs |
 |---|---|---|
@@ -57,6 +61,8 @@ This example has ONE build route, for a component. What each target needs:
 | `make build` | generates the stub if needed, then `cargo build --target wasm32-wasip2` — the consumer, itself a component. Cargo fetches the `wit-bindgen` crate | `regexped`, Rust |
 | `make compose` | composes the consumer with the regexp component into `composed.wasm` — the same as `make`. `regexped merge` does it with `wac`, the way `wasm-merge` links a module build, and checks each component's exports with `wasm-tools` | `regexped`, `wasm-tools`, Rust, `wac` |
 | `make run` | builds if needed, then runs `composed.wasm` under wasmtime on five inputs | all of the above, plus `wasmtime` |
+| `make merged` | builds `merged/app.wasm`, the merged component | `regexped`, Rust, `wasm-merge`, `wasm-tools` |
+| `make merged-run` | builds it if needed, then runs it on the same five inputs, with the same output | the same, plus `wasmtime` |
 | `make clean` | removes the build outputs | — |
 
 `wasm-tools` and `wac` are looked up on `PATH` (a config can name them with
@@ -98,6 +104,26 @@ wasmtime run       →  execute
 
 Until the merge step runs, the guest has an unsatisfied import and will not
 instantiate.
+
+## The merged build: no copy of the input
+
+A composed app and its regexp component have separate memories, so every call
+copies the input from one to the other. `make merged` avoids that: it merges the
+regexp code into the app's core module while the app is still a core module, so
+the regexp code reads the app's memory in place.
+
+```
+regexped compile   →  merged/secrets.wasm (a core module; regexped-merged.yaml)
+regexped generate  →  merged/stubs.rs
+cargo rustc … --skip-wit-component  →  the app, stopped at its core module
+regexped merge     →  merged/core.wasm (via wasm-merge)
+wasm-tools component new  →  merged/app.wasm, one component
+```
+
+`main.rs` is the same file for both; the `merged` Cargo feature only picks which
+generated stub it includes. `merged/app.wasm` holds two memories in one module,
+which some runtimes refuse by default — for that, and for what the route saves,
+see [component.md](../../../../docs/component.md#avoiding-the-copy).
 
 ## What is worth reading in the source
 

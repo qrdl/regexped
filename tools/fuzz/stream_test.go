@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	wasmtime "github.com/bytecodealliance/wasmtime-go/v48"
 
@@ -1351,5 +1352,68 @@ func TestStreamFindRecordSkipKeepsEnd(t *testing.T) {
 			}
 		}
 		done()
+	}
+}
+
+// A streaming set's members that read SEVERAL bytes past a match before it is
+// decided, stepped in one product (compile/stream_lock.go): a longer match
+// that drops the bytes' own matches, matches inside those bytes, a class of
+// multi-byte characters (Unicode mode decides at the next whole character),
+// chunks that end at every byte of them, the results buffer full in between:
+// every result is Go's.
+func TestStreamSetReadPastProducts(t *testing.T) {
+	engine, _ := sharedEngine()
+	for _, c := range []struct {
+		pats     []string
+		uni      bool
+		alphabet string
+	}{
+		{[]string{`abcd|ab`, `bc|c`, `abababab|a|b`, `[a-d]{3}|d`}, false, "abcd"},
+		{[]string{`a(?:bcde)?`, `b(?:cdef|cd)?`, `cde\b|c`}, false, "abcdef "},
+		{[]string{`\p{Cyrillic}+`, `я|яз`, `[а-я]{2}ok|[а-я]`, `[^a-z]я|.`, `(?i)при(?:вет)?`}, true, "яжПривет ok中😀"},
+		{[]string{`\pL{3}|\pL`, `😀ж|😀|ж`, `\p{Han}+`}, true, "aж中文😀 "},
+	} {
+		for _, setting := range []string{"true", "{results_per_call: 1}", "{results_per_call: 7}"} {
+			res, err := streamCompile(streamFuzzConfig(c.pats, c.uni, true, setting))
+			if err != nil {
+				t.Fatalf("%q: %v", c.pats, err)
+			}
+			if n := res.Streams["sf"].InputMin; n != 5 {
+				t.Fatalf("%q: an input buffer of at least %d bytes, 5 where every member is in a product", c.pats, n)
+			}
+			mod, err := wasmtime.NewModule(engine, res.Wasm)
+			if err != nil {
+				t.Fatalf("%q: %v", c.pats, err)
+			}
+			oracle := make([]*regexp.Regexp, len(c.pats))
+			for i, p := range c.pats {
+				if c.uni {
+					p = noReplacement(t, p)
+				}
+				oracle[i] = regexp.MustCompile(p)
+			}
+			r := rand.New(rand.NewSource(1))
+			letters := []rune(c.alphabet)
+			for trial := 0; trial < 150; trial++ {
+				var in []byte
+				for n := r.Intn(24); n > 0; n-- {
+					in = utf8.AppendRune(in, letters[r.Intn(len(letters))])
+				}
+				var want [][3]uint32
+				for id, re := range oracle {
+					for _, m := range re.FindAllIndex(in, -1) {
+						want = append(want, [3]uint32{uint32(id), uint32(m[0]), uint32(m[1])}) //nolint:gosec // short inputs
+					}
+				}
+				want = sortTriples(want)
+				for k, chunks := range [][][]byte{{in}, streamOnes(in), streamCuts(r, in, 5), streamCuts(r, in, 3)} {
+					d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res, opts: streamstub.FindOptions{MoveInput: k == 2}, rebase: k%2 == 1}
+					if found, _ := d.find("sf", chunks); fmt.Sprint(sortTriples(found)) != fmt.Sprint(want) {
+						t.Fatalf("%q %s over %q, chunks %d:\n  got  %v\n  want %v", c.pats, setting, in, k, sortTriples(found), want)
+					}
+				}
+			}
+			mod.Close()
+		}
 	}
 }
