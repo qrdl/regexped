@@ -61,6 +61,7 @@ func (l *innerLit) note() string {
 // chain beginning with a continuation byte is not one.
 func streamInnerLiteral(p *syntax.Prog, unicode bool) *innerLit {
 	var best *innerLit
+	var prev [][]uint32 // built at the first candidate that needs it
 	for c := range p.Inst {
 		b, f, ok := literalByte(&p.Inst[c])
 		if !ok || unicode && b >= 0x80 && b < 0xC0 {
@@ -83,7 +84,10 @@ func streamInnerLiteral(p *syntax.Prog, unicode bool) *innerLit {
 		if len(l.lit) < innerLitMin || best != nil && len(l.lit) < len(best.lit) || matchAvoids(p, uint32(c)) { //nolint:gosec // a pc
 			continue
 		}
-		lead, bounded := mostBytesTo(p, uint32(c)) //nolint:gosec // a pc
+		if prev == nil {
+			prev = instPrev(p)
+		}
+		lead, bounded := mostBytesTo(p, prev, uint32(c)) //nolint:gosec // a pc
 		if !bounded {
 			continue
 		}
@@ -164,6 +168,17 @@ func instNext(in *syntax.Inst) []uint32 {
 	return []uint32{in.Out}
 }
 
+// instPrev is, per instruction, the instructions that lead to it.
+func instPrev(p *syntax.Prog) [][]uint32 {
+	prev := make([][]uint32, len(p.Inst))
+	for pc := range p.Inst {
+		for _, s := range instNext(&p.Inst[pc]) {
+			prev[s] = append(prev[s], uint32(pc)) //nolint:gosec // a pc
+		}
+	}
+	return prev
+}
+
 // matchAvoids: Match is reachable from the start without passing c.
 func matchAvoids(p *syntax.Prog, c uint32) bool {
 	seen := make([]bool, len(p.Inst))
@@ -185,22 +200,20 @@ func matchAvoids(p *syntax.Prog, c uint32) bool {
 
 // mostBytesTo is the most bytes a path from the start consumes before it
 // reaches c (c not passed before); bounded false when such a path can loop.
-func mostBytesTo(p *syntax.Prog, c uint32) (int, bool) {
+// prev is instPrev(p). One call is linear in the program: nearly every
+// instruction of a long literal asks.
+func mostBytesTo(p *syntax.Prog, prev [][]uint32, c uint32) (int, bool) {
 	n := len(p.Inst)
 	// reaches[pc]: c is reachable from pc without passing it.
 	reaches := make([]bool, n)
 	reaches[c] = true
-	for changed := true; changed; {
-		changed = false
-		for pc := range n {
-			if reaches[pc] {
-				continue
-			}
-			for _, s := range instNext(&p.Inst[pc]) {
-				if reaches[s] {
-					reaches[pc], changed = true, true
-					break
-				}
+	for stack := []uint32{c}; len(stack) > 0; {
+		pc := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, q := range prev[pc] {
+			if !reaches[q] {
+				reaches[q] = true
+				stack = append(stack, q)
 			}
 		}
 	}

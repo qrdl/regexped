@@ -144,6 +144,14 @@ type instance struct {
 
 func (m *module) instantiate() (*instance, error) {
 	in := &instance{store: wasmtime.NewStore(m.engine), fns: map[string]*wasmtime.Func{}}
+	// The store holds the drive's native memory: closed here on an error, by
+	// the drive otherwise.
+	ok := false
+	defer func() {
+		if !ok {
+			in.store.Close()
+		}
+	}()
 	if err := in.store.SetFuel(fuelBudget); err != nil {
 		return nil, err
 	}
@@ -157,6 +165,7 @@ func (m *module) instantiate() (*instance, error) {
 	}
 	in.mem = exp.Memory()
 	in.cur = (m.top + pageSize - 1) &^ (pageSize - 1)
+	ok = true
 	return in, nil
 }
 
@@ -271,6 +280,7 @@ func (m *module) wholeDrive(e export, input []byte) (uint64, answer, error) {
 	if err != nil {
 		return 0, answer{}, err
 	}
+	defer in.store.Close()
 	ptr, err := in.alloc(len(input) + 16)
 	if err != nil {
 		return 0, answer{}, err
@@ -486,6 +496,7 @@ func (m *module) streamDrive(e export, input []byte, chunk int) (streamRun, erro
 	if err != nil {
 		return streamRun{}, err
 	}
+	defer in.store.Close()
 	start := in.fuel()
 	var run streamRun
 	if !e.kind.find() {

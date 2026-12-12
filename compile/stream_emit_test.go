@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
@@ -782,6 +784,28 @@ func TestStreamInnerLiteral(t *testing.T) {
 		if string(l.lit) != c.lit || fold != c.fold || l.lead != c.lead {
 			t.Errorf("%s: %q %s lead %d, want %q %s lead %d", c.re, l.lit, fold, l.lead, c.lit, c.fold, c.lead)
 		}
+	}
+}
+
+// The search for an inner literal stays cheap over a long one, where nearly
+// every instruction is a candidate: 3,200 bytes took 28 s when each candidate
+// rescanned the program until nothing changed, 0.1 s now.
+func TestStreamInnerLiteralLong(t *testing.T) {
+	re, err := syntax.Parse(`[a-z]`+strings.Repeat("abcdefghij", 320), syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := syntax.Compile(re.Simplify())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	l := streamInnerLiteral(p, false)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %v", took)
+	}
+	if l == nil || string(l.lit) != "abcdefghijabcdef" || l.lead != 1 {
+		t.Errorf("%+v, want abcdefghijabcdef, lead 1", l)
 	}
 }
 
