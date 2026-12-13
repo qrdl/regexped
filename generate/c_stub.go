@@ -142,16 +142,7 @@ func cTypesPreambleCache(wantCache bool) string {
    define this file then references malloc and free and the link fails on
    undefined symbols. */
 #ifndef RX_SET_CACHE
-#  if defined(__has_include)
-#    if __has_include(<stdlib.h>)
-#      define RX_SET_CACHE 1
-#    else
-#      define RX_SET_CACHE 0
-#    endif
-#  else
-#    define RX_SET_CACHE 0
-#  endif
-#endif
+` + cLibcDetect("RX_SET_CACHE") + `#endif
 
 #if RX_SET_CACHE
 #include <stdlib.h>
@@ -224,6 +215,27 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 	return hb.String(), cb.String(), nil
 }
 
+// cLibcDetect defines macro as 1 where <stdlib.h> can be included and 0 where
+// it cannot, or as the first of follow that is defined, so that one
+// -DRX_SET_CACHE=0 answers for every allocation of a header and its .c.
+func cLibcDetect(macro string, follow ...string) string {
+	out, kw := "", "if"
+	for _, f := range follow {
+		out += "#  " + kw + " defined(" + f + ")\n#    define " + macro + " " + f + "\n"
+		kw = "elif"
+	}
+	return out + strings.NewReplacer("{KW}", kw, "{M}", macro).Replace(`#  {KW} defined(__has_include)
+#    if __has_include(<stdlib.h>)
+#      define {M} 1
+#    else
+#      define {M} 0
+#    endif
+#  else
+#    define {M} 0
+#  endif
+`)
+}
+
 // cWeakMemset is the .c's memset for a build with neither libc nor bulk
 // memory. clang turns the stub's zeroing and filling loops into memset calls
 // (measured with clang 19: a find or groups <f>_init and <f>_set_notes from
@@ -233,23 +245,10 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 // into a call to itself. Where libc is there (detected as RX_SET_CACHE and
 // RX_STREAM_ALLOC are, and switched off with them) it is not defined, and
 // libc's is linked.
-const cWeakMemset = `/* memset for a build with neither libc nor bulk memory: clang turns zeroing
+var cWeakMemset = `/* memset for a build with neither libc nor bulk memory: clang turns zeroing
    loops into memset calls. Weak: a memset of the guest's own wins. */
 #if !defined(__wasm_bulk_memory__)
-#  if defined(RX_STREAM_ALLOC)
-#    define RX_LIBC_ RX_STREAM_ALLOC
-#  elif defined(RX_SET_CACHE)
-#    define RX_LIBC_ RX_SET_CACHE
-#  elif defined(__has_include)
-#    if __has_include(<stdlib.h>)
-#      define RX_LIBC_ 1
-#    else
-#      define RX_LIBC_ 0
-#    endif
-#  else
-#    define RX_LIBC_ 0
-#  endif
-#  if !RX_LIBC_
+` + cLibcDetect("RX_LIBC_", "RX_STREAM_ALLOC", "RX_SET_CACHE") + `#  if !RX_LIBC_
 __attribute__((weak, no_builtin("memset")))
 void *memset(void *d, int c, size_t n) {
     unsigned char *p = (unsigned char *)d;

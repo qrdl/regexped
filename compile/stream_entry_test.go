@@ -145,7 +145,7 @@ func TestStreamCompileErrors(t *testing.T) {
 	}
 	// A notes record over 255 bytes.
 	d := sp.find
-	d.rows = make([]int32, 8*maxNotesRecordBytes+1)
+	d.rows = make([]int32, 8*maxNotesBytesPerPos+1)
 	if _, err := checkReadPast(d, `pattern "p"`, "", streamOn("unbounded_buffer", "64KB")); err == nil ||
 		!strings.Contains(err.Error(), "256 bytes of notes per kept byte") || !strings.Contains(err.Error(), "simplify the pattern") {
 		t.Errorf("notes record: %v", err)
@@ -438,6 +438,57 @@ func TestStreamDecoder(t *testing.T) {
 	}
 	if len(cats) != 13 {
 		t.Errorf("%d byte categories, want 13", len(cats))
+	}
+
+	// The decoder, utf8LeadLen and utf8Sequences say the same thing about
+	// every lead byte and every byte after it.
+	for lead := 0; lead < 256; lead++ {
+		var seq [][2]byte
+		for _, s := range utf8Sequences {
+			if lead >= int(s[0][0]) && lead <= int(s[0][1]) {
+				seq = s
+			}
+		}
+		if n := utf8LeadLen(byte(lead)); n != max(len(seq), 1) {
+			t.Errorf("utf8LeadLen(%#x) = %d, want %d", lead, n, max(len(seq), 1))
+		}
+		u := u8Lead(lead)
+		if seq == nil {
+			if u != u8None {
+				t.Errorf("u8Lead(%#x) = %d, want none", lead, u)
+			}
+			continue
+		}
+		for i, r := range seq[1:] {
+			after := u
+			for c := 0; c < 256; c++ {
+				n, brk, done := u8Step(u, c)
+				in, last := c >= int(r[0]) && c <= int(r[1]), i == len(seq)-2
+				if brk == in || done != (in && last) {
+					t.Errorf("after %#x, byte %d = %#x: brk %v done %v, the sequence's range %v", lead, i+1, c, brk, done, r)
+				}
+				if in {
+					after = n
+				}
+			}
+			u = after
+		}
+	}
+	// Bytes of one category are alike in every state.
+	first := map[byte]int{}
+	for c := 0; c < 256; c++ {
+		f, ok := first[u8Category(c)]
+		if !ok {
+			first[u8Category(c)] = c
+			continue
+		}
+		for u := u8None; u < u8States; u++ {
+			n, b, d := u8Step(u, c)
+			fn, fb, fd := u8Step(u, f)
+			if n != fn || b != fb || d != fd {
+				t.Errorf("bytes %#x and %#x share a category and differ in state %d", f, c, u)
+			}
+		}
 	}
 	for k, want := range map[int8]rune{skBound: -1, skWord: 'a', skNL: '\n', skOther: ' '} {
 		if streamKindRune(k) != want || k != skBound && streamKind(int(want)) != k {

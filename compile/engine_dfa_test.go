@@ -3,6 +3,10 @@ package compile
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp/syntax"
 	"strings"
@@ -2899,5 +2903,142 @@ func TestSplitASCIIRunStates(t *testing.T) {
 				t.Errorf("%s over %q: accepts %s, with the twin %s", tc.pat, in, b, a)
 			}
 		}
+	}
+}
+
+// mooreClasses is the reference minimizer: Moore's refinement from the
+// starting partition start, run to its fixpoint with no pass limit (the one
+// minimizeDFA used gave up after 256 passes). The dead state is a class of
+// its own. It returns each state's class and the passes taken.
+func mooreClasses(t *dfaTable, start []int) ([]int, int) {
+	n := t.numStates
+	_, rep, _ := computeByteClasses(t)
+	classOf := append([]int(nil), start...)
+	key := make([]byte, 0, 4*(len(rep)+1))
+	for passes := 1; ; passes++ {
+		next := make([]int, n)
+		ids := map[string]int{}
+		for s := range n {
+			put := func(v int) { key = append(key, byte(v), byte(v>>8), byte(v>>16), byte(v>>24)) }
+			key = key[:0]
+			put(classOf[s])
+			for _, r := range rep {
+				v := -1
+				if x := t.transitions[s*256+r]; x >= 0 {
+					v = classOf[x]
+				}
+				put(v)
+			}
+			id, ok := ids[string(key)]
+			if !ok {
+				id = len(ids)
+				ids[string(key)] = id
+			}
+			next[s] = id
+		}
+		same := len(ids) == countClasses(classOf)
+		classOf = next
+		if same {
+			return classOf, passes
+		}
+	}
+}
+
+func countClasses(classOf []int) int {
+	seen := map[int]bool{}
+	for _, c := range classOf {
+		seen[c] = true
+	}
+	return len(seen)
+}
+
+// samePartition reports whether a and b group the states alike, whatever
+// numbers they give the groups.
+func samePartition(a, b []int) bool {
+	ab, ba := map[int]int{}, map[int]int{}
+	for s := range a {
+		if x, ok := ab[a[s]]; ok && x != b[s] {
+			return false
+		}
+		if x, ok := ba[b[s]]; ok && x != a[s] {
+			return false
+		}
+		ab[a[s]], ba[b[s]] = b[s], a[s]
+	}
+	return true
+}
+
+// Hopcroft's partition (minimizeDFA) is the one Moore's refinement reaches
+// with no pass limit, on every DFA the corpora build: patterns with match,
+// find and groups exports and sets with every capability, gated and
+// overlapping, each in byte and Unicode mode. For a given starting partition
+// the coarsest stable one is unique, so the two must agree exactly; a
+// disagreement is a bug in one of them, or a state property Hopcroft's
+// starting labels leave out. The run must meet a DFA that needs more than 256
+// Moore passes — the ones the old pass limit left unminimized.
+// REGEXPED_MINIMIZE_CORPUS=all adds the large RE2 corpora and the hinted
+// variants.
+func TestMinimizeDFAHopcroftEqualsMoore(t *testing.T) {
+	all := os.Getenv("REGEXPED_MINIMIZE_CORPUS") == "all"
+	checked, long, maxPasses, bad := 0, 0, 0, 0
+	minimizeCheck = func(dt *dfaTable, start, final []int) {
+		moore, passes := mooreClasses(dt, start)
+		checked++
+		maxPasses = max(maxPasses, passes)
+		if passes > 256 {
+			long++
+		}
+		if !samePartition(final, moore) {
+			bad++
+			if bad <= 5 {
+				t.Errorf("DFA of %d states: Hopcroft %d blocks, Moore %d", dt.numStates, countClasses(final), countClasses(moore))
+			}
+		}
+	}
+	defer func() { minimizeCheck = nil }()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(prev)
+
+	hints := [][]string{nil}
+	if all {
+		hints = append(hints, []string{"prefer-match"}, []string{"prefer-no-match"})
+	}
+	for _, f := range corpusFiles() {
+		base := filepath.Base(f.path)
+		big := strings.Contains(base, "exhaustive") || strings.Contains(base, "adjusted") || strings.Contains(base, "re2-unicode")
+		if big && !all {
+			continue
+		}
+		for _, blk := range readCorpus(t, f.path) {
+			for _, uni := range []bool{false, true} {
+				for _, h := range hints {
+					if strings.Contains(base, "sets") {
+						for a := 0; a < len(blk.pats); a += 1000 {
+							for _, ovl := range []bool{false, true} {
+								set := config.SetConfig{Name: "s", Regexps: blk.pats[a:min(a+1000, len(blk.pats))],
+									MatchAny: "ma", MatchAll: "mall", ScanAny: "sa", ScanAll: "sall", Find: "sf",
+									Overlapping: ovl, Hints: h, Unicode: &uni}
+								_, _, _ = CompileFile(config.BuildConfig{Sets: []config.SetConfig{set}}, "")
+							}
+						}
+						continue
+					}
+					for _, p := range blk.pats {
+						_, _, _ = CompileFile(config.BuildConfig{Patterns: []config.PatternEntry{{
+							Regexp: p, Unicode: &uni, Hints: h,
+							MatchFunc: "m", FindFunc: "f", GroupsFunc: "g",
+						}}}, "")
+						_, _, _ = CompileFile(config.BuildConfig{Patterns: []config.PatternEntry{{
+							Regexp: p, Unicode: &uni, Hints: h, MatchFunc: "m", FindFunc: "f",
+						}}}, "")
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d DFAs minimized, %d needed more than 256 Moore passes (most %d)", checked, long, maxPasses)
+	if checked == 0 || long == 0 {
+		t.Errorf("%d DFAs, %d past 256 passes: the run did not reach the DFAs it exists for", checked, long)
 	}
 }

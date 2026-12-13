@@ -81,7 +81,8 @@ type ssProduct struct {
 
 // setOneShotEmit is one streaming one-shot set capability.
 type setOneShotEmit struct {
-	field    string // the config key: scan_any, scan_all, match_any or match_all
+	lc       ssLocals // the locals of the body being emitted
+	field    string   // the config key: scan_any, scan_all, match_any or match_all
 	export   string
 	kind     ssKind
 	idSpace  int
@@ -396,7 +397,7 @@ func buildSetOneShot(field, export string, kind ssKind, srcs []ssProductSrc, ids
 
 // openBody: (a, a_size) → i32.
 func (e *setOneShotEmit) openBody() []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(2)
 	w.get(1)
 	w.i32(int32(e.blockBytes())) //nolint:gosec // a small block
 	w.op(0x49)                   // lt_u
@@ -408,7 +409,7 @@ func (e *setOneShotEmit) openBody() []byte {
 	for k, p := range e.prods {
 		w.get(0)
 		w.i32(p.start)
-		w.b = smStore(w.b, ssStates+4*uint32(k)) //nolint:gosec // a small index
+		w.b = st32(w.b, ssStates+4*uint32(k)) //nolint:gosec // a small index
 		done = done && p.startDone
 	}
 	w.get(0)
@@ -417,25 +418,30 @@ func (e *setOneShotEmit) openBody() []byte {
 	} else {
 		w.i32(0)
 	}
-	w.b = smStore(w.b, ssFlags)
+	w.b = st32(w.b, ssFlags)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
-// Locals of push (a, ptr, len, out) and finish (a, out).
+// The parameters of push (a, ptr, len, out); finish's are (a, out).
 const (
-	ssA                                        = 0
-	ssPtr, ssLen, ssPOut                       = 1, 2, 3
-	ssSt, ssP, ssEnd, ssE, ssCnt, ssAlive, ssL = 4, 5, 6, 7, 8, 9, 10
-	ssI, ssN, ssID                             = 11, 12, 13
-	// scan_any's strides (after the two v128s at 16 and 17): the chunk's
-	// end, and the next stride's start.
-	ssChunkEnd, ssStride = 18, 19
-	// An inner literal's scan (stream_skip.go prefixSkip): its length and
-	// position relative to ptr, and the guard.
-	ssLn, ssAs, ssGuard = 20, 21, 22
+	ssA                  = 0
+	ssPtr, ssLen, ssPOut = 1, 2, 3
 )
+
+// ssLocals are the locals of push and finish (e.lc while one is emitted):
+// the walk's state, position and end, the table entry, the answers count,
+// the products alive, a found list, an index into it, its length, an id; the
+// idle skip's (from, mask, two v128s); scan_any's strides (the chunk's end,
+// the next stride's start); an inner literal's scan (its length and position
+// relative to ptr, the guard). Finish allocates only what it uses.
+type ssLocals struct {
+	st, p, end, e, cnt, alive, l, i, n, id uint32
+	from, mask                             uint32
+	v0, v1                                 byte
+	chunkEnd, stride                       uint32
+	ln, as, guard                          uint32
+}
 
 // ssStrideBytes is how far scan_any's push runs each of several automata
 // before the next one takes the same bytes: the first match in any of them
@@ -450,17 +456,17 @@ func (e *setOneShotEmit) listOf(w *wbuf, memIdx int, l uint32) {
 	w.i32(3)
 	w.op(0x74) // shl
 	w.tLoad32(memIdx, e.listsOff)
-	w.set(ssI)
+	w.set(e.lc.i)
 	w.get(l)
 	w.i32(3)
 	w.op(0x74)
 	w.tLoad32(memIdx, e.listsOff+4)
-	w.set(ssN)
+	w.set(e.lc.n)
 }
 
 // firstID pushes the list's first (lowest) id; listOf ran.
 func (e *setOneShotEmit) firstID(w *wbuf, memIdx int) {
-	w.get(ssI)
+	w.get(e.lc.i)
 	w.i32(2)
 	w.op(0x74)
 	w.tLoad32(memIdx, e.idsOff)
@@ -470,44 +476,44 @@ func (e *setOneShotEmit) firstID(w *wbuf, memIdx int) {
 // their count to cnt.
 func (e *setOneShotEmit) record(w *wbuf, memIdx int, l, o uint32) {
 	e.listOf(w, memIdx, l)
-	w.get(ssCnt)
-	w.get(ssN)
+	w.get(e.lc.cnt)
+	w.get(e.lc.n)
 	w.op(0x6A)
-	w.set(ssCnt)
+	w.set(e.lc.cnt)
 	brk := w.block()
 	lp := w.loop()
-	w.get(ssN)
+	w.get(e.lc.n)
 	w.op(0x45)
 	w.brIf(brk)
-	w.get(ssI)
+	w.get(e.lc.i)
 	w.i32(2)
 	w.op(0x74)
 	w.tLoad32(memIdx, e.idsOff)
-	w.set(ssID)
+	w.set(e.lc.id)
 	// out[id >> 3] |= 1 << (id & 7)
 	w.get(o)
-	w.get(ssID)
+	w.get(e.lc.id)
 	w.i32(3)
 	w.op(0x76)
 	w.op(0x6A)
-	w.op(0x22, ssE) // tee e: the byte's address
-	w.get(ssE)
+	w.tee(e.lc.e) // the byte's address
+	w.get(e.lc.e)
 	w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 	w.i32(1)
-	w.get(ssID)
+	w.get(e.lc.id)
 	w.i32(7)
 	w.op(0x71)
 	w.op(0x74)
 	w.op(0x72)
 	w.op(0x3A, 0x00, 0x00) // i32.store8 (memory 0)
-	w.get(ssI)
+	w.get(e.lc.i)
 	w.i32(1)
 	w.op(0x6A)
-	w.set(ssI)
-	w.get(ssN)
+	w.set(e.lc.i)
+	w.get(e.lc.n)
 	w.i32(1)
 	w.op(0x6B)
-	w.set(ssN)
+	w.set(e.lc.n)
 	w.br(lp)
 	w.end()
 	w.end()
@@ -523,7 +529,7 @@ func (e *setOneShotEmit) clearOut(w *wbuf, o uint32) {
 
 // ret returns the i64 (status << 32 | answers in local cnt).
 func ret(w *wbuf, status int32, cnt uint32) {
-	w.b = i64Const(w.b, int64(status)<<32)
+	w.b = i64c(w.b, int64(status)<<32)
 	w.get(cnt)
 	w.op(0xAD) // i64.extend_i32_u
 	w.op(0x84) // i64.or
@@ -532,17 +538,21 @@ func ret(w *wbuf, status int32, cnt uint32) {
 
 // pushBody: (a, ptr, len, out) → i64.
 func (e *setOneShotEmit) pushBody(memIdx int) []byte {
-	w := &wbuf{b: []byte{0x02, 12, 0x7F, 0x02, 0x7B}} // i32 locals 4..15, v128s 16 and 17
+	w := newWbuf(4)
+	l := &e.lc
+	*l = ssLocals{}
+	w.i32s(&l.st, &l.p, &l.end, &l.e, &l.cnt, &l.alive, &l.l, &l.i, &l.n, &l.id, &l.from, &l.mask)
+	l.v0, l.v1 = w.v128L(), w.v128L()
 	strides := e.kind == ssScanAny && len(e.prods) > 1
 	inner := false
 	for _, p := range e.prods {
 		inner = inner || p.inner != nil
 	}
-	switch {
-	case inner:
-		w.b = []byte{0x03, 12, 0x7F, 0x02, 0x7B, 0x05, 0x7F} // and ssChunkEnd, ssStride, ssLn, ssAs, ssGuard
-	case strides:
-		w.b = []byte{0x03, 12, 0x7F, 0x02, 0x7B, 0x02, 0x7F} // and ssChunkEnd, ssStride
+	if inner || strides {
+		w.i32s(&l.chunkEnd, &l.stride)
+	}
+	if inner {
+		w.i32s(&l.ln, &l.as, &l.guard)
 	}
 	w.aLoad(ssA, ssFlags)
 	w.ifThen()
@@ -551,10 +561,10 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.i32(ssFinished)
 		w.op(0x71)
 		w.ifThen()
-		w.b = i64Const(w.b, streamStatus(abi.StreamFinished, 0))
+		w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
 		w.op(0x0F)
 		w.end()
-		w.b = i64Const(w.b, streamStatus(abi.StreamComplete, 0))
+		w.b = i64c(w.b, streamStatus(abi.StreamComplete, 0))
 		w.op(0x0F)
 	}
 	w.end()
@@ -564,58 +574,58 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 	w.get(ssPtr)
 	w.get(ssLen)
 	w.op(0x6A)
-	w.set(ssEnd)
+	w.set(e.lc.end)
 	var strideLoop int
 	if strides {
 		// Each stride: every automaton over [ptr, end) — ptr the stride's
 		// start, end min(start + ssStrideBytes, the chunk's end).
-		w.get(ssEnd)
-		w.set(ssChunkEnd)
+		w.get(e.lc.end)
+		w.set(e.lc.chunkEnd)
 		w.get(ssPtr)
-		w.set(ssStride)
+		w.set(e.lc.stride)
 		w.block()
 		strideLoop = w.loop()
 		w.i32(0)
-		w.set(ssAlive)
-		w.get(ssStride)
+		w.set(e.lc.alive)
+		w.get(e.lc.stride)
 		w.set(ssPtr)
-		w.get(ssStride)
+		w.get(e.lc.stride)
 		w.i32(ssStrideBytes)
 		w.op(0x6A)
-		w.get(ssChunkEnd)
-		w.get(ssChunkEnd)
-		w.get(ssStride)
+		w.get(e.lc.chunkEnd)
+		w.get(e.lc.chunkEnd)
+		w.get(e.lc.stride)
 		w.op(0x6B) // the bytes left: no address wraps
 		w.i32(ssStrideBytes)
 		w.op(0x4B) // gt_u
 		w.op(0x1B) // select
-		w.set(ssEnd)
+		w.set(e.lc.end)
 	}
 	for k, p := range e.prods {
 		so := ssStates + 4*uint32(k) //nolint:gosec // a small index
 		prod := w.block()
 		w.aLoad(ssA, so)
-		w.tee(ssSt)
+		w.tee(e.lc.st)
 		w.tLoad8(memIdx, p.doneOff)
 		w.brIf(prod)
 		w.get(ssPtr)
-		w.set(ssP)
+		w.set(e.lc.p)
 		if p.inner != nil {
 			// A hit of an earlier product or stride is not this one's.
 			w.i32(0)
-			w.set(ssGuard)
+			w.set(e.lc.guard)
 		}
 		stop := w.block()
 		lp := w.loop()
-		w.get(ssP)
-		w.get(ssEnd)
+		w.get(e.lc.p)
+		w.get(e.lc.end)
 		w.op(0x46)
 		w.brIf(stop)
 		if p.skip != nil {
 			x := newSFNext(&streamFindEmit{nIdle: p.skip.nIdle, exit: p.skip.exit, pair: p.skip.pair, second: p.skip.second,
 				kindOff: p.kindOff, idleNextOff: p.idleNextOff, auto: &streamAuto{}}, memIdx)
 			x.w = w
-			x.kSt, x.kP, x.kPE, x.kI = ssSt, ssP, ssEnd, ssPtr
+			x.kSt, x.kP, x.kPE, x.kI = e.lc.st, e.lc.p, e.lc.end, ssPtr
 			if p.inner != nil {
 				// The inner literal's scan over the chunk in place (the
 				// one-shot keeps no buffer): its last lead + len − 1 bytes
@@ -624,13 +634,13 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 			}
 			x.skipIfIdle(func() {
 				if p.inner != nil {
-					x.prefixSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17, ln: ssLn, as: ssAs, guard: ssGuard})
+					x.prefixSkip(skipLocals{from: e.lc.from, mask: e.lc.mask, v0: e.lc.v0, v1: e.lc.v1, ln: e.lc.ln, as: e.lc.as, guard: e.lc.guard})
 					return
 				}
-				x.idleSkip(skipLocals{from: 14, mask: 15, v0: 16, v1: 17})
+				x.idleSkip(skipLocals{from: e.lc.from, mask: e.lc.mask, v0: e.lc.v0, v1: e.lc.v1})
 			}, func() {
-				w.get(ssP)
-				w.get(ssEnd)
+				w.get(e.lc.p)
+				w.get(e.lc.end)
 				w.op(0x46)
 				w.brIf(stop)
 			})
@@ -638,27 +648,27 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		// 8 bytes a turn while 8 are left; the plain step below takes the
 		// byte an event left on, and the last 0-7.
 		slow := w.block()
-		t := productTurn{st: ssSt, p: ssP, end: ssEnd, e: ssE, rowMul: p.nc, cm4: p.cm4,
+		t := productTurn{st: e.lc.st, p: e.lc.p, end: e.lc.end, e: e.lc.e, rowMul: p.nc, cm4: p.cm4,
 			cmapOff: p.cmapOff, transOff: p.transOff, memIdx: memIdx}
 		if p.skip != nil {
 			t.nIdle = p.skip.nIdle
 		}
 		t.emit(w, slow, lp, func() {
-			w.get(ssP)
-			w.get(ssEnd)
+			w.get(e.lc.p)
+			w.get(e.lc.end)
 			w.op(0x46)
 			w.brIf(lp)
 			w.br(slow)
 		})
 		w.end()
-		w.get(ssSt)
+		w.get(e.lc.st)
 		if p.cm4 {
 			w.i32(4 * p.nc)
 		} else {
 			w.i32(p.nc)
 		}
 		w.op(0x6C)
-		w.get(ssP)
+		w.get(e.lc.p)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(memIdx, p.cmapOff)
 		w.op(0x6A)
@@ -667,46 +677,46 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 			w.op(0x74)
 		}
 		w.tLoad32(memIdx, p.transOff)
-		w.tee(ssE)
+		w.tee(e.lc.e)
 		w.i32(ssNextMask)
 		w.op(0x71)
-		w.set(ssSt)
-		w.get(ssP)
+		w.set(e.lc.st)
+		w.get(e.lc.p)
 		w.i32(1)
 		w.op(0x6A)
-		w.set(ssP)
-		w.get(ssE)
+		w.set(e.lc.p)
+		w.get(e.lc.e)
 		w.i32(ssNextMask + 1)
 		w.op(0x4F) // ge_u: a list or done
 		w.ifThen()
 		{
 			if e.kind.scan() {
-				w.get(ssE)
+				w.get(e.lc.e)
 				w.i32(16)
 				w.op(0x76)
 				w.i32(ssListMax)
 				w.op(0x71)
-				w.tee(ssL)
+				w.tee(e.lc.l)
 				w.ifThen()
 				if e.kind == ssScanAny {
-					e.listOf(w, memIdx, ssL)
+					e.listOf(w, memIdx, e.lc.l)
 					w.get(ssPOut)
 					e.firstID(w, memIdx)
-					w.b = smStore(w.b, 0)
+					w.b = st32(w.b, 0)
 					w.get(ssA)
-					w.get(ssSt)
-					w.b = smStore(w.b, so)
+					w.get(e.lc.st)
+					w.b = st32(w.b, so)
 					w.get(ssA)
 					w.i32(ssComplete)
-					w.b = smStore(w.b, ssFlags)
-					w.b = i64Const(w.b, streamStatus(abi.StreamComplete, 1))
+					w.b = st32(w.b, ssFlags)
+					w.b = i64c(w.b, streamStatus(abi.StreamComplete, 1))
 					w.op(0x0F)
 				} else {
-					e.record(w, memIdx, ssL, ssPOut)
+					e.record(w, memIdx, e.lc.l, ssPOut)
 				}
 				w.end()
 			}
-			w.get(ssE)
+			w.get(e.lc.e)
 			w.i32(0)
 			w.op(0x48) // lt_s: bit 31, done
 			w.brIf(stop)
@@ -716,69 +726,68 @@ func (e *setOneShotEmit) pushBody(memIdx int) []byte {
 		w.end() // loop
 		w.end() // stop
 		w.get(ssA)
-		w.get(ssSt)
-		w.b = smStore(w.b, so)
-		w.get(ssSt)
+		w.get(e.lc.st)
+		w.b = st32(w.b, so)
+		w.get(e.lc.st)
 		w.tLoad8(memIdx, p.doneOff)
 		w.op(0x45)
-		w.get(ssAlive)
+		w.get(e.lc.alive)
 		w.op(0x72)
-		w.set(ssAlive)
+		w.set(e.lc.alive)
 		w.end() // prod
 	}
 	if strides {
 		// The next stride while one is left and an automaton lives.
-		w.get(ssEnd)
-		w.set(ssStride)
-		w.get(ssStride)
-		w.get(ssChunkEnd)
+		w.get(e.lc.end)
+		w.set(e.lc.stride)
+		w.get(e.lc.stride)
+		w.get(e.lc.chunkEnd)
 		w.op(0x47) // ne: a chunk ending at 4 GiB has its end wrapped to 0
-		w.get(ssAlive)
+		w.get(e.lc.alive)
 		w.op(0x71) // and
 		w.brIf(strideLoop)
 		w.end() // loop
 		w.end() // block
 	}
-	w.get(ssAlive)
+	w.get(e.lc.alive)
 	w.op(0x45)
 	w.ifThen()
 	w.get(ssA)
 	w.i32(ssComplete)
-	w.b = smStore(w.b, ssFlags)
-	ret(w, abi.StreamComplete, ssCnt)
+	w.b = st32(w.b, ssFlags)
+	ret(w, abi.StreamComplete, e.lc.cnt)
 	w.end()
-	ret(w, 0, ssCnt)
+	ret(w, 0, e.lc.cnt)
 	w.op(0x00) // unreachable: ret returned
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
-
-// Locals of finish (a, out): the push locals' numbering shifted by two
-// parameters fewer, so finish declares its own.
-const (
-	sfnFl, sfnSt, sfnBest = 2, 3, 4
-)
 
 // finishBody: (a, out) → i64.
 func (e *setOneShotEmit) finishBody(memIdx int) []byte {
-	// Locals 2..13: the push numbering's ssE … ssID reused (≥ 7), plus three
-	// of finish's own below 7.
-	w := &wbuf{b: []byte{0x01, 12, 0x7F}}
+	// Its own flags, state and best id, then (after two unused slots, kept so
+	// the module is unchanged) the push's list locals the helpers use.
+	w := newWbuf(2)
+	l := &e.lc
+	*l = ssLocals{}
+	var sfnFl, sfnSt, sfnBest uint32
+	w.i32s(&sfnFl, &sfnSt, &sfnBest)
+	w.loc.Reserve(valI32, 2)
+	w.i32s(&l.e, &l.cnt, &l.alive, &l.l, &l.i, &l.n, &l.id)
 	const out = 1
 	w.aLoad(ssA, ssFlags)
 	w.tee(sfnFl)
 	w.i32(ssFinished)
 	w.op(0x71)
 	w.ifThen()
-	w.b = i64Const(w.b, streamStatus(abi.StreamFinished, 0))
+	w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
 	w.op(0x0F)
 	w.end()
 	w.get(ssA)
 	w.i32(ssFinished | ssComplete)
-	w.b = smStore(w.b, ssFlags)
+	w.b = st32(w.b, ssFlags)
 	w.get(sfnFl)
 	w.ifThen()
-	w.b = i64Const(w.b, 0)
+	w.b = i64c(w.b, 0)
 	w.op(0x0F)
 	w.end()
 	if e.kind.all() {
@@ -793,28 +802,28 @@ func (e *setOneShotEmit) finishBody(memIdx int) []byte {
 		w.i32(2)
 		w.op(0x74)
 		w.tLoad32(memIdx, p.endOff)
-		w.tee(ssL)
+		w.tee(e.lc.l)
 		w.ifThen()
 		switch e.kind {
 		case ssScanAny:
-			e.listOf(w, memIdx, ssL)
+			e.listOf(w, memIdx, e.lc.l)
 			w.get(out)
 			e.firstID(w, memIdx)
-			w.b = smStore(w.b, 0)
-			w.b = i64Const(w.b, streamStatus(0, 1))
+			w.b = st32(w.b, 0)
+			w.b = i64c(w.b, streamStatus(0, 1))
 			w.op(0x0F)
 		case ssMatchAny:
-			e.listOf(w, memIdx, ssL)
+			e.listOf(w, memIdx, e.lc.l)
 			e.firstID(w, memIdx)
-			w.tee(ssID)
+			w.tee(e.lc.id)
 			w.get(sfnBest)
 			w.op(0x49) // lt_u
 			w.ifThen()
-			w.get(ssID)
+			w.get(e.lc.id)
 			w.set(sfnBest)
 			w.end()
 		default:
-			e.record(w, memIdx, ssL, out)
+			e.record(w, memIdx, e.lc.l, out)
 		}
 		w.end()
 	}
@@ -825,15 +834,14 @@ func (e *setOneShotEmit) finishBody(memIdx int) []byte {
 		w.ifThen()
 		w.get(out)
 		w.get(sfnBest)
-		w.b = smStore(w.b, 0)
-		w.b = i64Const(w.b, streamStatus(0, 1))
+		w.b = st32(w.b, 0)
+		w.b = i64c(w.b, streamStatus(0, 1))
 		w.op(0x0F)
 		w.end()
 	}
-	ret(w, 0, ssCnt)
+	ret(w, 0, e.lc.cnt)
 	w.op(0x00)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // ── A streaming set: its exports carried by a stream-only pattern ──────────

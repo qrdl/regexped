@@ -71,9 +71,7 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	e := &existAuto{prog: prog, unicode: rp.unicode()}
 	startID := dom.intern([]uint32{uint32(prog.Start)})
 	e.uE = rp.unicode() && dom.closure(startID, skOther, skOther).match
-	var tmp streamAuto
-	streamByteClasses(&tmp, []*syntax.Prog{prog}, e.uE)
-	e.classOf, e.reps = tmp.classOf, tmp.reps
+	e.classOf, e.reps = progByteClasses(prog, e.uE)
 
 	idx := map[string]int32{}
 	add := func(s *exState) (int32, error) {
@@ -93,40 +91,7 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	if e.start, err = add(&exState{ctx: skBound}); err != nil {
 		return nil, err
 	}
-	seen := make([]uint32, len(prog.Inst))
-	gen := uint32(0)
-	closure := func(list []uint32, ctx, next int8) (cons []uint32, hit bool) {
-		flag := syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next))
-		gen++
-		var visit func(pc uint32)
-		visit = func(pc uint32) {
-			if seen[pc] == gen || hit {
-				return
-			}
-			seen[pc] = gen
-			in := &prog.Inst[pc]
-			switch in.Op {
-			case syntax.InstAlt, syntax.InstAltMatch:
-				visit(in.Out)
-				visit(in.Arg)
-			case syntax.InstNop, syntax.InstCapture:
-				visit(in.Out)
-			case syntax.InstEmptyWidth:
-				if syntax.EmptyOp(in.Arg)&^flag == 0 {
-					visit(in.Out)
-				}
-			case syntax.InstMatch:
-				hit = true
-			case syntax.InstFail:
-			default:
-				cons = append(cons, pc)
-			}
-		}
-		for _, pc := range list {
-			visit(pc)
-		}
-		return cons, hit
-	}
+	walk := newProgWalk(prog)
 	step := func(s *exState, c int) (next *exState, found bool) {
 		kind := streamKind(c)
 		startPos, pendingPos := true, false
@@ -158,7 +123,7 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 				list = append(slices.Clone(s.pcs), uint32(prog.Start))
 			}
 		}
-		cons, hit := closure(list, s.ctx, kind)
+		cons, hit := walk.consuming(list, syntax.EmptyOpContext(streamKindRune(s.ctx), streamKindRune(kind)))
 		if hit {
 			return nil, true
 		}
@@ -214,33 +179,18 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	}
 	// dead: no found reachable.
 	n, nc := len(e.states), len(e.reps)
-	live := make([]bool, n)
+	live := slices.Clone(e.eof)
 	rev := make([][]int32, n)
-	var q []int32
 	for i := 0; i < n; i++ {
-		f := e.eof[i]
 		for cl := 0; cl < nc; cl++ {
 			if e.found[i*nc+cl] {
-				f = true
+				live[i] = true
 			} else {
 				rev[e.trans[i*nc+cl]] = append(rev[e.trans[i*nc+cl]], int32(i))
 			}
 		}
-		if f {
-			live[i] = true
-			q = append(q, int32(i))
-		}
 	}
-	for len(q) > 0 {
-		u := q[len(q)-1]
-		q = q[:len(q)-1]
-		for _, v := range rev[u] {
-			if !live[v] {
-				live[v] = true
-				q = append(q, v)
-			}
-		}
-	}
+	spread(rev, live)
 	e.dead = make([]bool, n)
 	for i := range live {
 		e.dead[i] = !live[i]

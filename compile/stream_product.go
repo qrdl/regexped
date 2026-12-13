@@ -64,22 +64,12 @@ func (p *streamProduct) at(state, c int) int { return state*len(p.reps) + int(p.
 
 // productClasses refines the members' byte classes into the product's.
 func productClasses(classOfs [][256]uint8) (classOf [256]uint8, reps []int) {
-	sig := map[string]int{}
-	buf := make([]byte, len(classOfs))
-	for c := 0; c < 256; c++ {
-		for i, co := range classOfs {
-			buf[i] = co[c]
+	return byteClassesBy(func(buf []byte, c int) []byte {
+		for _, co := range classOfs {
+			buf = append(buf, co[c])
 		}
-		k := string(buf)
-		id, ok := sig[k]
-		if !ok {
-			id = len(reps)
-			sig[k] = id
-			reps = append(reps, c)
-		}
-		classOf[c] = uint8(id)
-	}
-	return classOf, reps
+		return buf
+	})
 }
 
 // memberStep steps member k, its registers from off, from state s on byte c:

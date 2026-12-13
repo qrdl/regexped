@@ -389,25 +389,6 @@ func (p *compiledPattern) appendStreamBodies(cs []byte, tableMemIdx, base int) [
 	return cs
 }
 
-// Memory-0 access to the state block: i32.load / i32.store align=2 at off.
-func smLoad(b []byte, off uint32) []byte {
-	b = append(b, 0x28, 0x02)
-	return utils.AppendULEB128(b, off)
-}
-
-func smStore(b []byte, off uint32) []byte {
-	b = append(b, 0x36, 0x02)
-	return utils.AppendULEB128(b, off)
-}
-
-func i32Const(b []byte, v int32) []byte {
-	return utils.AppendSLEB128(append(b, 0x41), v)
-}
-
-func i64Const(b []byte, v int64) []byte {
-	return utils.AppendSLEB128_64(append(b, 0x42), v)
-}
-
 // streamStatus is a one-shot push/finish result: status high, answers low.
 func streamStatus(status int32, answers uint32) int64 {
 	return int64(status)<<32 | int64(answers)
@@ -415,182 +396,213 @@ func streamStatus(status int32, answers uint32) int64 {
 
 // openBody: (a, a_size) → i32.
 func (m *streamMatchEmit) openBody() []byte {
-	b := []byte{0x00} // no locals
+	w := newWbuf(2)
 	// a_size < the block → StreamBlockTooSmall.
-	b = append(b, 0x20, 0x01)
-	b = i32Const(b, smBlockBytes)
-	b = append(b, 0x49, 0x04, 0x40) // i32.lt_u; if
-	b = i32Const(b, abi.StreamBlockTooSmall)
-	b = append(b, 0x0F, 0x0B) // return; end
-	b = append(b, 0x20, 0x00)
-	b = i32Const(b, m.start)
-	b = smStore(b, smState)
-	b = append(b, 0x20, 0x00)
-	b = i32Const(b, 0)
-	b = smStore(b, smPos)
-	b = append(b, 0x20, 0x00)
-	b = i32Const(b, 0)
-	b = smStore(b, smFlags)
-	b = i32Const(b, 0)
-	return append(b, 0x0B)
+	w.get(1)
+	w.i32(smBlockBytes)
+	w.op(0x49) // i32.lt_u
+	w.ifThen()
+	w.i32(abi.StreamBlockTooSmall)
+	w.op(0x0F)
+	w.end()
+	for _, f := range [][2]int32{{smState, m.start}, {smPos, 0}, {smFlags, 0}} {
+		w.get(0)
+		w.i32(f[1])
+		w.b = st32(w.b, uint32(f[0])) //nolint:gosec // a field offset
+	}
+	w.i32(0)
+	return w.endBody()
 }
 
 // pushBody: (a, ptr, len, out) → i64.
 func (m *streamMatchEmit) pushBody(tableMemIdx int) []byte {
-	const (
-		la, lptr, llen = 0, 1, 2
-		lst, lp, lend  = 4, 5, 6
-		lv, lmask      = 7, 8 // the loop skip's
-	)
-	b := []byte{0x01, 0x03, 0x7F} // 3 i32 locals
+	const la, lptr, llen = 0, 1, 2
+	w := newWbuf(4)
+	var lst, lp, lend, lmask uint32
+	w.i32s(&lst, &lp, &lend)
+	var lv byte // the loop skip's
 	if len(m.skips) > 0 {
-		b = []byte{0x03, 0x03, 0x7F, 0x01, 0x7B, 0x01, 0x7F} // and a v128, an i32
+		lv = w.v128L()
+		lmask = w.i32L()
 	}
 	// Finished → StreamFinished; complete → COMPLETE, nothing scanned.
-	b = append(b, 0x20, la)
-	b = smLoad(b, smFlags)
-	b = append(b, 0x04, 0x40) // if flags
-	b = append(b, 0x20, la)
-	b = smLoad(b, smFlags)
-	b = i32Const(b, smFinished)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = i64Const(b, streamStatus(abi.StreamFinished, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = i64Const(b, streamStatus(abi.StreamComplete, 0))
-	b = append(b, 0x0F, 0x0B)
+	w.aLoad(la, smFlags)
+	w.ifThen()
+	w.aLoad(la, smFlags)
+	w.i32(smFinished)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
+	w.op(0x0F)
+	w.end()
+	w.b = i64c(w.b, streamStatus(abi.StreamComplete, 0))
+	w.op(0x0F)
+	w.end()
 	// pos + len past 2^32 - 1 → StreamPositionOverflow, nothing taken.
-	b = append(b, 0x20, la)
-	b = append(b, 0x35, 0x02) // i64.load32_u align=2
-	b = utils.AppendULEB128(b, smPos)
-	b = append(b, 0x20, llen, 0xAD, 0x7C) // i64.extend_i32_u; i64.add
-	b = i64Const(b, 0xFFFFFFFF)
-	b = append(b, 0x56, 0x04, 0x40) // i64.gt_u; if
-	b = i64Const(b, streamStatus(abi.StreamPositionOverflow, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = smLoad(b, smState)
-	b = append(b, 0x21, lst)
-	b = append(b, 0x20, lptr, 0x21, lp)
-	b = append(b, 0x20, lptr, 0x20, llen, 0x6A, 0x21, lend)
+	w.get(la)
+	w.op(0x35, 0x02) // i64.load32_u align=2
+	w.b = utils.AppendULEB128(w.b, smPos)
+	w.get(llen)
+	w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
+	w.b = i64c(w.b, 0xFFFFFFFF)
+	w.op(0x56) // i64.gt_u
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamPositionOverflow, 0))
+	w.op(0x0F)
+	w.end()
+	w.aLoad(la, smState)
+	w.set(lst)
+	w.get(lptr)
+	w.set(lp)
+	w.get(lptr)
+	w.get(llen)
+	w.op(0x6A)
+	w.set(lend)
 	// st = trans[st + cmap[p[k]] * 4]: the next row (the class map holds
 	// the × 4 already where cm4).
-	step := func(b []byte, k uint32) []byte {
-		b = append(b, 0x20, lst)
-		b = append(b, 0x20, lp, 0x2D, 0x00) // i32.load8_u (memory 0) offset k
-		b = utils.AppendULEB128(b, k)
-		b = appendTableLoad8uAt(b, m.cmapOff, tableMemIdx)
+	step := func(k uint32) {
+		w.get(lst)
+		w.get(lp)
+		w.op(0x2D, 0x00) // i32.load8_u (memory 0) offset k
+		w.b = utils.AppendULEB128(w.b, k)
+		w.b = appendTableLoad8uAt(w.b, m.cmapOff, tableMemIdx)
 		if !m.cm4 {
-			b = i32Const(b, 2)
-			b = append(b, 0x74) // i32.shl
+			w.i32(2)
+			w.op(0x74) // i32.shl
 		}
-		b = append(b, 0x6A)                                          // i32.add
-		return appendTableLoad32(b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
+		w.op(0x6A)                                                    // i32.add
+		w.b = appendTableLoad32(w.b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
 	}
 	// dead → COMPLETE: no continuation can match.
-	ifDead := func(b []byte) []byte {
-		b = i32Const(b, m.deadRow)
-		b = append(b, 0x46, 0x04, 0x40) // i32.eq; if
-		b = append(b, 0x20, la)
-		b = i32Const(b, smComplete)
-		b = smStore(b, smFlags)
-		b = i64Const(b, streamStatus(abi.StreamComplete, 0))
-		return append(b, 0x0F, 0x0B)
+	ifDead := func() {
+		w.i32(m.deadRow)
+		w.op(0x46) // i32.eq
+		w.ifThen()
+		w.get(la)
+		w.i32(smComplete)
+		w.b = st32(w.b, smFlags)
+		w.b = i64c(w.b, streamStatus(abi.StreamComplete, 0))
+		w.op(0x0F)
+		w.end()
 	}
 	// 8 bytes a turn while 8 are left; the dead row loops to itself, so one
 	// dead test a turn.
-	b = append(b, 0x02, 0x40, 0x03, 0x40) // block $blocks; loop $B
-	b = append(b, 0x20, lend, 0x20, lp, 0x6B)
-	b = i32Const(b, 8)
-	b = append(b, 0x49, 0x0D, 0x01) // i32.lt_u; br_if $blocks
+	blocks := w.block()
+	turn := w.loop()
+	w.get(lend)
+	w.get(lp)
+	w.op(0x6B)
+	w.i32(8)
+	w.op(0x49) // i32.lt_u
+	w.brIf(blocks)
 	for k := range uint32(8) {
-		b = step(b, k)
-		b = append(b, 0x21, lst)
+		step(k)
+		w.set(lst)
 	}
-	b = append(b, 0x20, lp)
-	b = i32Const(b, 8)
-	b = append(b, 0x6A, 0x21, lp)
+	w.get(lp)
+	w.i32(8)
+	w.op(0x6A)
+	w.set(lp)
 	if m.deadRow >= 0 {
-		b = append(b, 0x20, lst)
-		b = ifDead(b)
+		w.get(lst)
+		ifDead()
 	}
 	if len(m.skips) > 0 {
-		b = m.loopSkip(b, lst, lp, lend, lv, lmask)
+		m.loopSkip(w, lst, lp, lend, lv, lmask)
 	}
-	b = append(b, 0x0C, 0x00) // br $B
-	b = append(b, 0x0B, 0x0B) // end loop; end block
+	w.br(turn)
+	w.end()
+	w.end()
 	// The last 0-7 bytes, one at a time.
-	b = append(b, 0x02, 0x40, 0x03, 0x40)                 // block $done; loop $L
-	b = append(b, 0x20, lp, 0x20, lend, 0x46, 0x0D, 0x01) // p == end → br $done
-	b = step(b, 0)
+	done := w.block()
+	one := w.loop()
+	w.get(lp)
+	w.get(lend)
+	w.op(0x46) // p == end
+	w.brIf(done)
+	step(0)
 	if m.deadRow >= 0 {
-		b = append(b, 0x22, lst) // local.tee st
-		b = ifDead(b)
+		w.tee(lst)
+		ifDead()
 	} else {
-		b = append(b, 0x21, lst)
+		w.set(lst)
 	}
-	b = append(b, 0x20, lp)
-	b = i32Const(b, 1)
-	b = append(b, 0x6A, 0x21, lp)
-	b = append(b, 0x0C, 0x00) // br $L
-	b = append(b, 0x0B, 0x0B) // end loop; end block
+	w.get(lp)
+	w.i32(1)
+	w.op(0x6A)
+	w.set(lp)
+	w.br(one)
+	w.end()
+	w.end()
 	// Save the state and the next position.
-	b = append(b, 0x20, la, 0x20, lst)
-	b = smStore(b, smState)
-	b = append(b, 0x20, la, 0x20, la)
-	b = smLoad(b, smPos)
-	b = append(b, 0x20, llen, 0x6A)
-	b = smStore(b, smPos)
-	b = i64Const(b, 0)
-	return append(b, 0x0B)
+	w.get(la)
+	w.get(lst)
+	w.b = st32(w.b, smState)
+	w.get(la)
+	w.aLoad(la, smPos)
+	w.get(llen)
+	w.op(0x6A)
+	w.b = st32(w.b, smPos)
+	w.b = i64c(w.b, 0)
+	return w.endBody()
 }
 
 // loopSkip: at a block's end, in a skip state, p goes on to the first byte
 // of the state's exit set (or the chunk's end): 16 bytes a probe, then one
 // masked probe over the 16 bytes ending at the chunk's end when that address
 // is at least 16 (the lanes below p dropped).
-func (m *streamMatchEmit) loopSkip(b []byte, lst, lp, lend, lv, lmask byte) []byte {
-	b = append(b, 0x20, lst)
-	b = i32Const(b, m.skipLimit)
-	b = append(b, 0x49, 0x04, 0x40) // i32.lt_u; if
-	b = append(b, 0x02, 0x40)       // block $out
+func (m *streamMatchEmit) loopSkip(w *wbuf, lst, lp, lend uint32, lv byte, lmask uint32) {
+	w.get(lst)
+	w.i32(m.skipLimit)
+	w.op(0x49) // i32.lt_u
+	w.ifThen()
+	out := w.block()
 	for k, exit := range m.skips {
-		b = append(b, 0x20, lst)
-		b = i32Const(b, int32(k)*m.rowBytes)        //nolint:gosec // under smMaxSkips rows
-		b = append(b, 0x46, 0x04, 0x40, 0x03, 0x40) // i32.eq; if $k; loop $S
-		b = append(b, 0x20, lend, 0x20, lp, 0x6B)
-		b = i32Const(b, 16)
-		b = append(b, 0x49, 0x04, 0x40) // fewer than 16 left: if
+		w.get(lst)
+		w.i32(int32(k) * m.rowBytes) //nolint:gosec // under smMaxSkips rows
+		w.op(0x46)                   // i32.eq
+		w.ifThen()
+		probe := w.loop()
+		w.get(lend)
+		w.get(lp)
+		w.op(0x6B)
+		w.i32(16)
+		w.op(0x49) // fewer than 16 left
+		w.ifThen()
 		// end >= 16 && p < end: the masked probe.
-		b = append(b, 0x20, lend)
-		b = i32Const(b, 16)
-		b = append(b, 0x4F, 0x20, lp, 0x20, lend, 0x49, 0x71, 0x04, 0x40) // ge_u; lt_u; and; if
-		b = append(b, 0x20, lend)
-		b = i32Const(b, 16)
-		b = append(b, 0x6B, 0xFD, 0x00, 0x00, 0x00, 0x21, lv) // v128.load (memory 0)
-		b = emitShuftiMask(b, exit, lv, false)
-		// & −1 << (p − (end − 16)): not the lanes before p.
-		b = i32Const(b, -1)
-		b = append(b, 0x20, lp, 0x20, lend)
-		b = i32Const(b, 16)
-		b = append(b, 0x6B, 0x6B, 0x74, 0x71, 0x22, lmask, 0x04, 0x40) // sub; sub; shl; and; tee; if
-		b = append(b, 0x20, lend)
-		b = i32Const(b, 16)
-		b = append(b, 0x6B, 0x20, lmask, 0x68, 0x6A, 0x21, lp) // p = end − 16 + ctz
-		b = append(b, 0x05, 0x20, lend, 0x21, lp, 0x0B)        // else p = end
-		b = append(b, 0x0B)                                    // end masked
-		b = append(b, 0x0C, 0x03)                              // br $out (if, $S, $k, $out)
-		b = append(b, 0x0B)                                    // end fewer
-		b = append(b, 0x20, lp, 0xFD, 0x00, 0x00, 0x00, 0x21, lv)
-		b = emitShuftiMask(b, exit, lv, false)
-		b = append(b, 0x22, lmask, 0x04, 0x40)
-		b = append(b, 0x20, lp, 0x20, lmask, 0x68, 0x6A, 0x21, lp) // p += ctz
-		b = append(b, 0x0C, 0x03, 0x0B)                            // br $out; end
-		b = append(b, 0x20, lp)
-		b = i32Const(b, 16)
-		b = append(b, 0x6A, 0x21, lp, 0x0C, 0x00) // p += 16; br $S
-		b = append(b, 0x0B, 0x0B)                 // end loop; end if $k
+		w.get(lend)
+		w.i32(16)
+		w.op(0x4F) // ge_u
+		w.get(lp)
+		w.get(lend)
+		w.op(0x49, 0x71) // lt_u; and
+		w.ifThen()
+		w.b = emitMaskedTailProbe(w.b, exit, lp, lend, uint32(lv), lmask)
+		w.end()
+		w.br(out)
+		w.end()
+		w.get(lp)
+		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
+		w.set(uint32(lv))
+		w.b = emitShuftiMask(w.b, exit, lv, false)
+		w.tee(lmask)
+		w.ifThen()
+		w.get(lp)
+		w.get(lmask)
+		w.op(0x68, 0x6A) // p += ctz
+		w.set(lp)
+		w.br(out)
+		w.end()
+		w.get(lp)
+		w.i32(16)
+		w.op(0x6A)
+		w.set(lp)
+		w.br(probe)
+		w.end()
+		w.end()
 	}
-	return append(b, 0x0B, 0x0B) // end block $out; end if
+	w.end()
+	w.end()
 }
 
 // loopSkipNote is the report's line for the loop skip.
@@ -607,44 +619,51 @@ func (m *streamMatchEmit) loopSkipNote() string {
 
 // finishBody: (a, out) → i64.
 func (m *streamMatchEmit) finishBody(tableMemIdx int) []byte {
-	const la, lout, lfl = 0, 1, 2
-	b := []byte{0x01, 0x01, 0x7F}
-	b = append(b, 0x20, la)
-	b = smLoad(b, smFlags)
-	b = append(b, 0x22, lfl)
-	b = i32Const(b, smFinished)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = i64Const(b, streamStatus(abi.StreamFinished, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = i32Const(b, smFinished|smComplete)
-	b = smStore(b, smFlags)
+	const la, lout = 0, 1
+	w := newWbuf(2)
+	lfl := w.i32L()
+	w.aLoad(la, smFlags)
+	w.tee(lfl)
+	w.i32(smFinished)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
+	w.op(0x0F)
+	w.end()
+	w.get(la)
+	w.i32(smFinished | smComplete)
+	w.b = st32(w.b, smFlags)
 	// Complete before the end (dead): no match.
-	b = append(b, 0x20, lfl, 0x04, 0x40)
-	b = i64Const(b, 0)
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = smLoad(b, smState)
-	b = i32Const(b, m.rowBytes)
-	b = append(b, 0x6E) // i32.div_u: the row's state
-	b = appendTableLoad8uAt(b, m.acceptOff, tableMemIdx)
-	b = append(b, 0x45, 0x04, 0x40) // i32.eqz; if — the input may not end here
-	b = i64Const(b, 0)
-	b = append(b, 0x0F, 0x0B)
+	w.get(lfl)
+	w.ifThen()
+	w.b = i64c(w.b, 0)
+	w.op(0x0F)
+	w.end()
+	w.aLoad(la, smState)
+	w.i32(m.rowBytes)
+	w.op(0x6E) // i32.div_u: the row's state
+	w.b = appendTableLoad8uAt(w.b, m.acceptOff, tableMemIdx)
+	w.op(0x45) // i32.eqz — the input may not end here
+	w.ifThen()
+	w.b = i64c(w.b, 0)
+	w.op(0x0F)
+	w.end()
 	// The answer: the end of the input.
-	b = append(b, 0x20, lout, 0x20, la)
-	b = smLoad(b, smPos)
-	b = smStore(b, 0)
-	b = i64Const(b, 1)
-	return append(b, 0x0B)
+	w.get(lout)
+	w.aLoad(la, smPos)
+	w.b = st32(w.b, 0)
+	w.b = i64c(w.b, 1)
+	return w.endBody()
 }
 
 // rebaseBody: (a, y) → i32. Floor 0: nothing waits on a byte pushed.
 func (m *streamMatchEmit) rebaseBody() []byte {
-	b := []byte{0x00, 0x20, 0x00, 0x20, 0x01}
-	b = smStore(b, smPos)
-	b = i32Const(b, 0)
-	return append(b, 0x0B)
+	w := newWbuf(2)
+	w.get(0)
+	w.get(1)
+	w.b = st32(w.b, smPos)
+	w.i32(0)
+	return w.endBody()
 }
 
 // tableMemIdxFor is the table memory's index: 0 in a standalone module, 1 in

@@ -771,28 +771,19 @@ func nfaBuildInputMapSrc(prog *syntax.Prog, expanded []uint32, leftmostFirst boo
 	multiPattern := leftmostFirst && pBits != nil
 	for _, pc := range expanded {
 		inst := &prog.Inst[pc]
-		if leftmostFirst {
+		if leftmostFirst && isConsuming(inst) {
 			if widePattern {
 				if id := pIdx[pc]; id >= 0 && wideSeen[id] {
-					switch inst.Op {
-					case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
-						continue
-					}
+					continue
 				}
 			} else if multiPattern {
 				// Per-pattern suppression: skip this byte-consumer only if ALL
 				// of its pattern bits have already matched.
 				if bits := pBits[pc]; bits != 0 && seenMatchBits&bits == bits {
-					switch inst.Op {
-					case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
-						continue
-					}
-				}
-			} else if seenMatch {
-				switch inst.Op {
-				case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
 					continue
 				}
+			} else if seenMatch {
+				continue
 			}
 		}
 		if inst.Op == syntax.InstMatch {
@@ -2232,32 +2223,13 @@ func unionSortedU16(a, b []uint16) []uint16 {
 	return out
 }
 
-// maxMinimizeDFAPasses bounds minimizeDFA's iterative partition-refinement
-// loop. The loop is Moore-style, not Hopcroft's
-// algorithm despite this function's doc comment: it needs one full pass per
-// unit of "distinguishing depth", and a long near-linear-chain DFA (e.g. a
-// long literal or case-fold run — realistic secrets/URL-scanning patterns
-// stay in the tens of states; the fuzzer's 1656-character repro produced a
-// 1661-state, 1658-pass chain) forces close to n passes, each re-scanning
-// the not-yet-singleton remainder — O(n^2) total, independent of and
-// additional to newDFA's own (already memoized) subset-
-// construction cost. Past this many passes, minimization is abandoned
-// entirely: the function returns before ever mutating t, so the DFA is
-// emitted unminimized rather than partially refined — merging states from
-// an unconverged partition would be unsound (two states not yet proven
-// equivalent could still be distinguished by a later pass), so "stop early
-// and keep what we have" is not a safe option here; "stop early and change
-// nothing" is. This trades a handful of extra (unmerged) states in the
-// output table for bounded worst-case compile time — measured on a
-// fuzzer repro (1661 states, 1658 passes to convergence): the fully-linear chain
-// only distinguishes states 1-for-1 (1661 states minimize to 1660 — one
-// merge, total), so skipping minimization past the cap costs nothing in
-// table size for this pattern family, only compile time.
-const maxMinimizeDFAPasses = 256
+// minimizeCheck, when a test sets it, is handed each partition minimizeDFA
+// computes: the starting one (the accept signatures) and the final one, so
+// the test can check Hopcroft's against another minimizer's.
+var minimizeCheck func(t *dfaTable, start, final []int)
 
-// minimizeDFA applies Moore-style iterative partition refinement, merging
-// equivalent states (states that are indistinguishable from any starting
-// point). Modifies t in place.
+// minimizeDFA merges equivalent states (states indistinguishable from any
+// starting point) by Hopcroft's partition refinement. Modifies t in place.
 func minimizeDFA(t *dfaTable) {
 	n := t.numStates
 	if n <= 1 {
@@ -2324,77 +2296,46 @@ func minimizeDFA(t *dfaTable) {
 		classOf[s] = c
 	}
 
-	// ── Iterative partition refinement ────────────────────────────────────────
-	// Two states stay in the same class only if, for every input byte, their
-	// transitions land in the same class.  Repeat until stable.
-	// Dead state (-1 in transitions) is treated as its own implicit class (-1).
-	// Refinement only ever compares transition COLUMNS, and two bytes whose
-	// columns are identical from every state can never separate two states.
-	// So refine over one representative byte per equivalence class instead of
-	// all 256: the partition, and therefore the class numbering and the
-	// minimised table, are identical, but the inner loop shrinks by the
-	// compression ratio — which is 256/3 on the counted-repeat shapes where
-	// this function dominates a set compile.
+	// ── Partition refinement: Hopcroft's (hopcroftClasses, the streams' too) ──
+	// The coarsest partition that keeps the accept signatures above apart and
+	// is stable under every byte: two states stay together only if, for every
+	// byte, their transitions land in the same block. The dead state (-1 in
+	// transitions) is an extra state n with a label of its own, so it is
+	// always alone and, numbered by its first state, the last block. Two bytes
+	// whose columns are identical from every state can never separate two
+	// states, so the refinement runs over one byte per equivalence class.
+	// No pass limit: the Moore refinement this replaced gave up after 256
+	// passes and left a long chain (`.{0,870}`: 1,742 states, 871 minimized)
+	// unminimized — over max_dfa_states, so on Backtracking.
 	_, mcRep, _ := computeByteClasses(t)
-	buf := make([]byte, len(mcRep)*4) // reusable key buffer: 4 bytes per byte class
-	passes := 0
-	for {
-		passes++
-		if passes > maxMinimizeDFAPasses {
-			return // Too many refinement passes — abandon minimization, leave t as-is (see maxMinimizeDFAPasses).
-		}
-		// Bucket states by current class.
-		classes := make([][]int, numClasses)
-		for s := 0; s < n; s++ {
-			classes[classOf[s]] = append(classes[classOf[s]], s)
-		}
-
-		newClassOf := make([]int, n)
-		newNumClasses := 0
-		changed := false
-
-		for _, members := range classes {
-			if len(members) == 1 {
-				newClassOf[members[0]] = newNumClasses
-				newNumClasses++
-				continue
+	nc := len(mcRep)
+	trans := make([]int32, (n+1)*nc)
+	label := make([]int32, n+1)
+	for s := range n {
+		label[s] = int32(classOf[s]) //nolint:gosec // below n
+		for c, r := range mcRep {
+			x := t.transitions[s*256+r]
+			if x < 0 {
+				x = n
 			}
-			// For each member compute its transition-class fingerprint.
-			// Encode: 4 bytes per byte position; dead→0, class c→c+1 (uint32 LE).
-			keyToNew := make(map[string]int, 4)
-			for _, s := range members {
-				for c, rep := range mcRep {
-					next := t.transitions[s*256+rep]
-					var cv uint32
-					if next >= 0 {
-						cv = uint32(classOf[next]) + 1
-					}
-					buf[c*4] = byte(cv)
-					buf[c*4+1] = byte(cv >> 8)
-					buf[c*4+2] = byte(cv >> 16)
-					buf[c*4+3] = byte(cv >> 24)
-				}
-				// A map lookup keyed by string(someBytes) does not allocate;
-				// only the insert does, and that happens once per NEW class
-				// rather than once per state per pass.
-				nc, ok := keyToNew[string(buf)]
-				if !ok {
-					nc = newNumClasses
-					newNumClasses++
-					keyToNew[string(buf)] = nc
-				}
-				newClassOf[s] = nc
-			}
-			if len(keyToNew) > 1 {
-				changed = true
-			}
+			trans[s*nc+c] = int32(x) //nolint:gosec // at most n
 		}
-
-		classOf = newClassOf
-		numClasses = newNumClasses
-		if !changed {
-			break
-		}
+	}
+	label[n] = -1
+	for c := range nc {
+		trans[n*nc+c] = int32(n) //nolint:gosec // n states
+	}
+	var start []int
+	if minimizeCheck != nil {
+		start = append(start, classOf...)
+	}
+	to, num := hopcroftClasses(n+1, nc, trans, label)
+	for s := range n {
+		classOf[s] = int(to[s])
+	}
+	numClasses = num - 1
+	if minimizeCheck != nil {
+		minimizeCheck(t, start, classOf)
 	}
 
 	if numClasses >= n {
@@ -2547,30 +2488,17 @@ func minimizeDFA(t *dfaTable) {
 // mode, and u16 ⇒ >256 states ⇒ always over the 32 KB budget). Compile-time
 // cost only.
 func computeByteClasses(t *dfaTable) (classMap [256]byte, classRep []int, numClasses int) {
-	sigToClass := map[string]int{}
-	sig := make([]byte, 2*t.numStates)
-
-	for b := 0; b < 256; b++ {
+	classMap, classRep = byteClassesBy(func(sig []byte, b int) []byte {
 		for gs := 0; gs < t.numStates; gs++ {
 			enc := 0 // WASM state encoding: 0=dead, 1..N=valid
 			if next := t.transitions[gs*256+b]; next >= 0 {
 				enc = next + 1
 			}
-			sig[2*gs] = byte(enc)
-			sig[2*gs+1] = byte(enc >> 8)
+			sig = append(sig, byte(enc), byte(enc>>8))
 		}
-		key := string(sig)
-		if id, ok := sigToClass[key]; ok {
-			classMap[b] = byte(id)
-		} else {
-			id = len(sigToClass)
-			sigToClass[key] = id
-			classRep = append(classRep, b)
-			classMap[b] = byte(id)
-		}
-	}
-	numClasses = len(sigToClass)
-	return
+		return sig
+	})
+	return classMap, classRep, len(classRep)
 }
 
 // --------------------------------------------------------------------------
@@ -4745,7 +4673,7 @@ func emitCharExitMask(b []byte, exitBytes, allowSet []byte, chunk byte) []byte {
 	if allowSet != nil {
 		return emitShuftiStopMask(b, allowSet, chunk)
 	}
-	return emitBulkSkipExitMask(b, exitBytes, chunk)
+	return emitShuftiMask(b, exitBytes, chunk, false)
 }
 
 // countUTF8Dominants counts the dominant states the UTF-8 skip serves.
@@ -7465,7 +7393,7 @@ func emitHystBulkSkipRotated(b []byte, info dominantInfo,
 	if len(info.selfLoopSet) > 0 {
 		b = emitShuftiStopMask(b, info.selfLoopSet, chunkLocal)
 	} else {
-		b = emitBulkSkipExitMask(b, info.exitBytes, chunkLocal)
+		b = emitShuftiMask(b, info.exitBytes, chunkLocal, false)
 	}
 	b = append(b, 0x22, tmpLocal)
 	b = append(b, 0x45)       // i32.eqz
@@ -7892,28 +7820,6 @@ func hasUTF8Dominant(infos []dominantInfo) bool {
 	return false
 }
 
-// emitBulkSkipBoundsExit emits a bulk skip's `pos + 17 > len` exit, with the
-// optional hook (emitDominantBulkSkipHooked).
-func emitBulkSkipBoundsExit(b []byte, posLocal, lenLocal byte, onBoundsExit func([]byte) []byte) []byte {
-	// if pos + 17 > len: br $bulk_done (depth 1)
-	b = append(b, 0x20, posLocal)
-	b = append(b, 0x41, 0x11) // i32.const 17
-	b = append(b, 0x6A)
-	b = append(b, 0x20, lenLocal)
-	b = append(b, 0x4B) // i32.gt_u
-	if onBoundsExit == nil {
-		b = append(b, 0x0D, 0x01) // br_if $bulk_done
-	} else {
-		// Same branch, wrapped so the hook runs on the way out. Depths shift
-		// by one inside the `if`: $bulk_done is now 2 (if, loop, block).
-		b = append(b, 0x04, 0x40) // if (void)
-		b = onBoundsExit(b)
-		b = append(b, 0x0C, 0x02) // br $bulk_done
-		b = append(b, 0x0B)       // end if
-	}
-	return b
-}
-
 // emitBulkSkipLoadChunk emits chunk = v128.load(ptr + pos + 1).
 func emitBulkSkipLoadChunk(b []byte, ptrLocal, posLocal, chunkLocal byte) []byte {
 	b = append(b, 0x20, ptrLocal)
@@ -7923,59 +7829,6 @@ func emitBulkSkipLoadChunk(b []byte, ptrLocal, posLocal, chunkLocal byte) []byte
 	b = append(b, 0x6A)
 	b = append(b, 0xFD, 0x00, 0x00, 0x00)
 	b = append(b, 0x21, chunkLocal)
-	return b
-}
-
-// emitBulkSkipExitMask pushes the i32 bitmask of the chunk's lanes holding an
-// exit byte.
-func emitBulkSkipExitMask(b []byte, exitBytes []byte, chunkLocal byte) []byte {
-	switch {
-	case len(exitBytes) == 0:
-		// No ASCII exit (a character loop only): no lane stops.
-		b = append(b, 0x41, 0x00) // i32.const 0
-	case len(exitBytes) == 1:
-		// Single exit byte: m = bitmask(eq(chunk, splat(exit))).
-		b = append(b, 0x20, chunkLocal)
-		b = append(b, 0x41)
-		b = utils.AppendSLEB128(b, int32(exitBytes[0]))
-		b = append(b, 0xFD, 0x0F) // i8x16.splat
-		b = append(b, 0xFD, 0x23) // i8x16.eq
-		b = append(b, 0xFD, 0x64) // i8x16.bitmask → i32
-	default:
-		// 2..8 exit bytes: Shufti nibble lookup.
-		// Build T_lo and T_hi: bit i is set in T_lo[lo] iff exitBytes[i] has low nibble lo.
-		var tLo, tHi [16]byte
-		for i, eb := range exitBytes {
-			bit := byte(1) << uint(i)
-			tLo[eb&0x0F] |= bit
-			tHi[eb>>4] |= bit
-		}
-		// v128.const T_lo (16 bytes inline) then swizzle(T_lo, chunk & 0x0F).
-		b = append(b, 0xFD, 0x0C) // v128.const
-		b = append(b, tLo[:]...)
-		b = append(b, 0x20, chunkLocal)
-		b = append(b, 0x41, 0x0F) // i32.const 0x0F
-		b = append(b, 0xFD, 0x0F) // i8x16.splat
-		b = append(b, 0xFD, 0x4E) // v128.and  → chunk & 0x0F
-		b = append(b, 0xFD, 0x0E) // i8x16.swizzle → T_lo[chunk & 0x0F]
-
-		// swizzle(T_hi, chunk >> 4).
-		b = append(b, 0xFD, 0x0C) // v128.const
-		b = append(b, tHi[:]...)
-		b = append(b, 0x20, chunkLocal)
-		b = append(b, 0x41, 0x04) // i32.const 4
-		b = append(b, 0xFD, 0x6D) // i8x16.shr_u → chunk >> 4
-		b = append(b, 0xFD, 0x0E) // i8x16.swizzle → T_hi[chunk >> 4]
-
-		// match = lo_bits & hi_bits.
-		b = append(b, 0xFD, 0x4E) // v128.and
-
-		// m = bitmask(match != 0).
-		b = append(b, 0x41, 0x00) // i32.const 0
-		b = append(b, 0xFD, 0x0F) // i8x16.splat
-		b = append(b, 0xFD, 0x24) // i8x16.ne
-		b = append(b, 0xFD, 0x64) // i8x16.bitmask → i32
-	}
 	return b
 }
 
@@ -8032,7 +7885,7 @@ func emitUTF8BulkSkip(b []byte, info dominantInfo, updateLastAccept bool,
 	b = emitUTF8SkipTail(b, info.exitBytes, nil, posLocal, lenLocal, ptrLocal, chunkLocal, tmpLocal, errLocal, true, 2)
 	b = append(b, 0x0B) // end if
 	b = emitBulkSkipLoadChunk(b, ptrLocal, posLocal, chunkLocal)
-	b = emitBulkSkipExitMask(b, info.exitBytes, chunkLocal)
+	b = emitShuftiMask(b, info.exitBytes, chunkLocal, false)
 	b = append(b, 0x21, tmpLocal) // tmp = exit lanes
 
 	// An all-ASCII chunk: the byte skip's step.
@@ -8529,8 +8382,8 @@ var (
 // `<([a-z]+)>` over "<abc>" made two attempts, both of which did nothing but
 // evaluate the bounds check and update a counter.
 //
-// A nil hook emits the original `br_if $bulk_done` byte for byte, so the seven
-// callers that do not want it keep their exact previous bytes.
+// The bounds exit also probes the bytes left (emitDominantTailExit), so a run
+// that reaches the input's end ends there in one step.
 func emitDominantBulkSkipHooked(b []byte, info dominantInfo, updateLastAccept bool,
 	posLocal, lenLocal, lastAcceptLocal,
 	ptrLocal, chunkLocal, tmpLocal, errLocal byte,
@@ -8548,7 +8401,7 @@ func emitDominantBulkSkipHooked(b []byte, info dominantInfo, updateLastAccept bo
 	// loop $bulk_outer
 	b = append(b, 0x03, 0x40)
 
-	b = emitBulkSkipBoundsExit(b, posLocal, lenLocal, onBoundsExit)
+	b = emitDominantTailExit(b, info, posLocal, lenLocal, ptrLocal, chunkLocal, onBoundsExit)
 	b = emitBulkSkipLoadChunk(b, ptrLocal, posLocal, chunkLocal)
 	if len(info.selfLoopSet) > 0 {
 		// Self-loop set is the small (≤64, Shufti-cap) side, not
@@ -8558,7 +8411,7 @@ func emitDominantBulkSkipHooked(b []byte, info dominantInfo, updateLastAccept bo
 		// the ctz/pos-advance logic below needs.
 		b = emitShuftiStopMask(b, info.selfLoopSet, chunkLocal)
 	} else {
-		b = emitBulkSkipExitMask(b, info.exitBytes, chunkLocal)
+		b = emitShuftiMask(b, info.exitBytes, chunkLocal, false)
 	}
 
 	// local.tee tmpLocal (keep mask on stack)
@@ -8600,6 +8453,45 @@ func emitDominantBulkSkipHooked(b []byte, info dominantInfo, updateLastAccept bo
 		b = append(b, 0x21, lastAcceptLocal)
 	}
 	return b
+}
+
+// emitDominantTailExit is the dominant skip's BOUNDS EXIT: when fewer than
+// 17 bytes remain, the hook (if any) runs, and then — when at least one byte
+// is left past pos and the input holds 16 — one masked probe over the input's
+// last 16 bytes (emitTailProbeMask, the streams' tail probe) moves pos to the
+// last byte before the first stop byte, or to len − 1 when there is none. A
+// run reaching the input's end ended there byte by byte before (url-parse
+// −12% to −25% fuel; an 11-byte input `.+` +3.8%).
+func emitDominantTailExit(b []byte, info dominantInfo, pos, lenL, ptr, chunk byte,
+	onBoundsExit func([]byte) []byte) []byte {
+	p, n := uint32(pos), uint32(lenL)
+	// if pos + 17 > len
+	b = append(i32c(lget(b, p), 17), 0x6A)
+	b = append(lget(b, n), 0x4B, 0x04, 0x40) // gt_u, if
+	if onBoundsExit != nil {
+		b = onBoundsExit(b)
+	}
+	// if len − pos > 1 && len > 15
+	b = append(i32c(append(lget(lget(b, n), p), 0x6B), 1), 0x4A) // gt_s
+	b = append(i32c(lget(b, n), 15), 0x4B, 0x71, 0x04, 0x40)     // gt_u, and, if
+	b = emitTailProbeMask(b,
+		func(b []byte) []byte { return append(i32c(append(lget(lget(b, uint32(ptr)), n), 0x6A), 16), 0x6B) },
+		func(b []byte) []byte {
+			if len(info.selfLoopSet) > 0 {
+				return emitShuftiStopMask(b, info.selfLoopSet, chunk)
+			}
+			return emitShuftiMask(b, info.exitBytes, chunk, false)
+		},
+		// lane of pos + 1: pos + 1 − (len − 16)
+		func(b []byte) []byte { return append(i32c(append(lget(lget(b, p), n), 0x6B), 17), 0x6A) },
+		uint32(chunk))
+	// pos = len − 17 + ctz(m | 0x10000): the bit past the lanes stands for
+	// "every byte left crossed", which gives len − 1
+	b = append(i32c(b, 0x10000), 0x72, 0x68)
+	b = lset(append(i32c(append(lget(b, n), 0x6A), 17), 0x6B), p)
+	b = append(b, 0x0B)       // end if
+	b = append(b, 0x0C, 0x02) // br $bulk_done
+	return append(b, 0x0B)    // end if
 }
 
 // emitImmAcceptCheckFindMid emits: if state u<= immAcceptLimit: last_accept=pos+1; br brDepth.

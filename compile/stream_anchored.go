@@ -56,9 +56,7 @@ func (a *anchoredAuto) at(state, c int) int { return state*len(a.reps) + int(a.c
 func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 	prog := rp.prog
 	a := &anchoredAuto{prog: prog}
-	var tmp streamAuto
-	streamByteClasses(&tmp, []*syntax.Prog{prog}, false)
-	a.classOf, a.reps = tmp.classOf, tmp.reps
+	a.classOf, a.reps = progByteClasses(prog, false)
 	idx := map[string]int32{}
 	add := func(s *anState) (int32, error) {
 		b := []byte{byte(s.ctx)}
@@ -81,37 +79,20 @@ func buildAnchoredAuto(rp resolvedProg, limit int) (*anchoredAuto, error) {
 	if a.start, err = add(&anState{pcs: []uint32{uint32(prog.Start)}, ctx: skBound}); err != nil {
 		return nil, err
 	}
-	seen := make([]uint32, len(prog.Inst))
-	gen := uint32(0)
+	walk := newProgWalk(prog)
 	closure := func(list []uint32, ctx, next int8) (cons []uint32, hit bool) {
-		flag := syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next))
-		gen++
-		var visit func(pc uint32)
-		visit = func(pc uint32) {
-			if seen[pc] == gen {
-				return
-			}
-			seen[pc] = gen
-			in := &prog.Inst[pc]
-			switch in.Op {
-			case syntax.InstAlt, syntax.InstAltMatch:
-				visit(in.Out)
-				visit(in.Arg)
-			case syntax.InstNop, syntax.InstCapture:
-				visit(in.Out)
-			case syntax.InstEmptyWidth:
-				if syntax.EmptyOp(in.Arg)&^flag == 0 {
-					visit(in.Out)
-				}
-			case syntax.InstMatch:
-				hit = true
-			case syntax.InstFail:
-			default:
-				cons = append(cons, pc)
-			}
-		}
+		// Not walk.consuming: a whole-input match is judged at the end of the
+		// input alone, so a Match on the way cuts nothing.
+		walk.begin(syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next)))
 		for _, pc := range list {
-			visit(pc)
+			walk.from(pc, func(pc uint32, match bool) bool {
+				if match {
+					hit = true
+				} else {
+					cons = append(cons, pc)
+				}
+				return true
+			})
 		}
 		return cons, hit
 	}

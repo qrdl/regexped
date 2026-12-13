@@ -30,16 +30,15 @@ func streamTypeName(funcName string) string {
 	return strings.TrimSuffix(iterTypeName(funcName), "Iter") + "Stream"
 }
 
-// rustStreamErrors are the error variants a streaming config's Error gains,
-// with their Display text (derived names: the abi constants').
-var rustStreamErrors = []struct{ name, doc, msg string }{
-	{"StreamFinished", "push or finish after finish.", "regexped: the stream is finished: push or finish after finish"},
-	{"BelowFloor", "rebase(y) with y below the keep count; nothing changed.", "regexped: rebase below the stream's floor (the keep count); nothing changed"},
-	{"PositionOverflow", "a push would take a position past 2^32 - 1; nothing taken: rebase first.", "regexped: a stream position would pass 2^32 - 1; rebase first"},
-	{"UnboundedBufferCap", "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.", "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
-	{"RebaseNotNow", "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.", "regexped: rebase is allowed only on a new stream or after NeedInput, before a push takes a byte"},
-	{"AttemptTooOld", "an attempt has been alive for more than 2^31 bytes. The stream is dead.", "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
-	{"Stream(i32)", "a stream status this stub does not know: the module was built from another config.", ""},
+// rustStreamErrorDocs document the error variants a streaming config's Error
+// gains.
+var rustStreamErrorDocs = map[string]string{
+	"StreamFinished":     "push or finish after finish.",
+	"BelowFloor":         "rebase(y) with y below the keep count; nothing changed.",
+	"PositionOverflow":   "a push would take a position past 2^32 - 1; nothing taken: rebase first.",
+	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
+	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
+	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;
@@ -48,13 +47,12 @@ var rustStreamErrors = []struct{ name, doc, msg string }{
 func rustStreamErrorPreamble(statusMap bool) string {
 	p := rustErrorPreamble()
 	var vars, arms strings.Builder
-	for _, e := range rustStreamErrors {
-		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", e.doc, e.name)
-		if e.msg != "" {
-			fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, e.msg)
-		}
+	for _, e := range streamErrors {
+		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", rustStreamErrorDocs[e.name], e.name)
+		fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, strings.Replace(e.msg, "need-input", "NeedInput", 1))
 	}
-	arms.WriteString("            Error::Stream(code) => write!(f, \"regexped: unknown stream status {code}: the module and the stub were generated from different configs\"),\n")
+	vars.WriteString("    /// A stream: a stream status this stub does not know: the module was built from another config.\n    Stream(i32),\n")
+	arms.WriteString("            Error::Stream(code) => write!(f, \"" + streamStatusMsg + " {code}" + streamStatusMsgEnd + "\"),\n")
 	p = strings.Replace(p, "    OutOfOrder,\n}\n", "    OutOfOrder,\n"+vars.String()+"}\n", 1)
 	p = strings.Replace(p, "            #[allow(unreachable_patterns)]\n", arms.String()+"            #[allow(unreachable_patterns)]\n", 1)
 	shared := rustStreamShared()
@@ -66,7 +64,7 @@ func rustStreamErrorPreamble(statusMap bool) string {
 
 // rustStreamShared are the types every stream shares.
 func rustStreamShared() string {
-	return fmt.Sprintf(`/// What a stream's step yields.
+	return streamErrorText().Replace(`/// What a stream's step yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step<M> {
     /// A match: (start, end) for a find stream, the input's end for a match stream.
@@ -93,17 +91,17 @@ pub enum Pushed {
 /// The Error of a stream status.
 fn rx_stream_error(code: i32) -> Error {
     match code {
-        %d => Error::StreamFinished,
-        %d => Error::BelowFloor,
-        %d => Error::PositionOverflow,
-        %d => Error::UnboundedBufferCap,
-        %d => Error::RebaseNotNow,
-        %d => Error::AttemptTooOld,
+        {CODE:StreamFinished} => Error::StreamFinished,
+        {CODE:BelowFloor} => Error::BelowFloor,
+        {CODE:PositionOverflow} => Error::PositionOverflow,
+        {CODE:UnboundedBufferCap} => Error::UnboundedBufferCap,
+        {CODE:RebaseNotNow} => Error::RebaseNotNow,
+        {CODE:AttemptTooOld} => Error::AttemptTooOld,
         c => Error::Stream(c),
     }
 }
 
-`, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow, abi.StreamUnboundedBufferCap, abi.StreamRebaseNotNow, abi.StreamAttemptTooOld)
+`)
 }
 
 // rustStreamCount is the stream's take / give on the max_memory count, or

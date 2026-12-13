@@ -239,8 +239,7 @@ func mostBytesTo(p *syntax.Prog, prev [][]uint32, c uint32) (int, bool) {
 				m = max(m, most(s))
 			}
 		}
-		switch p.Inst[pc].Op {
-		case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+		if isConsuming(&p.Inst[pc]) {
 			m++
 		}
 		state[pc], memo[pc] = done, m

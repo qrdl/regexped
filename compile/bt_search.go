@@ -49,27 +49,7 @@ func btSearchFor(o *CompileOptions) *btSearch {
 	return &btSearch{g: r.g, epochP1: r.epochP1}
 }
 
-func (c *btSearch) blk(b []byte) []byte { return appendGlobalGet(b, c.g) }
-
-// load32 / store32 / load64 / store64 address the block's field; the block's
-// address must already be on the stack. The block lives in the memory the
-// input does (memory 0).
-func (c *btSearch) load32(b []byte, field uint32) []byte {
-	b = append(b, 0x28, 0x02)
-	return utils.AppendULEB128(b, field)
-}
-func (c *btSearch) store32(b []byte, field uint32) []byte {
-	b = append(b, 0x36, 0x02)
-	return utils.AppendULEB128(b, field)
-}
-func (c *btSearch) load64(b []byte, field uint32) []byte {
-	b = append(b, 0x29, 0x03)
-	return utils.AppendULEB128(b, field)
-}
-func (c *btSearch) store64(b []byte, field uint32) []byte {
-	b = append(b, 0x37, 0x03)
-	return utils.AppendULEB128(b, field)
-}
+func (c *btSearch) blk(b []byte) []byte { return gget(b, c.g) }
 
 const (
 	btSearchState   = abi.SearchBTStateOff   // i32: abi.SearchBTNew / Live / Tripped
@@ -93,7 +73,7 @@ func (c *btSearch) emitFindEntry(b []byte, blk, tmp, workLocal uint32, k, n int,
 	b = utils.AppendULEB128(b, blk) // local.tee blk
 	b = append(b, 0x04, 0x40)       // if blk
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchState)
+	b = ld32(b, btSearchState)
 	b = append(b, 0x22)
 	b = utils.AppendULEB128(b, tmp) // local.tee tmp
 	b = append(b, 0x41, abi.SearchBTTripped, 0x46)
@@ -103,7 +83,7 @@ func (c *btSearch) emitFindEntry(b []byte, blk, tmp, workLocal uint32, k, n int,
 	b = btLocalGet(b, tmp)
 	b = append(b, 0x04, 0x40) // if state == 1: the search's budget
 	b = btLocalGet(b, blk)
-	b = c.load64(b, btSearchWork)
+	b = ld64(b, btSearchWork)
 	b = append(b, 0x21)
 	b = utils.AppendULEB128(b, workLocal)
 	b = append(b, 0x05) // else: a new search
@@ -113,10 +93,10 @@ func (c *btSearch) emitFindEntry(b []byte, blk, tmp, workLocal uint32, k, n int,
 	// and the next call's `--work == 0` would start at −1 and never trip.
 	b = btLocalGet(b, blk)
 	b = btLocalGet(b, workLocal)
-	b = c.store64(b, btSearchWork)
+	b = st64(b, btSearchWork)
 	b = btLocalGet(b, blk)
 	b = append(b, 0x41, abi.SearchBTLive)
-	b = c.store32(b, btSearchState)
+	b = st32(b, btSearchState)
 	b = append(b, 0x0B)
 	b = append(b, 0x05) // else: no block, this call's budget
 	b = init(b)
@@ -129,7 +109,7 @@ func (c *btSearch) emitFindSave(b []byte, blk, workLocal uint32) []byte {
 	b = append(b, 0x04, 0x40)
 	b = btLocalGet(b, blk)
 	b = btLocalGet(b, workLocal)
-	b = c.store64(b, btSearchWork)
+	b = st64(b, btSearchWork)
 	return append(b, 0x0B)
 }
 
@@ -139,7 +119,7 @@ func (c *btSearch) emitFindTripped(b []byte, blk uint32) []byte {
 	b = append(b, 0x04, 0x40)
 	b = btLocalGet(b, blk)
 	b = append(b, 0x41, abi.SearchBTTripped)
-	b = c.store32(b, btSearchState)
+	b = st32(b, btSearchState)
 	b = emitBumpEpoch(b, c.epochP1)
 	return append(b, 0x0B)
 }
@@ -156,13 +136,13 @@ func (c *btSearch) emitFallbackPlace(b []byte, d *btDyn, blk, origin uint32, unk
 	b = btLocalGet(b, blk)
 	b = append(b, 0x04, 0x7F) // if blk (result i32)
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchMemo)
+	b = ld32(b, btSearchMemo)
 	b = append(b, 0x22)
 	b = utils.AppendULEB128(b, d.memoBase) // tee memoBase
 	b = append(b, 0x04, 0x7F)              // if memo (result i32)
 	// cap >= (len + 1) × rowBytes, in i64
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchMemoCap)
+	b = ld32(b, btSearchMemoCap)
 	b = append(b, 0xAD, 0x20, localLen, 0xAD, 0x42, 0x01, 0x7C, 0x42)
 	b = utils.AppendSLEB128_64(b, int64(d.rowBytes))
 	b = append(b, 0x7E, 0x5A) // i64.mul; i64.ge_u
@@ -184,14 +164,14 @@ func (c *btSearch) emitFallbackPlace(b []byte, d *btDyn, blk, origin uint32, unk
 	// caller's mistake — clears the rows it reads and records its own, so the
 	// old text's marks cannot hide a match in the new one.
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchText)
+	b = ld32(b, btSearchText)
 	b = append(b, 0x20, localPtr, 0x47) // i32.ne
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchTextLen)
+	b = ld32(b, btSearchTextLen)
 	b = append(b, 0x20, localLen, 0x41, 0x01, 0x6A, 0x47, 0x72) // len + 1; i32.ne; i32.or
 	b = append(b, 0x04, 0x40)                                   // if another text, or none yet
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchTextLen)
+	b = ld32(b, btSearchTextLen)
 	b = append(b, 0x04, 0x40) // if another text: drop its marks
 	b = btLocalGet(b, d.memoBase)
 	b = append(b, 0x41, 0x00)
@@ -202,10 +182,10 @@ func (c *btSearch) emitFallbackPlace(b []byte, d *btDyn, blk, origin uint32, unk
 	b = append(b, 0x0B)
 	b = btLocalGet(b, blk)
 	b = append(b, 0x20, localPtr)
-	b = c.store32(b, btSearchText)
+	b = st32(b, btSearchText)
 	b = btLocalGet(b, blk)
 	b = append(b, 0x20, localLen, 0x41, 0x01, 0x6A)
-	b = c.store32(b, btSearchTextLen)
+	b = st32(b, btSearchTextLen)
 	b = append(b, 0x0B)
 	// The frame stack: this call's, at the scratch base — but never below the
 	// search's memo. A generated stub raises the scratch base past every
@@ -247,10 +227,10 @@ func (c *btSearch) emitMemoTwinDispatch(b []byte, blk uint32, rowBytes int32, ca
 	b = utils.AppendULEB128(b, blk) // local.tee blk
 	b = append(b, 0x04, 0x40)       // if blk
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchMemo)
+	b = ld32(b, btSearchMemo)
 	b = append(b, 0x04, 0x40) // if memo
 	b = btLocalGet(b, blk)
-	b = c.load32(b, btSearchMemoCap)
+	b = ld32(b, btSearchMemoCap)
 	b = append(b, 0xAD, 0x20, localLen, 0xAD, 0x42, 0x01, 0x7C, 0x42)
 	b = utils.AppendSLEB128_64(b, int64(rowBytes))
 	b = append(b, 0x7E, 0x5A) // i64.mul; i64.ge_u
@@ -310,7 +290,7 @@ func (c *btSearch) emitCapEntry(b []byte, callOffs *[]int) []byte {
 	b = c.blk(b)
 	b = append(b, 0x04, 0x40)
 	b = c.blk(b)
-	b = c.load32(b, btSearchCapSt)
+	b = ld32(b, btSearchCapSt)
 	b = append(b, 0x41, abi.SearchBTTripped, 0x46)
 	b = append(b, 0x04, 0x40)
 	b = emitBTFallbackCall(b, 3, callOffs)
@@ -324,7 +304,7 @@ func (c *btSearch) emitCapTripped(b []byte) []byte {
 	b = append(b, 0x04, 0x40)
 	b = c.blk(b)
 	b = append(b, 0x41, abi.SearchBTTripped)
-	b = c.store32(b, btSearchCapSt)
+	b = st32(b, btSearchCapSt)
 	return append(b, 0x0B)
 }
 

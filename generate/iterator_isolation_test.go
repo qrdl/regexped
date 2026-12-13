@@ -645,7 +645,7 @@ func TestJSSetSearchBlocksAtRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	if !strings.Contains(src, "const _sd = _align(_bump)") {
+	if !strings.Contains(src, "_sd = _region(") {
 		t.Fatal("the set iterator hands no search blocks over: the split member kept no notes")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "stubs.js"), []byte(src), 0o644); err != nil {
@@ -802,7 +802,7 @@ func TestJSBacktrackingBudgetPerSearchAtRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	if !strings.Contains(src, "const _sd = _align(_bump)") {
+	if !strings.Contains(src, "_sd = _region(") {
 		t.Fatal("the set iterator hands no search blocks over: the Backtracking member keeps no budget per search")
 	}
 	if !strings.Contains(src, "_btmemo(_inBase, _blk, len,") {
@@ -1239,7 +1239,7 @@ console.log('OK ' + checks);
 			if err != nil {
 				t.Fatalf("generate: %v", err)
 			}
-			if !strings.Contains(src, "owner: _inBase") {
+			if !strings.Contains(src, ", _inBase).at") {
 				t.Fatal("the split set's descriptor is not an owned region: the test would not reach it")
 			}
 			if ext == "ts" {

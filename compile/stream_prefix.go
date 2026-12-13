@@ -162,211 +162,242 @@ func buildStreamPrefixEmit(re config.PatternEntry, rp resolvedProg, tableBase in
 
 // openBody: (a, a_size) → i32.
 func (m *streamPrefixEmit) openBody() []byte {
-	b := []byte{0x00}
-	b = append(b, 0x20, 0x01)
-	b = i32Const(b, spBlockBytes)
-	b = append(b, 0x49, 0x04, 0x40) // i32.lt_u; if
-	b = i32Const(b, abi.StreamBlockTooSmall)
-	b = append(b, 0x0F, 0x0B)
+	w := newWbuf(2)
+	w.get(1)
+	w.i32(spBlockBytes)
+	w.op(0x49) // i32.lt_u
+	w.ifThen()
+	w.i32(abi.StreamBlockTooSmall)
+	w.op(0x0F)
+	w.end()
 	flags := int32(0)
 	if m.startDead {
 		flags = smComplete
 	}
 	for _, f := range [][2]int32{{spRow, m.start}, {spPos, 0}, {spFlags, flags}, {spEnd, 0}} {
-		b = append(b, 0x20, 0x00)
-		b = i32Const(b, f[1])
-		b = smStore(b, uint32(f[0])) //nolint:gosec // a small offset
+		w.get(0)
+		w.i32(f[1])
+		w.b = st32(w.b, uint32(f[0])) //nolint:gosec // a small offset
 	}
-	b = i32Const(b, 0)
-	return append(b, 0x0B)
+	w.i32(0)
+	return w.endBody()
 }
 
 // pushBody: (a, ptr, len, out) → i64.
 func (m *streamPrefixEmit) pushBody(tableMemIdx int) []byte {
-	const (
-		la, lptr, llen, lout = 0, 1, 2, 3
-		lrow, lp, lend, le   = 4, 5, 6, 7
-	)
-	b := []byte{0x01, 0x04, 0x7F} // 4 i32 locals
+	const la, lptr, llen, lout = 0, 1, 2, 3
+	w := newWbuf(4)
+	var lrow, lp, lend, le uint32
+	w.i32s(&lrow, &lp, &lend, &le)
 	// Finished → StreamFinished; complete → COMPLETE, nothing scanned.
-	b = append(b, 0x20, la)
-	b = smLoad(b, spFlags)
-	b = i32Const(b, smComplete|smFinished)
-	b = append(b, 0x71, 0x04, 0x40) // i32.and; if
-	b = append(b, 0x20, la)
-	b = smLoad(b, spFlags)
-	b = i32Const(b, smFinished)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = i64Const(b, streamStatus(abi.StreamFinished, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = i64Const(b, streamStatus(abi.StreamComplete, 0))
-	b = append(b, 0x0F, 0x0B)
+	w.aLoad(la, spFlags)
+	w.i32(smComplete | smFinished)
+	w.op(0x71) // i32.and
+	w.ifThen()
+	w.aLoad(la, spFlags)
+	w.i32(smFinished)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
+	w.op(0x0F)
+	w.end()
+	w.b = i64c(w.b, streamStatus(abi.StreamComplete, 0))
+	w.op(0x0F)
+	w.end()
 	// pos + len past 2^32 - 1 → StreamPositionOverflow, nothing taken.
-	b = append(b, 0x20, la)
-	b = append(b, 0x35, 0x02) // i64.load32_u align=2
-	b = utils.AppendULEB128(b, spPos)
-	b = append(b, 0x20, llen, 0xAD, 0x7C) // i64.extend_i32_u; i64.add
-	b = i64Const(b, 0xFFFFFFFF)
-	b = append(b, 0x56, 0x04, 0x40) // i64.gt_u; if
-	b = i64Const(b, streamStatus(abi.StreamPositionOverflow, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spRow)
-	b = append(b, 0x21, lrow)
-	b = append(b, 0x20, lptr, 0x21, lp)
-	b = append(b, 0x20, lptr, 0x20, llen, 0x6A, 0x21, lend)
+	w.get(la)
+	w.op(0x35, 0x02) // i64.load32_u align=2
+	w.b = utils.AppendULEB128(w.b, spPos)
+	w.get(llen)
+	w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
+	w.b = i64c(w.b, 0xFFFFFFFF)
+	w.op(0x56) // i64.gt_u
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamPositionOverflow, 0))
+	w.op(0x0F)
+	w.end()
+	w.aLoad(la, spRow)
+	w.set(lrow)
+	w.get(lptr)
+	w.set(lp)
+	w.get(lptr)
+	w.get(llen)
+	w.op(0x6A)
+	w.set(lend)
 	// complete: the flags COMPLETE, the answers n.
-	complete := func(b []byte, n uint32) []byte {
-		b = append(b, 0x20, la)
-		b = i32Const(b, smComplete)
-		b = smStore(b, spFlags)
-		b = i64Const(b, streamStatus(abi.StreamComplete, n))
-		return append(b, 0x0F)
+	complete := func(n uint32) {
+		w.get(la)
+		w.i32(smComplete)
+		w.b = st32(w.b, spFlags)
+		w.b = i64c(w.b, streamStatus(abi.StreamComplete, n))
+		w.op(0x0F)
 	}
-	b = append(b, 0x02, 0x40, 0x03, 0x40) // block $done; loop $L
-	b = append(b, 0x20, lp, 0x20, lend, 0x46, 0x0D, 0x01)
+	done := w.block()
+	byByte := w.loop()
+	w.get(lp)
+	w.get(lend)
+	w.op(0x46)
+	w.brIf(done)
 	// e = trans[row + cmap[*p]]
-	b = append(b, 0x20, lrow)
-	b = append(b, 0x20, lp, 0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
-	b = appendTableLoad8uAt(b, m.cmapOff, tableMemIdx)
+	w.get(lrow)
+	w.get(lp)
+	w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+	w.b = appendTableLoad8uAt(w.b, m.cmapOff, tableMemIdx)
 	if !m.cm4 {
-		b = i32Const(b, 2)
-		b = append(b, 0x74) // i32.shl
+		w.i32(2)
+		w.op(0x74) // i32.shl
 	}
-	b = append(b, 0x6A)
-	b = appendTableLoad32(b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
-	b = append(b, 0x22, le)                                   // local.tee e
-	b = i32Const(b, pfNoMatch)
-	b = append(b, 0x4F, 0x04, 0x40) // i32.ge_u; if — an action
+	w.op(0x6A)
+	w.b = appendTableLoad32(w.b, tableMemIdx, uint32(m.transOff)) //nolint:gosec // a table address
+	w.tee(le)
+	w.i32(pfNoMatch)
+	w.op(0x4F) // i32.ge_u — an action
+	w.ifThen()
 	// pfRec (the sign bit): the end is this byte's position.
-	b = append(b, 0x20, le)
-	b = i32Const(b, 0)
-	b = append(b, 0x48, 0x04, 0x40) // i32.lt_s; if
-	b = append(b, 0x20, la, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x20, lp, 0x20, lptr, 0x6B, 0x6A) // pos + (p − ptr)
-	b = smStore(b, spEnd)
-	b = append(b, 0x20, la)
-	b = i32Const(b, spRecorded)
-	b = smStore(b, spFlags)
-	b = append(b, 0x0B)
+	w.get(le)
+	w.i32(0)
+	w.op(0x48) // i32.lt_s
+	w.ifThen()
+	w.get(la)
+	w.aLoad(la, spPos)
+	w.get(lp)
+	w.get(lptr)
+	w.op(0x6B, 0x6A) // pos + (p − ptr)
+	w.b = st32(w.b, spEnd)
+	w.get(la)
+	w.i32(spRecorded)
+	w.b = st32(w.b, spFlags)
+	w.end()
 	// pfReport: the recorded end is the answer.
-	b = append(b, 0x20, le)
-	b = i32Const(b, pfReport)
-	b = append(b, 0x71, 0x04, 0x40) // i32.and; if
-	b = append(b, 0x20, lout, 0x20, la)
-	b = smLoad(b, spEnd)
-	b = smStore(b, 0)
-	b = complete(b, 1)
-	b = append(b, 0x0B)
+	w.get(le)
+	w.i32(pfReport)
+	w.op(0x71) // i32.and
+	w.ifThen()
+	w.get(lout)
+	w.aLoad(la, spEnd)
+	w.b = st32(w.b, 0)
+	complete(1)
+	w.end()
 	// pfNoMatch: no continuation can match.
-	b = append(b, 0x20, le)
-	b = i32Const(b, pfNoMatch)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = complete(b, 0)
-	b = append(b, 0x0B)
-	b = append(b, 0x0B) // end an action
-	b = append(b, 0x20, le)
-	b = i32Const(b, pfRowMask)
-	b = append(b, 0x71, 0x21, lrow) // row = e & mask
-	b = append(b, 0x20, lp)
-	b = i32Const(b, 1)
-	b = append(b, 0x6A, 0x21, lp)
-	b = append(b, 0x0C, 0x00) // br $L
-	b = append(b, 0x0B, 0x0B) // end loop; end block
+	w.get(le)
+	w.i32(pfNoMatch)
+	w.op(0x71)
+	w.ifThen()
+	complete(0)
+	w.end()
+	w.end() // an action
+	w.get(le)
+	w.i32(pfRowMask)
+	w.op(0x71) // row = e & mask
+	w.set(lrow)
+	w.get(lp)
+	w.i32(1)
+	w.op(0x6A)
+	w.set(lp)
+	w.br(byByte)
+	w.end()
+	w.end()
 	// Save the row and the next position; the keep count to out.
-	b = append(b, 0x20, la, 0x20, lrow)
-	b = smStore(b, spRow)
-	b = append(b, 0x20, la, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x20, llen, 0x6A)
-	b = smStore(b, spPos)
-	b = append(b, 0x20, lout)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spEnd)
-	b = append(b, 0x6B) // pos − end
-	b = i32Const(b, 0)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spFlags) // spRecorded, the only flag a scanning stream has
-	b = append(b, 0x1B)    // select
-	b = smStore(b, 0)
-	b = i64Const(b, 0)
-	return append(b, 0x0B)
+	w.get(la)
+	w.get(lrow)
+	w.b = st32(w.b, spRow)
+	w.get(la)
+	w.aLoad(la, spPos)
+	w.get(llen)
+	w.op(0x6A)
+	w.b = st32(w.b, spPos)
+	w.get(lout)
+	w.aLoad(la, spPos)
+	w.aLoad(la, spEnd)
+	w.op(0x6B) // pos − end
+	w.i32(0)
+	w.aLoad(la, spFlags) // spRecorded, the only flag a scanning stream has
+	w.op(0x1B)           // select
+	w.b = st32(w.b, 0)
+	w.b = i64c(w.b, 0)
+	return w.endBody()
 }
 
 // finishBody: (a, out) → i64.
 func (m *streamPrefixEmit) finishBody(tableMemIdx int) []byte {
-	const la, lout, lfl, lk = 0, 1, 2, 3
-	b := []byte{0x01, 0x02, 0x7F}
-	b = append(b, 0x20, la)
-	b = smLoad(b, spFlags)
-	b = append(b, 0x22, lfl)
-	b = i32Const(b, smFinished)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = i64Const(b, streamStatus(abi.StreamFinished, 0))
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = i32Const(b, smFinished|smComplete)
-	b = smStore(b, spFlags)
+	const la, lout = 0, 1
+	w := newWbuf(2)
+	var lfl, lk uint32
+	w.i32s(&lfl, &lk)
+	w.aLoad(la, spFlags)
+	w.tee(lfl)
+	w.i32(smFinished)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64c(w.b, streamStatus(abi.StreamFinished, 0))
+	w.op(0x0F)
+	w.end()
+	w.get(la)
+	w.i32(smFinished | smComplete)
+	w.b = st32(w.b, spFlags)
 	// Complete before the end: answered (or not) by a push already.
-	b = append(b, 0x20, lfl)
-	b = i32Const(b, smComplete)
-	b = append(b, 0x71, 0x04, 0x40)
-	b = i64Const(b, 0)
-	b = append(b, 0x0F, 0x0B)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spRow)
-	b = i32Const(b, m.rowBytes)
-	b = append(b, 0x6E) // i32.div_u: the row's state
-	b = appendTableLoad8uAt(b, m.eofOff, tableMemIdx)
-	b = append(b, 0x22, lk, 0x45, 0x04, 0x40) // tee k; i32.eqz; if — no match
-	b = i64Const(b, 0)
-	b = append(b, 0x0F, 0x0B)
+	w.get(lfl)
+	w.i32(smComplete)
+	w.op(0x71)
+	w.ifThen()
+	w.b = i64c(w.b, 0)
+	w.op(0x0F)
+	w.end()
+	w.aLoad(la, spRow)
+	w.i32(m.rowBytes)
+	w.op(0x6E) // i32.div_u: the row's state
+	w.b = appendTableLoad8uAt(w.b, m.eofOff, tableMemIdx)
+	w.tee(lk)
+	w.op(0x45) // i32.eqz — no match
+	w.ifThen()
+	w.b = i64c(w.b, 0)
+	w.op(0x0F)
+	w.end()
 	// The answer: the end of the input (pfEOFHit) or the recorded end.
-	b = append(b, 0x20, lout, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spEnd)
-	b = append(b, 0x20, lk)
-	b = i32Const(b, pfEOFHit)
-	b = append(b, 0x46, 0x1B) // i32.eq; select
-	b = smStore(b, 0)
-	b = i64Const(b, 1)
-	return append(b, 0x0B)
+	w.get(lout)
+	w.aLoad(la, spPos)
+	w.aLoad(la, spEnd)
+	w.get(lk)
+	w.i32(pfEOFHit)
+	w.op(0x46, 0x1B) // i32.eq; select
+	w.b = st32(w.b, 0)
+	w.b = i64c(w.b, 1)
+	return w.endBody()
 }
 
 // rebaseBody: (a, y) → i32. The floor is the keep count while an end waits
 // for its decision; the end moves with the origin.
 func (m *streamPrefixEmit) rebaseBody() []byte {
 	const la, ly = 0, 1
-	b := []byte{0x00}
-	b = append(b, 0x20, la)
-	b = smLoad(b, spFlags)
-	b = i32Const(b, spRecorded|smComplete)
-	b = append(b, 0x71)
-	b = i32Const(b, spRecorded)
-	b = append(b, 0x46, 0x04, 0x40) // i32.eq; if — an end waits
-	b = append(b, 0x20, ly, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spEnd)
-	b = append(b, 0x6B, 0x49, 0x04, 0x40) // y <u pos − end: if
-	b = i32Const(b, abi.StreamBelowFloor)
-	b = append(b, 0x0F, 0x0B)
+	w := newWbuf(2)
+	w.aLoad(la, spFlags)
+	w.i32(spRecorded | smComplete)
+	w.op(0x71)
+	w.i32(spRecorded)
+	w.op(0x46) // i32.eq — an end waits
+	w.ifThen()
+	w.get(ly)
+	w.aLoad(la, spPos)
+	w.aLoad(la, spEnd)
+	w.op(0x6B, 0x49) // y <u pos − end
+	w.ifThen()
+	w.i32(abi.StreamBelowFloor)
+	w.op(0x0F)
+	w.end()
 	// end = end − pos + y
-	b = append(b, 0x20, la, 0x20, la)
-	b = smLoad(b, spEnd)
-	b = append(b, 0x20, la)
-	b = smLoad(b, spPos)
-	b = append(b, 0x6B, 0x20, ly, 0x6A)
-	b = smStore(b, spEnd)
-	b = append(b, 0x0B)
-	b = append(b, 0x20, la, 0x20, ly)
-	b = smStore(b, spPos)
-	b = i32Const(b, 0)
-	return append(b, 0x0B)
+	w.get(la)
+	w.aLoad(la, spEnd)
+	w.aLoad(la, spPos)
+	w.op(0x6B)
+	w.get(ly)
+	w.op(0x6A)
+	w.b = st32(w.b, spEnd)
+	w.end()
+	w.get(la)
+	w.get(ly)
+	w.b = st32(w.b, spPos)
+	w.i32(0)
+	return w.endBody()
 }
 
 // addStreamPrefix gives p re's streaming match_prefix match_func, its tables

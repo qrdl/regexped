@@ -656,7 +656,7 @@ func dfaWalksNest(t *dfaTable) bool {
 		}
 		return -1
 	}
-	comp := aliveSCCs(n, alive, reps, step)
+	comp := sccs(n, len(reps), func(q int) bool { return alive[q] }, func(q, i int) int { return step(q, reps[i]) })
 	// Each component's states, once, and every state's index within its own:
 	// the pair's second half lives in one component, so the search indexes
 	// pairs (x, y) as x*|C| + idx[y].
@@ -744,72 +744,6 @@ func dfaWalksNest(t *dfaTable) bool {
 		}
 	}
 	return false
-}
-
-// aliveSCCs numbers the strongly connected components of the graph over the
-// alive states (edges: step over one representative byte per class), -1 for a
-// state that is not alive. Kosaraju, iteratively.
-func aliveSCCs(n int, alive []bool, reps []int, step func(q, c int) int) []int {
-	order := make([]int, 0, n)
-	visited := make([]bool, n)
-	type frame struct{ q, i int }
-	for r := 0; r < n; r++ {
-		if !alive[r] || visited[r] {
-			continue
-		}
-		visited[r] = true
-		stack := []frame{{r, 0}}
-		for len(stack) > 0 {
-			f := &stack[len(stack)-1]
-			if f.i == len(reps) {
-				order = append(order, f.q)
-				stack = stack[:len(stack)-1]
-				continue
-			}
-			m := step(f.q, reps[f.i])
-			f.i++
-			if m >= 0 && !visited[m] {
-				visited[m] = true
-				stack = append(stack, frame{m, 0})
-			}
-		}
-	}
-	preds := make([][]int, n)
-	for q := 0; q < n; q++ {
-		if !alive[q] {
-			continue
-		}
-		for _, c := range reps {
-			if m := step(q, c); m >= 0 {
-				preds[m] = append(preds[m], q)
-			}
-		}
-	}
-	comp := make([]int, n)
-	for q := range comp {
-		comp[q] = -1
-	}
-	nc := 0
-	for i := len(order) - 1; i >= 0; i-- {
-		r := order[i]
-		if comp[r] >= 0 {
-			continue
-		}
-		comp[r] = nc
-		stack := []int{r}
-		for len(stack) > 0 {
-			q := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			for _, p := range preds[q] {
-				if comp[p] < 0 {
-					comp[p] = nc
-					stack = append(stack, p)
-				}
-			}
-		}
-		nc++
-	}
-	return comp
 }
 
 // dfaRoots are the states a walk of t can begin in: the start state and the
@@ -1265,25 +1199,6 @@ type overlapCacheCtx struct {
 	midWorkP1 int32
 }
 
-// hdrLoadOp appends an i32.load of the cache header field at byte offset off;
-// the region's base must already be on the stack. hdrStoreOp is the matching
-// i32.store, with the base and the value on the stack.
-//
-// EVERY header access goes through these two, in both serving entries and the
-// checkpoint bodies. The memarg offset is a ULEB128: every slot is under 128
-// today, so a raw byte and the encoding agree — but a bare byte of 128 or more
-// is read as a continuation, which is exactly the bug that once shipped in the
-// row writer, and nothing should keep the shape that caused it.
-func hdrLoadOp(b []byte, off int) []byte {
-	b = append(b, 0x28, 0x02)
-	return utils.AppendULEB128(b, uint32(off)) //nolint:gosec // a header offset
-}
-
-func hdrStoreOp(b []byte, off int) []byte {
-	b = append(b, 0x36, 0x02)
-	return utils.AppendULEB128(b, uint32(off)) //nolint:gosec // a header offset
-}
-
 // emitWorkExceedsSweep pushes 1 when the walk has already spent more than the
 // sweep would cost (emitSweepThreshold).
 //
@@ -1328,10 +1243,10 @@ func (c overlapCacheCtx) emitHeaderRead(b []byte) []byte {
 	b = c.emitMalformedNow(b, c.i64Ret)
 	b = append(b, 0x0B)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrReady)
+	b = ld32(b, ckptHdrReady)
 	b = append(b, 0x21, c.lReady)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrWork)
+	b = ld32(b, ckptHdrWork)
 	b = append(b, 0x21, c.lWork)
 	return b
 }
@@ -1417,7 +1332,7 @@ func malformedCursor() int64 {
 func (c overlapCacheCtx) emitValidateHeader(b []byte, tmp byte) []byte {
 	hdr := func(b []byte, off int) []byte {
 		b = append(b, 0x20, c.pCache)
-		return hdrLoadOp(b, off)
+		return ld32(b, off)
 	}
 	b = hdr(b, ckptHdrNumBlocks)
 	b = append(b, 0x21, tmp)
@@ -1505,7 +1420,7 @@ func (c overlapCacheCtx) emitValidateHeader(b []byte, tmp byte) []byte {
 func (c overlapCacheCtx) emitOutOfOrderCheck(b []byte, posLocal byte) []byte {
 	b = append(b, 0x20, posLocal)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrFloor)
+	b = ld32(b, ckptHdrFloor)
 	// UNSIGNED. `from` is a u32 in the ABI, and the floor a pass wrote is
 	// always in [0, len+1], so the comparison is between two values a signed
 	// test agrees with everywhere below 2^31 — and disagrees with above it,
@@ -1582,7 +1497,7 @@ const ckptHdrLazy = config.SetOverlapHdrLazyOff
 // mark. The region must be non-zero.
 func emitLazyIs(b []byte, region byte, mark int64) []byte {
 	b = append(b, 0x20, region)
-	b = hdrLoadOp(b, ckptHdrLazy)
+	b = ld32(b, ckptHdrLazy)
 	b = append(b, 0x41)
 	b = utils.AppendSLEB128(b, int32(mark)) //nolint:gosec // a 32-bit marker
 	return append(b, 0x46)                  // i32.eq
@@ -1596,7 +1511,7 @@ func emitMarkWantedIfLazy(b []byte, region byte) []byte {
 	b = emitLazyIs(b, region, abi.OverlapCacheLazy)
 	b = append(b, 0x04, 0x40, 0x20, region, 0x41)
 	b = utils.AppendSLEB128(b, int32(abi.OverlapCacheWantedMark)) //nolint:gosec // a 32-bit marker
-	b = hdrStoreOp(b, ckptHdrLazy)
+	b = st32(b, ckptHdrLazy)
 	return append(b, 0x0B)
 }
 
@@ -1637,7 +1552,7 @@ func (c overlapCacheCtx) emitWantedCheck(b []byte) []byte {
 func (c overlapCacheCtx) emitMarkRefused(b []byte) []byte {
 	b = append(b, 0x20, c.pCache)
 	b = append(b, 0x41, 0x7F)
-	b = hdrStoreOp(b, ckptHdrReady)
+	b = st32(b, ckptHdrReady)
 	return b
 }
 
@@ -1661,7 +1576,7 @@ func (c overlapCacheCtx) emitStoreWork(b []byte) []byte {
 	}
 	b = append(b, 0x20, c.pCache)
 	b = append(b, 0x20, c.lWork)
-	b = hdrStoreOp(b, ckptHdrWork)
+	b = st32(b, ckptHdrWork)
 	return b
 }
 
@@ -1706,13 +1621,13 @@ func (c overlapCacheCtx) emitEntrySweep(b []byte, pushFrom, boundary func([]byte
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, c.pCache, 0x41)
 	b = utils.AppendSLEB128(b, int32(abi.OverlapCacheWantedMark)) //nolint:gosec // a 32-bit marker
-	b = hdrStoreOp(b, ckptHdrLazy)
+	b = st32(b, ckptHdrLazy)
 	b = c.emitWantedNow(b)
 	b = append(b, 0x0B)
 	b = c.emitMarkRefused(b)
 	b = append(b, 0x0B) // end if the sweep did not deliver
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrReady)
+	b = ld32(b, ckptHdrReady)
 	b = append(b, 0x21, c.lReady)
 	b = append(b, 0x0B) // end if the walk has cost more than the sweep would
 	b = append(b, 0x0B) // end if not swept yet
@@ -1819,7 +1734,7 @@ func (c overlapCacheCtx) emitAccumulateWork(b []byte, pOutPtr, idxLocal, countLo
 func (c overlapCacheCtx) emitLocateBlock(b []byte, posLocal, jLocal, tmpLocal byte) []byte {
 	b = append(b, 0x20, posLocal)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrFloor)
+	b = ld32(b, ckptHdrFloor)
 	b = append(b, 0x6B) // pos - floor
 	b = append(b, 0x22, tmpLocal)
 	b = append(b, 0x41, 0x00)
@@ -1829,7 +1744,7 @@ func (c overlapCacheCtx) emitLocateBlock(b []byte, posLocal, jLocal, tmpLocal by
 	b = append(b, 0x05)
 	b = append(b, 0x20, tmpLocal)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrStride)
+	b = ld32(b, ckptHdrStride)
 	b = append(b, 0x6E) // i32.div_u
 	b = append(b, 0x0B)
 	b = append(b, 0x21, jLocal)
@@ -1848,14 +1763,14 @@ func (c overlapCacheCtx) emitLocateBlock(b []byte, posLocal, jLocal, tmpLocal by
 // loops for different reasons (one position answered, or a buffer full).
 func (c overlapCacheCtx) emitBlockRowCount(b []byte, rowBaseLocal, rowsLocal, strideLocal byte) []byte {
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrRowBase)
+	b = ld32(b, ckptHdrRowBase)
 	b = append(b, 0x21, rowBaseLocal)
 	b = append(b, 0x20, c.pInLen)
 	b = append(b, 0x20, rowBaseLocal)
 	b = append(b, 0x6B, 0x41, 0x01, 0x6A)
 	b = append(b, 0x21, rowsLocal)
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrStride)
+	b = ld32(b, ckptHdrStride)
 	b = append(b, 0x21, strideLocal)
 	b = append(b, 0x20, rowsLocal, 0x20, strideLocal, 0x20, rowsLocal, 0x20, strideLocal)
 	b = append(b, 0x4C) // rows <= stride
@@ -1916,7 +1831,7 @@ func (c overlapCacheCtx) emitStoreTuple(b []byte, k, id int, dstLocal, srcLocal 
 // while sharing one header to say so.
 func (c overlapCacheCtx) emitEnsureBlock(b []byte, jLocal byte) []byte {
 	b = append(b, 0x20, c.pCache)
-	b = hdrLoadOp(b, ckptHdrCurBlock)
+	b = ld32(b, ckptHdrCurBlock)
 	b = append(b, 0x20, jLocal)
 	b = append(b, 0x41, 0x01, 0x6A) // j+1
 	b = append(b, 0x47)             // i32.ne

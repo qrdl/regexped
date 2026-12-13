@@ -22,6 +22,38 @@ func appendImportModuleSection(wasm []byte, name string) []byte {
 	return appendSection(wasm, 0, content)
 }
 
+// Single instructions, the one copy every emitter uses: locals, globals,
+// constants, and loads and stores of memory 0 at an offset from the address on
+// the stack (a store takes the value after it).
+//
+// Every index and offset is a ULEB128. Most are under 128 today, so a raw byte
+// and the encoding agree — but a bare byte of 128 or more is read as a
+// continuation, which is the bug that once shipped in the answer cache's row
+// writer.
+
+// memOffset is what the callers hold a load's or store's offset in.
+type memOffset interface{ ~int | ~int32 | ~uint32 }
+
+func lget(b []byte, l uint32) []byte { return utils.AppendULEB128(append(b, 0x20), l) }
+func lset(b []byte, l uint32) []byte { return utils.AppendULEB128(append(b, 0x21), l) }
+func ltee(b []byte, l uint32) []byte { return utils.AppendULEB128(append(b, 0x22), l) }
+func gget(b []byte, g uint32) []byte { return utils.AppendULEB128(append(b, 0x23), g) }
+func gset(b []byte, g uint32) []byte { return utils.AppendULEB128(append(b, 0x24), g) }
+func i32c(b []byte, v int32) []byte  { return utils.AppendSLEB128(append(b, 0x41), v) }
+func i64c(b []byte, v int64) []byte  { return utils.AppendSLEB128_64(append(b, 0x42), v) }
+func ld32[T memOffset](b []byte, off T) []byte {
+	return utils.AppendULEB128(append(b, 0x28, 0x02), uint32(off)) //nolint:gosec // an offset
+}
+func ld64[T memOffset](b []byte, off T) []byte {
+	return utils.AppendULEB128(append(b, 0x29, 0x03), uint32(off)) //nolint:gosec // an offset
+}
+func st32[T memOffset](b []byte, off T) []byte {
+	return utils.AppendULEB128(append(b, 0x36, 0x02), uint32(off)) //nolint:gosec // an offset
+}
+func st64[T memOffset](b []byte, off T) []byte {
+	return utils.AppendULEB128(append(b, 0x37, 0x03), uint32(off)) //nolint:gosec // an offset
+}
+
 func appendSection(out []byte, id byte, content []byte) []byte {
 	out = append(out, id)
 	out = utils.AppendULEB128(out, uint32(len(content)))

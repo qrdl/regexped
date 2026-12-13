@@ -256,7 +256,7 @@ table-driven search.
 `max_dfa_states` and a construction cap — 2,048 states in byte mode, 16,384 in
 Unicode mode — so a configured limit above the cap always takes effect, and a
 set member is built as far as the same pattern alone. A set member used to stop
-at a fixed 2,048: `.{0,870}` in Unicode mode needs 7,832 states and 21,752
+at a fixed 2,048: `.{0,870}` in Unicode mode needs 6,961 states and 21,752
 Backtracking instructions, and the set compiled without it.
 
 **`max_bt_instructions` and WebAssembly's function size.** A Backtracking body

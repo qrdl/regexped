@@ -71,14 +71,14 @@ func (x *sfNext) prefixOrExitSkip(sk skipLocals) {
 		x.prefixSkip(sk)
 		return
 	}
-	w.get(nxPE)
-	w.get(nxP)
+	w.get(x.kPE)
+	w.get(x.kP)
 	w.op(0x6B)
 	w.i32(prefixScanMin)
 	w.op(0x4F) // ge_u
 	w.ifThen()
 	x.prefixSkip(sk)
-	w.op(0x05) // else
+	w.els() // else
 	x.idleSkip(sk)
 	w.end()
 }
@@ -283,7 +283,7 @@ func (x *sfNext) prefixSkip(sk skipLocals) {
 					// before the hit); leave both blocks.
 					b = append(b, 0x20, byte(x.kI), 0x20, byte(sk.as), 0x6A, 0x41, 0x01, 0x6A, 0x21, byte(sk.guard)) //nolint:gosec // < 128
 					b = append(b, 0x20, byte(sk.as))                                                                 //nolint:gosec // < 128
-					b = i32Const(b, f.lead)
+					b = i32c(b, f.lead)
 					b = append(b, 0x6B, 0x22, byte(sk.as))                                                       //nolint:gosec // < 128
 					b = append(b, 0x20, byte(x.kP), 0x20, byte(x.kI), 0x6B, 0x4A)                                //nolint:gosec // gt_s
 					b = append(b, 0x04, 0x40, 0x20, byte(x.kI), 0x20, byte(sk.as), 0x6A, 0x21, byte(x.kP), 0x0B) //nolint:gosec // < 128
@@ -451,37 +451,39 @@ func (x *sfNext) probeRun(sk skipLocals, need int32, exit []byte, mask func()) {
 	w.op(0x49) // lt_u
 	w.op(0x71)
 	w.ifThen()
-	{
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
-		w.op(0x21, sk.v0)
-		w.b = emitShuftiMask(w.b, exit, sk.v0, false)
-		// Not the lanes below the read position: & −1 << (p − (pe − 16)).
-		w.i32(-1)
-		w.get(x.kP)
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.op(0x6B)
-		w.op(0x74) // shl
-		w.op(0x71)
-		w.tee(sk.mask)
-		w.ifThen()
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.get(sk.mask)
-		w.op(0x68, 0x6A)
-		w.set(x.kP)
-		w.op(0x05) // else: every byte left crossed
-		w.get(x.kPE)
-		w.set(x.kP)
-		w.end()
-	}
+	w.b = emitMaskedTailProbe(w.b, exit, x.kP, x.kPE, uint32(sk.v0), sk.mask)
 	w.end()
 	w.end() // found
+}
+
+// emitMaskedTailProbe moves p to the first byte of exit at or past it, or to
+// end, with one probe over the 16 bytes ending at end, the lanes below p cut
+// from its mask: p < end, fewer than 16 bytes from p to end, and the 16 bytes
+// before end readable (the caller tests all three). v is a v128 scratch, mask
+// an i32 one.
+func emitMaskedTailProbe(b []byte, exit []byte, p, end, v, mask uint32) []byte {
+	base := func(b []byte) []byte { return append(i32c(lget(b, end), 16), 0x6B) }
+	b = emitTailProbeMask(b, base,
+		func(b []byte) []byte { return emitShuftiMask(b, exit, byte(v), false) }, //nolint:gosec // < 128
+		func(b []byte) []byte { return append(base(lget(b, p)), 0x6B) }, v)
+	b = append(ltee(b, mask), 0x04, 0x40)
+	b = lset(append(lget(base(b), mask), 0x68, 0x6A), p) // the first one left: end − 16 + ctz
+	b = append(b, 0x05)                                  // else: every byte left crossed
+	b = lset(lget(b, end), p)
+	return append(b, 0x0B)
+}
+
+// emitTailProbeMask is the masked last-bytes probe every skip shares (the
+// streams' emitMaskedTailProbe, the whole-input dominant skip's bounds exit):
+// v = the 16 bytes at addr, then mask(v) & −1 << shift on the stack — the
+// lanes from the first byte still to be probed on. addr pushes the address of
+// the 16 bytes ending at the input's end, mask pushes the i32 lane mask of the
+// bytes that stop the skip, shift pushes the first byte's lane, 0-15.
+func emitTailProbeMask(b []byte, addr, mask, shift func([]byte) []byte, v uint32) []byte {
+	b = lset(append(addr(b), 0xFD, 0x00, 0x00, 0x00), v) // v128.load
+	b = mask(b)
+	b = shift(i32c(b, -1))
+	return append(b, 0x74, 0x71) // shl, and
 }
 
 // hasTopByte reports whether set holds one of the commonest bytes in text

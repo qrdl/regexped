@@ -509,7 +509,7 @@ mode): a lowered Unicode class costs hundreds of states, and a member over the
 limit runs on Backtracking, which measured up to 57 times dearer on
 mixed-script text — see [cli.md](cli.md#unicode--codepoint-mode). A member's
 automaton is BUILT up to the same limit, so a member that fits it gets its DFA:
-`.{0,870}` (7,832 states) used to stop at a fixed 2,048, and with its
+`.{0,870}` (6,961 states) used to stop at a fixed 2,048, and with its
 Backtracking program over 20,000 instructions the set compiled without it.
 
 ### Streaming sets
@@ -994,7 +994,7 @@ takes — its DFA over `max_dfa_states` and its Backtracking program over
 `max_bt_instructions` — fails the compile, and the error names the member and
 both limits, with the value that would let it compile. It used to be left out
 of `find` and the scan pair with a warning, and the build succeeded: `.{0,870}`
-in a Unicode-mode set (7,832 states, 21,752 Backtracking instructions) was
+in a Unicode-mode set (6,961 states, 21,752 Backtracking instructions) was
 dropped that way while the same pattern compiled on its own, and listed in
 the full report's `state_limit_dropped`, which is gone with the drops.
 

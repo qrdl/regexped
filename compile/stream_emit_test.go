@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -820,6 +821,39 @@ func TestWbufBranchToClosedLabel(t *testing.T) {
 		}
 	}()
 	w.br(id)
+}
+
+// A body that ends with a block still open is an emitter bug too; one that
+// closes everything gets its locals declared before its code.
+func TestWbufEndBody(t *testing.T) {
+	w := newWbuf(1)
+	l := w.i32L()
+	w.ifResult(0x7F)
+	w.get(l)
+	w.els()
+	w.i32(0)
+	w.end()
+	if got, want := w.endBody(), []byte{0x01, 0x01, 0x7F, 0x04, 0x7F, 0x20, 0x01, 0x05, 0x41, 0x00, 0x0B, 0x0B}; !bytes.Equal(got, want) {
+		t.Errorf("body % x, want % x", got, want)
+	}
+	// A large set's stream body branches past 255 levels: the operand is ULEB128.
+	w = newWbuf(0)
+	out := w.block()
+	for range 300 {
+		w.block()
+	}
+	w.br(out)
+	if got, want := w.b[len(w.b)-3:], []byte{0x0C, 0xAC, 0x02}; !bytes.Equal(got, want) {
+		t.Errorf("br over 300 levels % x, want % x", got, want)
+	}
+	w = newWbuf(0)
+	w.block()
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic with a block open")
+		}
+	}()
+	w.endBody()
 }
 
 // The keep count reads the first register alone (keepLocals): every state

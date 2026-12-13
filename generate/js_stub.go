@@ -503,6 +503,7 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 	// iterator's region leaked too and, under max_memory, the instance died.
 	sb.WriteString("function _align(x) { return (x + 7) & ~7; }\n\n")
 	sb.WriteString(jsGrowFunc(false))
+	sb.WriteString(jsRegionsHere)
 	// _write serves _stage, _open and a one-shot stream's push.
 	if usesJSWrite(cfg) {
 		sb.WriteString(jsWriteFunc)
@@ -565,8 +566,7 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 			"    // that iterator later (its notes, memo, set descriptor: owner === at),\n" +
 			"    // then gives back every free region at the top of the stack.\n" +
 			"    for (const r of _regs) if (r.at === at || r.owner === at) r.free = true;\n" +
-			"    while (_regs.length > 0 && _regs[_regs.length - 1].free) _regs.pop();\n" +
-			"    _bump = _regs.length > 0 ? _regs[_regs.length - 1].top : _staticTop;\n" +
+			"    _giveTop();\n" +
 			"}\n\n")
 		sb.WriteString("function _att(view, Ctor, at, len) {\n")
 		sb.WriteString("    // A view survives its own iterator's lifetime EXCEPT across a grow, which\n")
@@ -613,7 +613,41 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 		return "", err
 	}
 	sb.WriteString(streams)
-	return addOffsetChecks(sb.String(), false), nil
+	return addOffsetChecks(jsWithRegions(sb.String(), cfg, false), false), nil
+}
+
+// jsRegionsHere marks where a stub's region helpers go.
+const jsRegionsHere = "\x00regions\x00"
+
+// jsWithRegions puts the region helpers into src: _giveTop for a stub that
+// keeps regions, _region for one whose code calls it.
+func jsWithRegions(src string, cfg config.BuildConfig, ts bool) string {
+	fns := ""
+	if needsRegions(cfg) {
+		fns = `// Gives back every free region at the top of the stack.
+function _giveTop()/*: void */ {
+    while (_regs.length > 0 && _regs[_regs.length - 1]/*!*/.free) _regs.pop();
+    _bump = _regs.length > 0 ? _regs[_regs.length - 1]/*!*/.top : _staticTop;
+}
+
+`
+	}
+	if strings.Contains(src, "_region(") {
+		fns += `// Reserves a region on top of the stack; nothing is reserved when the grow
+// throws. owner: the iterator's region _close frees this one with, 0 for none.
+// Memory used without reserving it is written over by the next iterator.
+function _region(bytes/*: number */, owner/*: number */ = 0)/*: { at: number; top: number; free: boolean } */ {
+    const at = _align(_bump);
+    _grow(at + bytes);
+    const r = { at, top: at + bytes, free: false, owner };
+    _bump = r.top;
+    _regs.push(r);
+    return r;
+}
+
+`
+	}
+	return strings.Replace(src, jsRegionsHere, jsTyped(fns, ts), 1)
 }
 
 // jsGrowFunc emits `_grow`, shared by the JS and TS stubs (ts adds the casts).
@@ -1042,28 +1076,24 @@ func jsLazyFunc(ts bool) string {
     // (only), when a program sweep's part follows it — the module then runs
     // without the sweep — and when that is refused too hands none over: the
     // lazy word is cleared, and the module walks: the same answers, slower.
-    const at = _align(_bump);
+    let at = 0;
     try {
-        _grow(at + bytes);
+        at = _region(bytes).at;
     } catch (e) {
         if (!(e instanceof RangeError)) throw e;
-        let had = false;
         if (only > 0 && only < bytes) {
             try {
-                _grow(at + only);
+                at = _region(only).at;
                 bytes = only;
-                had = true;
             } catch (e2) {
                 if (!(e2 instanceof RangeError)) throw e2;
             }
         }
-        if (!had) {
+        if (at === 0) {
             new Uint32Array(%[2]s, hdr, %[3]d)[%[4]d] = 0;
             return 0;
         }
     }
-    _bump = at + bytes;
-    _regs.push({ at, top: _bump, free: false });
     const c = new Uint32Array(%[2]s, at, %[3]d);
     c.set(new Uint32Array(%[2]s, hdr, %[3]d));
     c[%[4]d] = 0;

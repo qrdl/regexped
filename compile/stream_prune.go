@@ -86,15 +86,6 @@ func streamKindRune(k int8) rune {
 	return ' '
 }
 
-// isConsuming reports whether in consumes a byte.
-func isConsuming(in *syntax.Inst) bool {
-	switch in.Op {
-	case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
-		return true
-	}
-	return false
-}
-
 // domClo is a closure: the consuming pcs it reaches (an interned set) and
 // whether it reaches Match.
 type domClo struct {
@@ -106,7 +97,7 @@ type domClo struct {
 // pc sets, and the memoised closures, successors and verdicts.
 type domProg struct {
 	prog    *syntax.Prog
-	classOf [256]int
+	classOf [256]uint8
 	reps    []int  // the smallest byte of each class, ascending
 	kinds   []int8 // each class's context kind
 	setIdx  map[string]int32
@@ -122,37 +113,15 @@ type domProg struct {
 	vis    domVisited          // one check's visited product nodes, reused
 	doomed map[uint64]struct{} // product nodes from which every check answers false
 	queue  []domNode
-	seen   []uint32
-	gen    uint32
+	walk   *progWalk
 }
 
 func newDomProg(prog *syntax.Prog) *domProg {
 	z := &domProg{prog: prog, setIdx: map[string]int32{},
-		memo: map[[3]int64]bool{}, doomed: map[uint64]struct{}{}, seen: make([]uint32, len(prog.Inst))}
-	sig := map[string]int{}
-	buf := make([]byte, 0, len(prog.Inst)+1)
-	for c := 0; c < 256; c++ {
-		buf = append(buf[:0], byte(streamKind(c)))
-		for pc := range prog.Inst {
-			in := &prog.Inst[pc]
-			if !isConsuming(in) {
-				continue
-			}
-			if in.MatchRune(rune(c)) {
-				buf = append(buf, '1')
-			} else {
-				buf = append(buf, '0')
-			}
-		}
-		k := string(buf)
-		id, ok := sig[k]
-		if !ok {
-			id = len(z.reps)
-			sig[k] = id
-			z.reps = append(z.reps, c)
-			z.kinds = append(z.kinds, streamKind(c))
-		}
-		z.classOf[c] = id
+		memo: map[[3]int64]bool{}, doomed: map[uint64]struct{}{}, walk: newProgWalk(prog)}
+	z.classOf, z.reps = progByteClasses(prog, false)
+	for _, c := range z.reps {
+		z.kinds = append(z.kinds, streamKind(c))
 	}
 	z.intern(nil)
 	return z
@@ -185,39 +154,7 @@ func (z *domProg) closure(id int32, ctx, next int8) domClo {
 	if r := z.clo[id][ctx<<2|next]; r.cons >= 0 {
 		return r
 	}
-	prog := z.prog
-	flag := syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next))
-	z.gen++
-	g := z.gen
-	var cons []uint32
-	match := false
-	var visit func(pc uint32)
-	visit = func(pc uint32) {
-		if z.seen[pc] == g || match {
-			return
-		}
-		z.seen[pc] = g
-		in := &prog.Inst[pc]
-		switch in.Op {
-		case syntax.InstAlt, syntax.InstAltMatch:
-			visit(in.Out)
-			visit(in.Arg)
-		case syntax.InstNop, syntax.InstCapture:
-			visit(in.Out)
-		case syntax.InstEmptyWidth:
-			if syntax.EmptyOp(in.Arg)&^flag == 0 {
-				visit(in.Out)
-			}
-		case syntax.InstMatch:
-			match = true
-		case syntax.InstFail:
-		default:
-			cons = append(cons, pc)
-		}
-	}
-	for _, pc := range z.sets[id] {
-		visit(pc)
-	}
+	cons, match := z.walk.consuming(z.sets[id], syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next)))
 	slices.Sort(cons)
 	r := domClo{z.intern(cons), match}
 	z.clo[id][ctx<<2|next] = r

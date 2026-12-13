@@ -677,7 +677,7 @@ var stubPrivateHelpers = map[string][]string{
 		"_att", "_notes", "_btmemo", "_lazy", "_offset", "_u32",
 		// A streaming config's (js_stream.go): `find_func: _resize` gave a
 		// module with two functions of that name, which does not parse.
-		"_ex", "_streamError", "_streamErrors", "_region", "_resize", "_drop", "_units",
+		"_ex", "_streamError", "_streamErrors", "_region", "_giveTop", "_resize", "_drop", "_units",
 		"_RxFindStream", "_RxOneShotStream", "_RxMatchStream",
 	},
 	// Go declares no private helpers of its own, but `init` is reserved by the

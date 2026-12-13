@@ -48,7 +48,7 @@ func jsTyped(src string, ts bool) string {
 	return tsAnnot.ReplaceAllString(src, "")
 }
 
-// jsStreamShared is the constants, the region helpers and the stream
+// jsStreamShared is the constants, the streams' region helpers and the stream
 // classes the config uses (TypeScript refuses an unused one): find streams'
 // (find), one-shot streams' (oneShot), and match_func's, which adds rebase to
 // the one-shot class (match; implies oneShot).
@@ -66,7 +66,7 @@ var jsPrefixEdits = []string{
 // jsStreamShared is the streams' shared part; prefix: a match_prefix stream
 // is among them.
 func jsStreamShared(ts, find, oneShot, match, prefix bool) string {
-	src := strings.NewReplacer("{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
+	src := streamErrorText("{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream")).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
 // step's kinds and push's COMPLETE: numbers, so a step's kind narrows in TS.
 export const STEP_DONE = 0;
@@ -75,29 +75,21 @@ export const STEP_NEED_INPUT = 2;
 export const PUSH_COMPLETE = -1;
 
 const _streamErrors = new Map([
-    [-12, 'regexped: the stream is finished: push or finish after finish'],
-    [-13, "regexped: rebase below the stream's floor (the keep count); nothing changed"],
-    [-14, 'regexped: a stream position would pass 2^32 - 1; rebase first'],
-    [-15, 'regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead'],
-    [-16, 'regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte'],
-    [-17, 'regexped: a match attempt has been alive for more than 2 GiB; the stream is dead'],
+    [{CODE:StreamFinished}, '{MSG:StreamFinished}'],
+    [{CODE:BelowFloor}, "{MSG:BelowFloor}"],
+    [{CODE:PositionOverflow}, '{MSG:PositionOverflow}'],
+    [{CODE:UnboundedBufferCap}, '{MSG:UnboundedBufferCap}'],
+    [{CODE:RebaseNotNow}, '{MSG:RebaseNotNow}'],
+    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],
 ]);
 // The exports, untyped: TS's WebAssembly.Exports is not callable.
 function _ex()/*: any */ { return _exp; }
 function _streamError(code/*: number */)/*: Error */ {
-    return new Error(_streamErrors.get(code) ?? 'regexped: unknown stream status ' + code + ': the module and the stub were generated from different configs');
+    return new Error(_streamErrors.get(code) ?? '{STATUS} ' + code + '{STATUSEND}');
 }
 
-// A region of the module's memory, kept until _drop: the top one grows in
-// place, any other moves to the top with its bytes.
-function _region(bytes/*: number */)/*: { at: number; top: number; free: boolean } */ {
-    const at = _align(_bump);
-    _grow(at + bytes);
-    const r = { at, top: at + bytes, free: false };
-    _bump = r.top;
-    _regs.push(r);
-    return r;
-}
+// A region, kept until _drop: the top one grows in place, any other moves to
+// the top with its bytes.
 function _resize(r/*: { at: number; top: number; free: boolean } */, bytes/*: number */)/*: { at: number; top: number; free: boolean } */ {
     if (_regs.length > 0 && _regs[_regs.length - 1] === r) {
         _grow(r.at + bytes);
@@ -113,8 +105,7 @@ function _resize(r/*: { at: number; top: number; free: boolean } */, bytes/*: nu
 function _drop(r/*: { at: number; top: number; free: boolean } | null */)/*: void */ {
     if (!r) return;
     r.free = true;
-    while (_regs.length > 0 && _regs[_regs.length - 1]/*!*/.free) _regs.pop();
-    _bump = _regs.length > 0 ? _regs[_regs.length - 1]/*!*/.top : _staticTop;
+    _giveTop();
 }
 // The units of a string push may take: not a last unit that opens a pair.
 function _units(s/*: string */)/*: number */ {
@@ -239,7 +230,7 @@ class _RxFindStream {
         if (r !== 0) throw _streamError(r);
     }
     rebase(y/*: number */)/*: void */ {
-        if (y > 0xFFFFFFFF) throw _streamError(-14);
+        if (y > 0xFFFFFFFF) throw _streamError({CODE:PositionOverflow});
         const r = this.xRebase(this.a, y | 0);
         if (r !== 0) throw _streamError(r);
     }
@@ -379,7 +370,7 @@ class _RxOneShotStream {
 // that rebases (a set's one-shot streams report none).
 class _RxMatchStream extends _RxOneShotStream {
     rebase(y/*: number */)/*: void */ {
-        if (y > 0xFFFFFFFF) throw _streamError(-14);
+        if (y > 0xFFFFFFFF) throw _streamError({CODE:PositionOverflow});
         const r = _ex()[this.o.f + '_rebase'](this.ab/*!*/.at, y | 0);
         if (r !== 0) throw _streamError(r);
     }

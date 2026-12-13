@@ -3,6 +3,7 @@ package compile
 import (
 	"encoding/binary"
 	"fmt"
+	"strconv"
 
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
@@ -507,15 +508,34 @@ func (f *streamFindEmit) appendBodies(cs []byte, memIdx int) []byte {
 // ── A small structured emitter: labels by identity, depths computed. ───────
 
 type wbuf struct {
-	b     []byte
-	stack []int
-	next  int
+	b    []byte // the code; endBody puts the locals declaration before it
+	bs   blockStack
+	next int
+	loc  *localAlloc
 }
 
+// newWbuf starts a function of nParams parameters. Its locals come from
+// i32L / i64L / v128L (wlocals: allocation order is declaration order), and
+// endBody declares them, so a body cannot use a local it does not declare.
+func newWbuf(nParams uint32) *wbuf { return &wbuf{loc: newLocalAlloc(nParams)} }
+
+func (w *wbuf) i32L() uint32 { return w.loc.I32W() }
+func (w *wbuf) i64L() uint32 { return w.loc.I64W() }
+func (w *wbuf) v128L() byte  { return w.loc.V128() }
+
+// i32s allocates an i32 local for each of ls, in order.
+func (w *wbuf) i32s(ls ...*uint32) {
+	for _, l := range ls {
+		*l = w.i32L()
+	}
+}
+
+// open emits a block, loop or if (no result) and returns its label: an id
+// the branches name it by, a blockStack label underneath.
 func (w *wbuf) open(op byte) int {
 	id := w.next
 	w.next++
-	w.stack = append(w.stack, id)
+	w.bs.Push(strconv.Itoa(id))
 	w.b = append(w.b, op, 0x40)
 	return id
 }
@@ -525,36 +545,46 @@ func (w *wbuf) ifThen() int {
 	return w.open(0x04)
 }
 func (w *wbuf) end() {
-	w.stack = w.stack[:len(w.stack)-1]
+	w.bs.Pop()
 	w.b = append(w.b, 0x0B)
 }
-func (w *wbuf) depth(id int) uint32 {
-	for i := len(w.stack) - 1; i >= 0; i-- {
-		if w.stack[i] == id {
-			return uint32(len(w.stack) - 1 - i) //nolint:gosec // a nesting depth
-		}
-	}
-	panic("compile: branch to a label not open")
+
+// ifResult emits an if with a result of type ty; els its else.
+func (w *wbuf) ifResult(ty byte) int {
+	id := w.open(0x04)
+	w.b[len(w.b)-1] = ty
+	return id
 }
-func (w *wbuf) br(id int)   { w.b = utils.AppendULEB128(append(w.b, 0x0C), w.depth(id)) }
-func (w *wbuf) brIf(id int) { w.b = utils.AppendULEB128(append(w.b, 0x0D), w.depth(id)) }
+func (w *wbuf) els() { w.b = append(w.b, 0x05) }
+
+// endBody ends the function and returns it: the locals declaration, the
+// code and its end. Every block, loop and if must be closed.
+func (w *wbuf) endBody() []byte {
+	if w.bs.Open() != 0 {
+		panic(fmt.Sprintf("compile: a stream body ends with %d blocks open", w.bs.Open()))
+	}
+	return append(w.loc.EmitDecls(nil), append(w.b, 0x0B)...)
+}
+func (w *wbuf) depth(id int) uint32 { return w.bs.DepthW(strconv.Itoa(id)) }
+func (w *wbuf) br(id int)           { w.b = utils.AppendULEB128(append(w.b, 0x0C), w.depth(id)) }
+func (w *wbuf) brIf(id int)         { w.b = utils.AppendULEB128(append(w.b, 0x0D), w.depth(id)) }
 func (w *wbuf) op(ops ...byte) {
 	w.b = append(w.b, ops...)
 }
 func (w *wbuf) get(l uint32) { w.b = utils.AppendULEB128(append(w.b, 0x20), l) }
 func (w *wbuf) set(l uint32) { w.b = utils.AppendULEB128(append(w.b, 0x21), l) }
 func (w *wbuf) tee(l uint32) { w.b = utils.AppendULEB128(append(w.b, 0x22), l) }
-func (w *wbuf) i32(v int32)  { w.b = i32Const(w.b, v) }
+func (w *wbuf) i32(v int32)  { w.b = i32c(w.b, v) }
 
 // load / store of the state block (memory 0) at the address in local a.
 func (w *wbuf) aLoad(a uint32, off uint32) {
 	w.get(a)
-	w.b = smLoad(w.b, off)
+	w.b = ld32(w.b, off)
 }
 func (w *wbuf) aStoreLocal(a uint32, off uint32, l uint32) {
 	w.get(a)
 	w.get(l)
-	w.b = smStore(w.b, off)
+	w.b = st32(w.b, off)
 }
 
 // tLoad32 is i32.load of the table memory at a constant offset.
@@ -578,7 +608,7 @@ func (f *streamFindEmit) info(w *wbuf, memIdx int) {
 
 // openBody: (a, a_size) → i32.
 func (f *streamFindEmit) openBody(memIdx int) []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(2)
 	w.get(1)
 	w.i32(int32(f.blockBytes())) //nolint:gosec // a small size
 	w.op(0x49)                   // i32.lt_u
@@ -589,22 +619,22 @@ func (f *streamFindEmit) openBody(memIdx int) []byte {
 	for _, off := range []uint32{sfbPos, sfbEnd, sfbILen, sfbMS, sfbME, sfbRP, sfbRS, sfbFatal} {
 		w.get(0)
 		w.i32(0)
-		w.b = smStore(w.b, off)
+		w.b = st32(w.b, off)
 	}
 	w.get(0)
 	w.i32(f.start)
-	w.b = smStore(w.b, sfbState)
+	w.b = st32(w.b, sfbState)
 	if f.unbounded {
 		nb := f.notesBase()
 		w.get(0)
-		w.b = i64Const(w.b, 0)
+		w.b = i64c(w.b, 0)
 		w.op(0x37, 0x03) // i64.store
 		w.b = utils.AppendULEB128(w.b, nb+sfnJudge)
 		for _, x := range [][2]int32{{sfnHi, 0}, {sfnDelta, 0}, {sfnLastRP, 0}, {sfnRecSt, -1}, {sfnRecPos, 0},
 			{sfnNRecs, 0}, {sfnWant, int32(f.minRecs)}} { //nolint:gosec // ≤ 64
 			w.get(0)
 			w.i32(x[1])
-			w.b = smStore(w.b, nb+uint32(x[0])) //nolint:gosec // a field offset
+			w.b = st32(w.b, nb+uint32(x[0])) //nolint:gosec // a field offset
 		}
 	}
 	// Rebase is allowed on a new stream; a pattern that can never match is
@@ -617,10 +647,9 @@ func (f *streamFindEmit) openBody(memIdx int) []byte {
 	w.op(0x71) // i32.and
 	w.i32(13 - 1)
 	w.op(0x76, 0x72) // i32.shr_u: sfiDead → sfbDone; i32.or
-	w.b = smStore(w.b, sfbFlags)
+	w.b = st32(w.b, sfbFlags)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // need pushes what the module needs from I: the stream position from which
@@ -637,16 +666,16 @@ func (f *streamFindEmit) need(w *wbuf, memIdx int, a, li uint32) {
 	}
 	w.i32(sfiMatched)
 	w.op(0x71)
-	w.b = append(w.b, 0x04, 0x7F) // if (result i32)
+	w.ifResult(0x7F)
 	w.aLoad(a, sfbME)
-	w.op(0x05)
+	w.els()
 	if f.pend {
 		// A pending start (never beside a recorded match): its empty match
 		// may yet be recorded, and the walk restarts there.
 		w.get(li)
 		w.i32(sfiPend)
 		w.op(0x71)
-		w.b = append(w.b, 0x04, 0x7F)
+		w.ifResult(0x7F)
 		w.get(a)
 		w.get(li)
 		w.i32(sfiRegsMask)
@@ -655,21 +684,22 @@ func (f *streamFindEmit) need(w *wbuf, memIdx int, a, li uint32) {
 		w.op(0x6B)
 		w.i32(2)
 		w.op(0x74, 0x6A) // shl; add
-		w.b = smLoad(w.b, sfbRegs)
-		w.op(0x05)
+		w.b = ld32(w.b, sfbRegs)
+		w.els()
 	}
 	w.aLoad(a, sfbPos)
 	if f.pend {
-		w.op(0x0B)
+		w.end()
 	}
-	w.op(0x0B)
+	w.end()
 }
 
 // discardableBody: (a) → i32. Every byte, once the stream is complete or dead.
 func (f *streamFindEmit) discardableBody(memIdx int) []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(1)
+	var li uint32
 	if f.pend {
-		w.b = []byte{0x01, 0x01, 0x7F}
+		li = w.i32L() // need's scratch
 	}
 	w.aLoad(0, sfbFatal)
 	w.aLoad(0, sfbFlags)
@@ -679,26 +709,26 @@ func (f *streamFindEmit) discardableBody(memIdx int) []byte {
 	w.aLoad(0, sfbILen)
 	w.op(0x0F)
 	w.end()
-	f.need(w, memIdx, 0, 1)
+	f.need(w, memIdx, 0, li)
 	// − (end − ilen)
 	w.aLoad(0, sfbEnd)
 	w.op(0x6B)
 	w.aLoad(0, sfbILen)
 	w.op(0x6A)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // pushBody: (a, dropped, written) → i32. The dropped bytes are recorded
 // whatever the answer; the refusals are checked here and nowhere else.
 func (f *streamFindEmit) pushBody() []byte {
-	const la, ldrop, lwr, lfl = 0, 1, 2, 3
-	w := &wbuf{b: []byte{0x01, 0x01, 0x7F}}
+	const la, ldrop, lwr = 0, 1, 2
+	w := newWbuf(3)
+	lfl := w.i32L()
 	w.get(la)
 	w.aLoad(la, sfbILen)
 	w.get(ldrop)
 	w.op(0x6B)
-	w.b = smStore(w.b, sfbILen)
+	w.b = st32(w.b, sfbILen)
 	// A dead stream's code.
 	w.aLoad(la, sfbFatal)
 	w.ifThen()
@@ -726,7 +756,7 @@ func (f *streamFindEmit) pushBody() []byte {
 	w.b = utils.AppendULEB128(w.b, sfbEnd)
 	w.get(lwr)
 	w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
-	w.b = i64Const(w.b, 0xFFFFFFFF)
+	w.b = i64c(w.b, 0xFFFFFFFF)
 	w.op(0x56) // i64.gt_u
 	w.ifThen()
 	w.i32(abi.StreamPositionOverflow)
@@ -739,22 +769,21 @@ func (f *streamFindEmit) pushBody() []byte {
 		w.aLoad(la, off)
 		w.get(lwr)
 		w.op(0x6A)
-		w.b = smStore(w.b, off)
+		w.b = st32(w.b, off)
 	}
 	w.get(la)
 	w.get(lfl)
 	w.i32(^int32(sfbRebase))
 	w.op(0x71)
-	w.b = smStore(w.b, sfbFlags)
+	w.b = st32(w.b, sfbFlags)
 	w.end()
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // finishBody: (a) → i32.
 func (f *streamFindEmit) finishBody() []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(1)
 	w.aLoad(0, sfbFatal)
 	w.ifThen()
 	w.aLoad(0, sfbFatal)
@@ -771,22 +800,24 @@ func (f *streamFindEmit) finishBody() []byte {
 	w.aLoad(0, sfbFlags)
 	w.i32(sfbFinish)
 	w.op(0x72)
-	w.b = smStore(w.b, sfbFlags)
+	w.b = st32(w.b, sfbFlags)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // rebaseBody: (a, y) → i32. A set member's is (a, y, apply) → i32: with
 // apply 0 it only checks (0, or the code the rebase would answer), with apply
 // 1 it only shifts — the set checks every member before shifting any.
 func (f *streamFindEmit) rebaseBody(memIdx int) []byte {
-	la, ly := uint32(0), uint32(1)
-	lapply, lst, lr0, lend, lsh := uint32(0), uint32(2), uint32(3), uint32(4), uint32(5)
-	w := &wbuf{b: []byte{0x01, 0x04, 0x7F}}
+	const la, ly = 0, 1
+	var lapply uint32
+	w := newWbuf(2)
 	if f.sm != nil {
-		lapply, lst, lr0, lend, lsh = 2, 3, 4, 5, 6
+		lapply = 2
+		w = newWbuf(3)
 	}
+	var lst, lr0, lend, lsh uint32
+	w.i32s(&lst, &lr0, &lend, &lsh)
 	check := func() {
 		w.aLoad(la, sfbFatal)
 		w.ifThen()
@@ -852,26 +883,24 @@ func (f *streamFindEmit) rebaseBody(memIdx int) []byte {
 		w.aLoad(la, nb+sfnDelta)
 		w.get(lsh)
 		w.op(0x6A)
-		w.b = smStore(w.b, nb+sfnDelta)
+		w.b = st32(w.b, nb+sfnDelta)
 	}
 	for _, off := range offs {
 		w.get(la)
 		w.aLoad(la, off)
 		w.get(lsh)
 		w.op(0x6B)
-		w.b = smStore(w.b, off)
+		w.b = st32(w.b, off)
 	}
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
-// next's locals: the parameters, then the walk's, then the registers, then
-// (an unbounded find) the notes'.
+// next's parameters. Its locals (sfNext's l… fields) are allocated by
+// nextBody: the walk's, then the registers, then (an unbounded find) the
+// notes', then (a set member) the real end, then the skip's.
 const (
-	nxA, nxI, nxN, nxNSize, nxOut, nxCap                                                   = 0, 1, 2, 3, 4, 5
-	nxSt, nxP, nxPE, nxBias, nxCnt, nxE, nxAct, nxMS, nxME, nxRP, nxRS, nxRej, nxRet, nxFl = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
-	nxR0                                                                                   = 20
+	nxA, nxI, nxN, nxNSize, nxOut, nxCap = 0, 1, 2, 3, 4, 5
 )
 
 // sfNext is next's emitter: the module's tables, and the notes' locals.
@@ -879,13 +908,18 @@ type sfNext struct {
 	f      *streamFindEmit
 	w      *wbuf
 	memIdx int
+	// The walk's locals: state, read position, end of what may be read, the
+	// position's bias, the results count, the table entry, the action, the
+	// recorded match, the restart position and state, the reject flag, the
+	// return code, the flags; lR0 the first register.
+	lSt, lP, lPE, lBias, lCnt, lE, lAct, lMS, lME, lRP, lRS, lRej, lRet, lFl, lR0 uint32
 	// An unbounded find's notes: the frontier, the ring's count bias, its
 	// mask and records, the tail's state and position, the decision's
 	// position, two temporaries.
 	lhi, ldelta, lmask, lnr, lrecst, lrecp, ldp, lt, lrow uint32
 	// sk: the idle skip's locals, nil without the skip.
 	sk *skipLocals
-	// lreal: a set member's real end of what was pushed (nxPE is the window's).
+	// lreal: a set member's real end of what was pushed (x.lPE is the window's).
 	lreal uint32
 	// The idle skip's view of the walk's locals: the state, the read
 	// position, the end of what may be read, and the start of the readable
@@ -901,13 +935,13 @@ type sfNext struct {
 
 // newSFNext is next's emitter for f.
 func newSFNext(f *streamFindEmit, memIdx int) *sfNext {
-	return &sfNext{f: f, w: &wbuf{}, memIdx: memIdx, kSt: nxSt, kP: nxP, kPE: nxPE, kI: nxI}
+	return &sfNext{f: f, w: newWbuf(6), memIdx: memIdx, kI: nxI}
 }
 
 // pos pushes the read position; endPos the end of what was pushed.
 func (x *sfNext) pos() {
-	x.w.get(nxP)
-	x.w.get(nxBias)
+	x.w.get(x.lP)
+	x.w.get(x.lBias)
 	x.w.op(0x6A)
 }
 
@@ -915,24 +949,24 @@ func (x *sfNext) endPos() {
 	if x.f.sm != nil {
 		x.w.get(x.lreal)
 	} else {
-		x.w.get(nxPE)
+		x.w.get(x.lPE)
 	}
-	x.w.get(nxBias)
+	x.w.get(x.lBias)
 	x.w.op(0x6A)
 }
 
 // complete: the stream is done; the results of this call first.
 func (x *sfNext) complete(out int) {
 	w := x.w
-	w.get(nxFl)
+	w.get(x.lFl)
 	w.i32(sfbDone)
 	w.op(0x72)
-	w.set(nxFl)
-	w.get(nxCnt)
+	w.set(x.lFl)
+	w.get(x.lCnt)
 	w.i32(abi.StreamNextDone)
-	w.get(nxCnt)
+	w.get(x.lCnt)
 	w.op(0x1B) // select: cnt ? cnt : DONE
-	w.set(nxRet)
+	w.set(x.lRet)
 	w.br(out)
 }
 
@@ -999,31 +1033,33 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	R := uint32(d.maxRegs) //nolint:gosec // ≤ sfiRegsMask
 	x := newSFNext(f, memIdx)
 	w := x.w
-	nloc := f.baseLocals()
+	w.i32s(&x.lSt, &x.lP, &x.lPE, &x.lBias, &x.lCnt, &x.lE, &x.lAct, &x.lMS, &x.lME, &x.lRP, &x.lRS, &x.lRej, &x.lRet, &x.lFl)
+	x.kSt, x.kP, x.kPE = x.lSt, x.lP, x.lPE
+	x.lR0 = w.loc.Next()
+	for range R {
+		w.i32L()
+	}
 	if f.unbounded {
-		b := nxR0 + R
-		x.lhi, x.ldelta, x.lmask, x.lnr, x.lrecst, x.lrecp, x.ldp, x.lt, x.lrow = b, b+1, b+2, b+3, b+4, b+5, b+6, b+7, b+8
+		w.i32s(&x.lhi, &x.ldelta, &x.lmask, &x.lnr, &x.lrecst, &x.lrecp, &x.ldp, &x.lt, &x.lrow)
 	}
 	if f.sm != nil {
-		x.lreal = 6 + nloc - 1
+		x.lreal = w.i32L()
 	}
-	var nv uint32
+	nv := 0
 	kind := f.skipKind()
 	if kind == skipNone && len(f.loops) > 0 {
 		kind = skipExit // the loop skips' locals are the exit skip's
 	}
-	switch kind {
-	case skipPrefix:
-		g := f.guardLocals()
-		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, ln: 6 + nloc + 2, as: 6 + nloc + 3, guard: 6 + nloc + 4, v0: byte(6 + nloc + 4 + g), v1: byte(6 + nloc + 5 + g)} //nolint:gosec // < 128
-		nloc += 4 + g
-		nv = 1
-		if f.pair {
-			nv = 2
+	if kind != skipNone {
+		// skipKind keeps these under 128: the skips address them as bytes.
+		x.sk = &skipLocals{}
+		w.i32s(&x.sk.from, &x.sk.mask)
+		if kind == skipPrefix {
+			w.i32s(&x.sk.ln, &x.sk.as)
+			if f.guardLocals() > 0 {
+				x.sk.guard = w.i32L()
+			}
 		}
-	case skipExit:
-		x.sk = &skipLocals{from: 6 + nloc, mask: 6 + nloc + 1, v0: byte(6 + nloc + 2), v1: byte(6 + nloc + 3)} //nolint:gosec // < 128
-		nloc += 2
 		nv = 1
 		if f.pair {
 			nv = 2
@@ -1033,15 +1069,10 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 		nv = 2
 	}
 	if nv > 0 {
-		w.b = append(w.b, 0x02)
-	} else {
-		w.b = append(w.b, 0x01)
+		x.sk.v0 = w.v128L()
 	}
-	w.b = utils.AppendULEB128(w.b, nloc)
-	w.b = append(w.b, 0x7F)
-	if nv > 0 {
-		w.b = utils.AppendULEB128(w.b, nv)
-		w.b = append(w.b, 0x7B)
+	if nv > 1 {
+		x.sk.v1 = w.v128L()
 	}
 	// A dead stream's code; a complete one is done.
 	w.aLoad(nxA, sfbFatal)
@@ -1050,7 +1081,7 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	w.op(0x0F)
 	w.end()
 	w.aLoad(nxA, sfbFlags)
-	w.tee(nxFl)
+	w.tee(x.lFl)
 	w.i32(sfbDone)
 	w.op(0x71)
 	w.ifThen()
@@ -1066,42 +1097,42 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	// The state, the registers, I's addresses: bias = (end − ilen) − i, so a
 	// byte's position is its address + bias.
 	w.aLoad(nxA, sfbState)
-	w.set(nxSt)
+	w.set(x.lSt)
 	w.aLoad(nxA, sfbEnd)
 	w.aLoad(nxA, sfbILen)
 	w.op(0x6B)
 	w.get(nxI)
 	w.op(0x6B)
-	w.set(nxBias)
+	w.set(x.lBias)
 	w.aLoad(nxA, sfbPos)
-	w.get(nxBias)
+	w.get(x.lBias)
 	w.op(0x6B)
-	w.set(nxP)
+	w.set(x.lP)
 	w.get(nxI)
 	w.aLoad(nxA, sfbILen)
 	w.op(0x6A)
-	w.set(nxPE)
+	w.set(x.lPE)
 	if f.sm != nil {
 		// The window: PE = min(the real end, the limit's address).
-		w.get(nxPE)
+		w.get(x.lPE)
 		w.tee(x.lreal)
 		w.aLoad(nxA, uint32(f.blockBytes())) //nolint:gosec // a small block
-		w.get(nxBias)
+		w.get(x.lBias)
 		w.op(0x6B)
-		w.tee(nxPE)
-		w.get(nxPE)
+		w.tee(x.lPE)
+		w.get(x.lPE)
 		w.get(x.lreal)
 		w.op(0x49) // lt_u
 		w.op(0x1B) // select
-		w.set(nxPE)
+		w.set(x.lPE)
 	}
-	for _, l := range [][2]uint32{{sfbMS, nxMS}, {sfbME, nxME}, {sfbRP, nxRP}, {sfbRS, nxRS}} {
+	for _, l := range [][2]uint32{{sfbMS, x.lMS}, {sfbME, x.lME}, {sfbRP, x.lRP}, {sfbRS, x.lRS}} {
 		w.aLoad(nxA, l[0])
 		w.set(l[1])
 	}
 	for r := uint32(0); r < R; r++ {
 		w.aLoad(nxA, sfbRegs+4*r)
-		w.set(nxR0 + r)
+		w.set(x.lR0 + r)
 	}
 	if f.unbounded {
 		x.notesEntry()
@@ -1110,7 +1141,7 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	if f.unbounded {
 		// An armed stream walks with its notes.
 		plain := w.block()
-		w.get(nxFl)
+		w.get(x.lFl)
 		w.i32(sfbArmed)
 		w.op(0x71, 0x45)
 		w.brIf(plain)
@@ -1120,15 +1151,15 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	x.walk(false, out)
 	w.end() // out
 	// Save.
-	w.aStoreLocal(nxA, sfbState, nxSt)
+	w.aStoreLocal(nxA, sfbState, x.lSt)
 	w.get(nxA)
 	x.pos()
-	w.b = smStore(w.b, sfbPos)
-	for _, l := range [][2]uint32{{sfbMS, nxMS}, {sfbME, nxME}, {sfbRP, nxRP}, {sfbRS, nxRS}, {sfbFlags, nxFl}} {
+	w.b = st32(w.b, sfbPos)
+	for _, l := range [][2]uint32{{sfbMS, x.lMS}, {sfbME, x.lME}, {sfbRP, x.lRP}, {sfbRS, x.lRS}, {sfbFlags, x.lFl}} {
 		w.aStoreLocal(nxA, l[0], l[1])
 	}
 	for r := uint32(0); r < R; r++ {
-		w.aStoreLocal(nxA, sfbRegs+4*r, nxR0+r)
+		w.aStoreLocal(nxA, sfbRegs+4*r, x.lR0+r)
 	}
 	if f.unbounded {
 		// The frontier: no position read lies past it.
@@ -1140,9 +1171,8 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 			w.aStoreLocal(nxA, nb+l[0], l[1])
 		}
 	}
-	w.get(nxRet)
-	w.op(0x0B)
-	return w.b
+	w.get(x.lRet)
+	return w.endBody()
 }
 
 // maxInto sets local dst to the larger (unsigned) of dst and src.
@@ -1174,36 +1204,36 @@ func (x *sfNext) walk(marked bool, out int) {
 	adv := w.block()
 	disp := w.block()
 	// At the end of what was pushed.
-	w.get(nxP)
-	w.get(nxPE)
+	w.get(x.lP)
+	w.get(x.lPE)
 	w.op(0x46)
 	w.ifThen()
 	{
 		if f.sm != nil {
 			// At the window's limit, short of the real end: the set's next
 			// runs another member.
-			w.get(nxPE)
+			w.get(x.lPE)
 			w.get(x.lreal)
 			w.op(0x47)
 			w.ifThen()
-			w.get(nxCnt)
+			w.get(x.lCnt)
 			w.i32(sfWindow)
-			w.get(nxCnt)
+			w.get(x.lCnt)
 			w.op(0x1B)
-			w.set(nxRet)
+			w.set(x.lRet)
 			w.br(out)
 			w.end()
 		}
-		w.get(nxFl)
+		w.get(x.lFl)
 		w.i32(sfbFinish)
 		w.op(0x71)
 		w.ifThen()
 		{
 			// The end of the input: the state's end-of-input action.
-			f.infoOf(w, memIdx, nxSt)
+			f.infoOf(w, memIdx, x.lSt)
 			w.i32(sfiEOFShift)
 			w.op(0x76)
-			w.tee(nxAct)
+			w.tee(x.lAct)
 			w.op(0x45)
 			w.ifThen()
 			x.complete(out)
@@ -1212,31 +1242,31 @@ func (x *sfNext) walk(marked bool, out int) {
 		}
 		w.end()
 		// NEED INPUT, once this call's results are out.
-		w.get(nxCnt)
+		w.get(x.lCnt)
 		w.ifThen()
-		w.get(nxCnt)
-		w.set(nxRet)
+		w.get(x.lCnt)
+		w.set(x.lRet)
 		w.br(out)
 		w.end()
 		if f.unbounded {
 			x.keptCapCheck(out)
 		}
 		w.get(nxOut)
-		f.keepLocals(w, memIdx, nxSt, nxR0, x.endPos)
-		w.tee(nxE)
-		w.b = smStore(w.b, 0)
-		w.get(nxE)
-		w.b = i32Const(w.b, int32(-0x80000000))
+		f.keepLocals(w, memIdx, x.lSt, x.lR0, x.endPos)
+		w.tee(x.lE)
+		w.b = st32(w.b, 0)
+		w.get(x.lE)
+		w.b = i32c(w.b, int32(-0x80000000))
 		w.op(0x4B) // keep >u 2^31: the attempt is too old
 		w.ifThen()
 		x.fatal(abi.StreamAttemptTooOld, out)
 		w.end()
-		w.get(nxFl)
+		w.get(x.lFl)
 		w.i32(sfbRebase)
 		w.op(0x72)
-		w.set(nxFl)
+		w.set(x.lFl)
 		w.i32(0)
-		w.set(nxRet)
+		w.set(x.lRet)
 		w.br(out)
 	}
 	w.end()
@@ -1254,8 +1284,8 @@ func (x *sfNext) walk(marked bool, out int) {
 			}
 		}, func() {
 			// The skip may have reached the end of what was pushed.
-			w.get(nxP)
-			w.get(nxPE)
+			w.get(x.lP)
+			w.get(x.lPE)
 			w.op(0x46)
 			w.brIf(loop)
 		})
@@ -1265,40 +1295,40 @@ func (x *sfNext) walk(marked bool, out int) {
 			x.unrolled(loop, disp)
 		}
 		// One byte: its entry, the state a row offset.
-		w.get(nxSt)
-		w.get(nxP)
+		w.get(x.lSt)
+		w.get(x.lP)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(memIdx, f.cmapOff)
 		w.op(0x6A)
 		w.tLoad32(memIdx, f.transOff)
-		w.tee(nxE)
+		w.tee(x.lE)
 		w.i32(1<<roRowBits - 1)
 		w.op(0x71)
-		w.set(nxSt)
-		w.get(nxE)
+		w.set(x.lSt)
+		w.get(x.lE)
 		w.i32(roActShift)
 		w.op(0x76)
 	} else {
 		// One byte: its transition and action.
-		w.get(nxSt)
+		w.get(x.lSt)
 		w.i32(int32(d.nclass())) //nolint:gosec // at most 256
 		w.op(0x6C)
-		w.get(nxP)
+		w.get(x.lP)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(memIdx, f.cmapOff)
 		w.op(0x6A)
 		w.i32(2)
 		w.op(0x74)
 		w.tLoad32(memIdx, f.transOff)
-		w.tee(nxE)
+		w.tee(x.lE)
 		w.i32(0xFFFF)
 		w.op(0x71)
-		w.set(nxSt)
-		w.get(nxE)
+		w.set(x.lSt)
+		w.get(x.lE)
 		w.i32(16)
 		w.op(0x76)
 	}
-	w.tee(nxAct)
+	w.tee(x.lAct)
 	w.op(0x45)
 	w.brIf(adv)
 	w.end() // disp
@@ -1308,7 +1338,7 @@ func (x *sfNext) walk(marked bool, out int) {
 	for k := n - 1; k >= 0; k-- {
 		blocks[k] = w.block()
 	}
-	w.get(nxAct)
+	w.get(x.lAct)
 	w.op(0x0E)
 	w.b = utils.AppendULEB128(w.b, uint32(n)) //nolint:gosec // ≤ 65,535
 	for k := 0; k < n; k++ {
@@ -1326,19 +1356,19 @@ func (x *sfNext) walk(marked bool, out int) {
 		x.actionCode(f.codes[k], marked, out, adv, dec)
 	}
 	w.end() // adv
-	w.get(nxP)
+	w.get(x.lP)
 	w.i32(1)
 	w.op(0x6A)
-	w.set(nxP)
+	w.set(x.lP)
 	w.br(loop)
 	// A loop was entered: past the byte, then across its run. The loop's top
 	// has the end-of-input test.
 	for k := range x.skipLb {
 		w.end()
-		w.get(nxP)
+		w.get(x.lP)
 		w.i32(1)
 		w.op(0x6A)
-		w.set(nxP)
+		w.set(x.lP)
 		x.loopSkip(f.loops[k], *x.sk)
 		w.br(loop)
 	}
@@ -1356,9 +1386,9 @@ func (x *sfNext) fatal(code int32, out int) {
 	w := x.w
 	w.get(nxA)
 	w.i32(code)
-	w.b = smStore(w.b, sfbFatal)
+	w.b = st32(w.b, sfbFatal)
 	w.i32(code)
-	w.set(nxRet)
+	w.set(x.lRet)
 	w.br(out)
 }
 
@@ -1369,45 +1399,45 @@ func (x *sfNext) decide(marked bool, out int) {
 		x.pos()
 		w.set(x.ldp)
 	}
-	w.get(nxRej)
+	w.get(x.lRej)
 	w.op(0x45)
 	w.ifThen()
 	if f.sm != nil {
 		// {id, start, end}
 		w.get(nxOut)
-		w.get(nxCnt)
+		w.get(x.lCnt)
 		w.i32(12)
 		w.op(0x6C)
 		w.op(0x6A)
-		w.tee(nxE)
+		w.tee(x.lE)
 		w.i32(int32(f.sm.id)) //nolint:gosec // a pattern id
-		w.b = smStore(w.b, 0)
-		w.get(nxE)
-		w.get(nxMS)
-		w.b = smStore(w.b, 4)
-		w.get(nxE)
-		w.get(nxME)
-		w.b = smStore(w.b, 8)
-		w.get(nxCnt)
+		w.b = st32(w.b, 0)
+		w.get(x.lE)
+		w.get(x.lMS)
+		w.b = st32(w.b, 4)
+		w.get(x.lE)
+		w.get(x.lME)
+		w.b = st32(w.b, 8)
+		w.get(x.lCnt)
 		w.i32(1)
 		w.op(0x6A)
-		w.set(nxCnt)
+		w.set(x.lCnt)
 	} else {
 		w.get(nxOut)
-		w.get(nxCnt)
+		w.get(x.lCnt)
 		w.i32(3)
 		w.op(0x74)
 		w.op(0x6A)
-		w.tee(nxE)
-		w.get(nxMS)
-		w.b = smStore(w.b, 0)
-		w.get(nxE)
-		w.get(nxME)
-		w.b = smStore(w.b, 4)
-		w.get(nxCnt)
+		w.tee(x.lE)
+		w.get(x.lMS)
+		w.b = st32(w.b, 0)
+		w.get(x.lE)
+		w.get(x.lME)
+		w.b = st32(w.b, 4)
+		w.get(x.lCnt)
 		w.i32(1)
 		w.op(0x6A)
-		w.set(nxCnt)
+		w.set(x.lCnt)
 	}
 	w.end()
 	if f.unbounded {
@@ -1418,16 +1448,16 @@ func (x *sfNext) decide(marked bool, out int) {
 			x.judge()
 		}
 	}
-	w.get(nxRS)
-	w.set(nxSt)
-	w.get(nxRP)
-	w.get(nxBias)
+	w.get(x.lRS)
+	w.set(x.lSt)
+	w.get(x.lRP)
+	w.get(x.lBias)
 	w.op(0x6B)
-	w.set(nxP)
+	w.set(x.lP)
 	// Past the end (an empty match at the end of the input), or a dead
 	// restart: complete. rp − 1 ≥ end, not rp > end: after an empty match at
 	// position 2^32 − 1, rp wraps to 0 (every other restart is ≥ 1).
-	w.get(nxRP)
+	w.get(x.lRP)
 	w.i32(1)
 	w.op(0x6B)
 	x.endPos()
@@ -1435,7 +1465,7 @@ func (x *sfNext) decide(marked bool, out int) {
 	w.ifThen()
 	x.complete(out)
 	w.end()
-	f.infoOf(w, x.memIdx, nxSt)
+	f.infoOf(w, x.memIdx, x.lSt)
 	w.i32(sfiDead)
 	w.op(0x71)
 	w.ifThen()
@@ -1448,12 +1478,12 @@ func (x *sfNext) decide(marked bool, out int) {
 			x.armCheck(out)
 		}
 	}
-	w.get(nxCnt)
+	w.get(x.lCnt)
 	w.get(nxCap)
 	w.op(0x46)
 	w.ifThen()
-	w.get(nxCnt)
-	w.set(nxRet)
+	w.get(x.lCnt)
+	w.set(x.lRet)
 	w.br(out)
 	w.end()
 }
@@ -1472,11 +1502,11 @@ func (f *streamFindEmit) keepLocals(w *wbuf, memIdx int, st, r0 uint32, endPos f
 	f.infoOf(w, memIdx, st)
 	w.i32(sfiRegsMask)
 	w.op(0x71)
-	w.b = append(w.b, 0x04, 0x7F)
+	w.ifResult(0x7F)
 	w.get(r0)
-	w.op(0x05)
+	w.els()
 	endPos()
-	w.op(0x0B)
+	w.end()
 	w.op(0x6B)
 }
 
@@ -1484,32 +1514,32 @@ func (f *streamFindEmit) keepLocals(w *wbuf, memIdx int, st, r0 uint32, endPos f
 // the marked walk a record also starts the tail a decision notes.
 func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 	w := x.w
-	reg := func(r int32) uint32 { return nxR0 + uint32(r) } //nolint:gosec // a register
+	reg := func(r int32) uint32 { return x.lR0 + uint32(r) } //nolint:gosec // a register
 	if c.rec != sfNoRec {
 		empty := c.rec == sfFreshReg || c.recEmpty
 		switch {
 		case c.recEmpty:
 			w.get(reg(c.rec))
-			w.tee(nxMS)
-			w.set(nxME)
+			w.tee(x.lMS)
+			w.set(x.lME)
 		case c.rec == sfFreshReg:
 			x.pos()
-			w.tee(nxMS)
-			w.set(nxME)
+			w.tee(x.lMS)
+			w.set(x.lME)
 		default:
 			w.get(reg(c.rec))
-			w.set(nxMS)
+			w.set(x.lMS)
 			x.pos()
-			w.set(nxME)
+			w.set(x.lME)
 		}
-		w.get(nxME)
+		w.get(x.lME)
 		if empty {
 			w.i32(1)
 			w.op(0x6A)
 		}
-		w.set(nxRP)
+		w.set(x.lRP)
 		w.i32(x.f.stateOf(c.rs))
-		w.set(nxRS)
+		w.set(x.lRS)
 		if marked {
 			switch {
 			case c.eof:
@@ -1517,7 +1547,7 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 				w.i32(-1)
 				w.set(x.lrecst)
 			case !c.final:
-				w.get(nxSt)
+				w.get(x.lSt)
 				w.set(x.lrecst)
 				x.pos()
 				w.i32(1)
@@ -1543,12 +1573,12 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 		} else {
 			w.i32(0)
 		}
-		w.set(nxRej)
+		w.set(x.lRej)
 		if !c.eof {
-			w.get(nxP)
+			w.get(x.lP)
 			w.i32(1)
 			w.op(0x6A)
-			w.set(nxP)
+			w.set(x.lP)
 		}
 		w.br(dec)
 	case c.skip != 0 && x.skipLb != nil:
@@ -1672,18 +1702,18 @@ func (x *sfNext) noteBit(p, row uint32) {
 	w.op(0x71)
 	w.i32(1)
 	w.op(0x6B)
-	w.tee(nxE)
+	w.tee(x.lE)
 	w.i32(7)
 	w.op(0x71)
 	x.recAddr(p)
-	w.get(nxE)
+	w.get(x.lE)
 	w.i32(3)
 	w.op(0x76)
 	w.op(0x6A)
 	// stack: shift, address → keep the shift in e
-	w.set(nxAct) // the address
-	w.set(nxE)   // the shift
-	w.get(nxAct)
+	w.set(x.lAct) // the address
+	w.set(x.lE)   // the shift
+	w.get(x.lAct)
 }
 
 // notesEntry loads the notes' locals; an armed stream takes N as handed —
@@ -1696,7 +1726,7 @@ func (x *sfNext) notesEntry() {
 		w.aLoad(nxA, nb+l[0])
 		w.set(l[1])
 	}
-	w.get(nxFl)
+	w.get(x.lFl)
 	w.i32(sfbArmed)
 	w.op(0x71)
 	w.ifThen()
@@ -1707,7 +1737,7 @@ func (x *sfNext) notesEntry() {
 		w.i32(x.stride())
 		w.op(0x6E) // div_u
 		w.tee(x.lt)
-		w.b = i32Const(w.b, int32(-0x80000000))
+		w.b = i32c(w.b, int32(-0x80000000))
 		w.get(x.lt)
 		w.op(0x67) // clz
 		w.op(0x76) // shr_u
@@ -1723,7 +1753,7 @@ func (x *sfNext) notesEntry() {
 		w.aLoad(nxA, nb+sfnWant)
 		w.i32(x.stride())
 		w.op(0x6C)
-		w.b = smStore(w.b, 0)
+		w.b = st32(w.b, 0)
 		w.i32(abi.StreamNextWantNotes)
 		w.op(0x0F)
 		w.end()
@@ -1736,7 +1766,7 @@ func (x *sfNext) notesEntry() {
 			w.get(x.lnr)
 			w.ifThen()
 			x.relocate()
-			w.op(0x05) // else: the first N, cleared — a stub hands it over as it is
+			w.els() // else: the first N, cleared — a stub hands it over as it is
 			if f.sm != nil {
 				w.i32(0)
 				w.set(x.ldp)
@@ -1754,10 +1784,10 @@ func (x *sfNext) notesEntry() {
 			w.end()
 			w.get(nxA)
 			w.get(x.lt)
-			w.b = smStore(w.b, nb+sfnNRecs)
+			w.b = st32(w.b, nb+sfnNRecs)
 			w.get(nxA)
 			w.get(x.lt)
-			w.b = smStore(w.b, nb+sfnWant)
+			w.b = st32(w.b, nb+sfnWant)
 			w.get(x.lt)
 			w.set(x.lnr)
 		}
@@ -1818,14 +1848,14 @@ func (x *sfNext) relocate() {
 	w.i32(1)
 	w.op(0x6B)
 	w.op(0x71)
-	w.set(nxE) // the old record
+	w.set(x.lE) // the old record
 	w.get(x.lrow)
 	w.get(x.lt)
 	w.i32(1)
 	w.op(0x6B)
 	w.op(0x71)
-	w.tee(nxAct) // the new one
-	w.get(nxE)
+	w.tee(x.lAct) // the new one
+	w.get(x.lE)
 	w.op(0x47) // ne
 	w.ifThen()
 	{
@@ -1840,11 +1870,11 @@ func (x *sfNext) relocate() {
 				w.op(0x6A)
 			}
 		}
-		recAt(nxAct)
-		recAt(nxE)
+		recAt(x.lAct)
+		recAt(x.lE)
 		w.i32(rb)
 		w.op(0xFC, 0x0A, 0x00, 0x00) // memory.copy
-		recAt(nxE)
+		recAt(x.lE)
 		w.i32(0)
 		w.i32(rb)
 		w.op(0xFC, 0x0B, 0x00) // memory.fill
@@ -1892,8 +1922,8 @@ func (x *sfNext) markedSkip(loop int) {
 		w.set(x.lhi)
 		w.end()
 		// The skip may have reached the end of what was pushed.
-		w.get(nxP)
-		w.get(nxPE)
+		w.get(x.lP)
+		w.get(x.lPE)
 		w.op(0x46)
 		w.brIf(loop)
 	}
@@ -1920,7 +1950,7 @@ func (x *sfNext) clearRecords() {
 		w.get(x.lnr)
 		w.set(x.lrow)
 		x.clearCol(x.ldp, x.lrow, false)
-		w.op(0x05)
+		w.els()
 		w.get(x.lhi)
 		w.get(x.ldelta)
 		w.op(0x6A)
@@ -1944,7 +1974,7 @@ func (x *sfNext) clearRecords() {
 		w.op(0x6C)
 		w.op(0xFC, 0x0B, 0x00) // memory.fill
 	}
-	w.op(0x05) // else
+	w.els() // else
 	{
 		// s, the first record's index; first run min(k, lnr − s).
 		w.get(x.lhi)
@@ -2004,9 +2034,9 @@ func (x *sfNext) notesAtByte(dec int) {
 		w.op(0x6A)
 		w.set(x.lhi)
 	}
-	w.op(0x05) // else
+	w.els() // else
 	{
-		x.rowOf(nxSt)
+		x.rowOf(x.lSt)
 		w.tee(x.lrow)
 		w.i32(0x7FFF)
 		w.op(0x71)
@@ -2015,7 +2045,7 @@ func (x *sfNext) notesAtByte(dec int) {
 		w.ifThen()
 		x.noteBit(x.lt, x.lrow)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u
-		w.get(nxE)
+		w.get(x.lE)
 		w.op(0x76)
 		w.i32(1)
 		w.op(0x71)
@@ -2023,7 +2053,7 @@ func (x *sfNext) notesAtByte(dec int) {
 		w.get(x.lrow)
 		w.i32(15)
 		w.op(0x76)
-		w.set(nxRej)
+		w.set(x.lRej)
 		w.br(dec)
 		w.end()
 		w.end()
@@ -2054,8 +2084,8 @@ func (x *sfNext) noteTail() {
 		w.op(0x4F) // ge_u
 		w.brIf(brk)
 		w.get(x.lrow)
-		w.set(nxSt) // the decision restores the state from rs
-		x.rowOf(nxSt)
+		w.set(x.lSt) // the decision restores the state from rs
+		x.rowOf(x.lSt)
 		w.tee(x.lrow)
 		w.i32(0x7FFF)
 		w.op(0x71)
@@ -2063,23 +2093,23 @@ func (x *sfNext) noteTail() {
 		x.inWindow(x.lt)
 		w.ifThen()
 		x.noteBit(x.lt, x.lrow)
-		w.get(nxAct)
+		w.get(x.lAct)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u
 		w.i32(1)
-		w.get(nxE)
+		w.get(x.lE)
 		w.op(0x74)
 		w.op(0x72)
 		w.op(0x3A, 0x00, 0x00) // i32.store8
 		w.end()
 		w.end()
 		// The next state: the transition on the byte at lt.
-		w.get(nxSt)
+		w.get(x.lSt)
 		if f.rowR == 0 {
 			w.i32(int32(d.nclass())) //nolint:gosec // at most 256
 			w.op(0x6C)
 		}
 		w.get(x.lt)
-		w.get(nxBias)
+		w.get(x.lBias)
 		w.op(0x6B)
 		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
 		w.tLoad8(x.memIdx, f.cmapOff)
@@ -2109,7 +2139,7 @@ func (x *sfNext) noteTail() {
 }
 
 // judge adds a decision's waste and progress to the arming judge:
-// waste − 4 × progress, waste the bytes the restart reads again, progress
+// waste − abi.SearchRuleMult × progress, waste the bytes the restart reads again, progress
 // how far the restart position moved.
 func (x *sfNext) judge() {
 	w := x.w
@@ -2119,36 +2149,36 @@ func (x *sfNext) judge() {
 	w.op(0x29, 0x03) // i64.load
 	w.b = utils.AppendULEB128(w.b, nb+sfnJudge)
 	w.get(x.ldp)
-	w.get(nxRP)
+	w.get(x.lRP)
 	w.op(0x6B)
 	w.op(0xAC, 0x7C) // i64.extend_i32_s; i64.add
-	w.get(nxRP)
+	w.get(x.lRP)
 	w.aLoad(nxA, nb+sfnLastRP)
 	w.op(0x6B)
 	w.op(0xAC) // i64.extend_i32_s
-	w.b = i64Const(w.b, 4)
+	w.b = i64c(w.b, abi.SearchRuleMult)
 	w.op(0x7E, 0x7D) // i64.mul; i64.sub
 	w.op(0x37, 0x03) // i64.store
 	w.b = utils.AppendULEB128(w.b, nb+sfnJudge)
 	w.get(nxA)
-	w.get(nxRP)
-	w.b = smStore(w.b, nb+sfnLastRP)
+	w.get(x.lRP)
+	w.b = st32(w.b, nb+sfnLastRP)
 }
 
-// armCheck arms the stream once the judge passes 64, and asks for notes.
+// armCheck arms the stream once the judge passes abi.SearchRuleSlack, and asks for notes.
 func (x *sfNext) armCheck(out int) {
 	f, w := x.f, x.w
 	nb := f.notesBase()
 	w.get(nxA)
 	w.op(0x29, 0x03) // i64.load
 	w.b = utils.AppendULEB128(w.b, nb+sfnJudge)
-	w.b = i64Const(w.b, 64)
+	w.b = i64c(w.b, abi.SearchRuleSlack)
 	w.op(0x55) // i64.gt_s
 	w.ifThen()
-	w.get(nxFl)
+	w.get(x.lFl)
 	w.i32(sfbArmed)
 	w.op(0x72)
-	w.set(nxFl)
+	w.set(x.lFl)
 	// The records wanted: the bytes a restart may read again, as a power of
 	// two within [minRecs, maxRecs].
 	w.get(nxA)
@@ -2159,7 +2189,7 @@ func (x *sfNext) armCheck(out int) {
 	w.i32(int32(f.minRecs)) //nolint:gosec // ≤ 64
 	w.op(0x4F)              // ge_u
 	w.op(0x1B)              // select: lt ≥ min ? lt : min
-	w.b = smStore(w.b, nb+sfnWant)
+	w.b = st32(w.b, nb+sfnWant)
 	w.i32(-1)
 	w.set(x.lrecst)
 	x.request(out)
@@ -2175,7 +2205,7 @@ func (x *sfNext) armCheck(out int) {
 func (x *sfNext) growCheck(out int) {
 	f, w := x.f, x.w
 	w.get(x.lhi)
-	w.get(nxRP)
+	w.get(x.lRP)
 	w.op(0x6B)
 	w.get(x.lnr)
 	w.op(0x4B) // gt_u
@@ -2186,7 +2216,7 @@ func (x *sfNext) growCheck(out int) {
 	w.ifThen()
 	w.get(nxA)
 	x.wantFor()
-	w.b = smStore(w.b, f.notesBase()+sfnWant)
+	w.b = st32(w.b, f.notesBase()+sfnWant)
 	x.request(out)
 	w.end()
 }
@@ -2196,7 +2226,7 @@ func (x *sfNext) growCheck(out int) {
 func (x *sfNext) wantFor() {
 	f, w := x.f, x.w
 	w.get(x.lhi)
-	w.get(nxRP)
+	w.get(x.lRP)
 	w.op(0x6B)
 	w.tee(x.lt)
 	w.i32(int32(f.maxRecs)) //nolint:gosec // ≤ 2^30
@@ -2218,19 +2248,19 @@ func (x *sfNext) wantFor() {
 // (the next call asks), else WANT NOTES with the size.
 func (x *sfNext) request(out int) {
 	f, w := x.f, x.w
-	w.get(nxCnt)
+	w.get(x.lCnt)
 	w.ifThen()
-	w.get(nxCnt)
-	w.set(nxRet)
+	w.get(x.lCnt)
+	w.set(x.lRet)
 	w.br(out)
 	w.end()
 	w.get(nxOut)
 	w.aLoad(nxA, f.notesBase()+sfnWant)
 	w.i32(x.stride())
 	w.op(0x6C)
-	w.b = smStore(w.b, 0)
+	w.b = st32(w.b, 0)
 	w.i32(abi.StreamNextWantNotes)
-	w.set(nxRet)
+	w.set(x.lRet)
 	w.br(out)
 }
 
@@ -2238,12 +2268,12 @@ func (x *sfNext) request(out int) {
 // unbounded_buffer cap make the stream dead.
 func (x *sfNext) keptCapCheck(out int) {
 	f, w := x.f, x.w
-	f.infoOf(w, x.memIdx, nxSt)
+	f.infoOf(w, x.memIdx, x.lSt)
 	w.i32(sfiMatched)
 	w.op(0x71)
 	w.ifThen()
 	x.endPos()
-	w.get(nxME)
+	w.get(x.lME)
 	w.op(0x6B)
 	w.i32(int32(f.keptCap)) //nolint:gosec // the u32's bits
 	w.op(0x4B)              // gt_u
@@ -2267,58 +2297,58 @@ func (x *sfNext) unrolled(top, disp int) {
 		es[k] = w.block()
 	}
 	turn := w.loop()
-	w.get(nxPE)
-	w.get(nxP)
+	w.get(x.lPE)
+	w.get(x.lP)
 	w.op(0x6B)
 	w.i32(8)
 	w.op(0x49) // lt_u
 	w.ifThen()
-	w.get(nxP)
-	w.get(nxPE)
+	w.get(x.lP)
+	w.get(x.lPE)
 	w.op(0x46)
 	w.brIf(top)
 	w.br(brk)
 	w.end()
 	for k := 0; k < 8; k++ {
-		w.get(nxSt)
-		w.get(nxP)
+		w.get(x.lSt)
+		w.get(x.lP)
 		w.op(0x2D, 0x00, byte(k)) // i32.load8_u offset k (memory 0)
 		w.tLoad8(memIdx, f.cmapOff)
 		w.op(0x6A)
 		w.tLoad32(memIdx, f.transOff)
-		w.tee(nxSt)
+		w.tee(x.lSt)
 		w.i32(1 << roActShift)
 		w.op(0x4F) // ge_u: an action, or roIdle
 		w.brIf(es[k])
 	}
-	w.get(nxP)
+	w.get(x.lP)
 	w.i32(8)
 	w.op(0x6A)
-	w.set(nxP)
+	w.set(x.lP)
 	w.br(turn)
 	w.end() // turn
 	for k := 0; k < 8; k++ {
 		w.end() // es[k]: the step at p + k
 		if k > 0 {
-			w.get(nxP)
+			w.get(x.lP)
 			w.i32(int32(k)) //nolint:gosec // < 8
 			w.op(0x6A)
-			w.set(nxP)
+			w.set(x.lP)
 		}
 		if k < 7 {
 			w.br(hdl)
 		}
 	}
 	w.end() // hdl
-	w.get(nxSt)
-	w.tee(nxE)
+	w.get(x.lSt)
+	w.tee(x.lE)
 	w.i32(roActShift)
 	w.op(0x76)
-	w.set(nxAct)
-	w.get(nxE)
+	w.set(x.lAct)
+	w.get(x.lE)
 	w.i32(1<<roRowBits - 1)
 	w.op(0x71)
-	w.set(nxSt)
+	w.set(x.lSt)
 	w.br(disp)
 	w.end() // brk
 }

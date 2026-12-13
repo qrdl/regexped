@@ -197,22 +197,13 @@ func (l *acLayout) bytes() int {
 // This is the same construction computeByteClasses (engine_dfa.go) performs
 // for DFA tables, over the AC goto graph instead.
 func computeACByteClasses(ac *acAutomaton) (classMap [256]byte, numClasses int) {
-	n := len(ac.nodes)
-	sigToClass := make(map[string]int, 64)
-	sig := make([]byte, n*2)
-	for b := 0; b < 256; b++ {
+	classMap, reps := byteClassesBy(func(sig []byte, b int) []byte {
 		for i := range ac.nodes {
-			binary.LittleEndian.PutUint16(sig[i*2:], uint16(ac.nodes[i].gotoTable[b]))
+			sig = binary.LittleEndian.AppendUint16(sig, uint16(ac.nodes[i].gotoTable[b]))
 		}
-		key := string(sig) // copies; sig is reused across iterations
-		id, ok := sigToClass[key]
-		if !ok {
-			id = len(sigToClass)
-			sigToClass[key] = id
-		}
-		classMap[b] = byte(id)
-	}
-	return classMap, len(sigToClass)
+		return sig
+	})
+	return classMap, len(reps)
 }
 
 // nextPow2 rounds n up to a power of two, so a goto row index is a shift

@@ -51,13 +51,20 @@ func (s *blockStack) Pop() {
 // An unknown label panics rather than returning a plausible number, which is
 // the whole point — the alternative is the silent misbranch described above.
 func (s *blockStack) Depth(label string) byte {
+	d := s.DepthW(label)
+	if d > 255 {
+		panic(fmt.Sprintf("compile: branch depth %d to %q exceeds a byte", d, label))
+	}
+	return byte(d)
+}
+
+// DepthW is Depth at full width, for an emitter that writes the operand as
+// ULEB128 (the stream emitters' wbuf): a large set's stream body nests past 255
+// levels.
+func (s *blockStack) DepthW(label string) uint32 {
 	for i := len(s.labels) - 1; i >= 0; i-- {
 		if s.labels[i] == label {
-			d := len(s.labels) - 1 - i
-			if d > 255 {
-				panic(fmt.Sprintf("compile: branch depth %d to %q exceeds a byte", d, label))
-			}
-			return byte(d)
+			return uint32(len(s.labels) - 1 - i) //nolint:gosec // a nesting depth
 		}
 	}
 	panic(fmt.Sprintf("compile: branch to %q, which is not an open block (open: %v)",

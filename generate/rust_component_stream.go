@@ -267,10 +267,8 @@ func rustComponentStreamErrors(iface string, cfg config.BuildConfig) string {
 		return ""
 	}
 	var b strings.Builder
-	for _, x := range [][2]string{{"StreamFinished", "StreamFinished"}, {"BelowFloor", "BelowFloor"},
-		{"PositionOverflow", "PositionOverflow"}, {"UnboundedBufferCap", "UnboundedBufferCap"},
-		{"RebaseNotNow", "RebaseNotNow"}, {"AttemptTooOld", "AttemptTooOld"}} {
-		fmt.Fprintf(&b, "            %s::ErrorCode::%s => Error::%s,\n", iface, x[0], x[1])
+	for _, e := range streamErrors {
+		fmt.Fprintf(&b, "            %s::ErrorCode::%s => Error::%s,\n", iface, e.name, e.name)
 	}
 	return b.String()
 }

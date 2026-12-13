@@ -2,6 +2,7 @@ package generate
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/qrdl/regexped/internal/abi"
 )
@@ -120,3 +121,35 @@ func outOfOrderMsg(funcName string) string {
 
 // outOfOrder is abi.OverlapCacheOutOfOrder, for embedding as a literal.
 const outOfOrder = abi.OverlapCacheOutOfOrder
+
+// ---------------------------------------------------------------------------
+// The STREAM errors: what a stream's push, step, finish and rebase answer
+// besides the sentinels above.
+
+// streamErrors is the one list of them: every generator takes the code, the
+// name in its language's style and the message from here.
+var streamErrors = []struct {
+	name string // Rust's and the WIT's; ErrX in Go, RX_ERR_X in C and AS
+	code int32
+	msg  string
+}{
+	{"StreamFinished", abi.StreamFinished, "regexped: the stream is finished: push or finish after finish"},
+	{"BelowFloor", abi.StreamBelowFloor, "regexped: rebase below the stream's floor (the keep count); nothing changed"},
+	{"PositionOverflow", abi.StreamPositionOverflow, "regexped: a stream position would pass 2^32 - 1; rebase first"},
+	{"UnboundedBufferCap", abi.StreamUnboundedBufferCap, "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
+	{"RebaseNotNow", abi.StreamRebaseNotNow, "regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte"},
+	{"AttemptTooOld", abi.StreamAttemptTooOld, "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
+}
+
+// streamStatusMsg is the message for a status streamErrors does not hold,
+// around the code where the language's message carries it.
+const streamStatusMsg, streamStatusMsgEnd = "regexped: unknown stream status", ": the module and the stub were generated from different configs"
+
+// streamErrorText replaces {CODE:X} and {MSG:X} in a stub template by stream
+// error X's code and message, and the pairs after them.
+func streamErrorText(pairs ...string) *strings.Replacer {
+	for _, e := range streamErrors {
+		pairs = append(pairs, "{CODE:"+e.name+"}", fmt.Sprint(e.code), "{MSG:"+e.name+"}", e.msg)
+	}
+	return strings.NewReplacer(pairs...)
+}

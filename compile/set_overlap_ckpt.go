@@ -238,44 +238,25 @@ func emitBlockCount(b []byte, wide bool, pushM, pushStride func([]byte) []byte) 
 
 // ---- small emit helpers, shared by both bodies ----
 
-func (e *ckptEmit) konst(b []byte, v int32) []byte {
-	b = append(b, 0x41)
-	return utils.AppendSLEB128(b, v)
-}
-func (e *ckptEmit) konst64(b []byte, v uint64) []byte {
-	b = append(b, 0x42)
-	return utils.AppendSLEB128_64(b, int64(v))
-}
 func (e *ckptEmit) get(b []byte, l byte) []byte { return append(b, 0x20, l) }
 func (e *ckptEmit) set(b []byte, l byte) []byte { return append(b, 0x21, l) }
 func (e *ckptEmit) tee(b []byte, l byte) []byte { return append(b, 0x22, l) }
 
-// The two header accessors take an INT offset and encode it, rather than a
-// byte emitted raw. Every header slot is under 128 today, so the two spellings
-// agree — but the memarg offset is a ULEB128, and a bare byte of 128 or more is
-// read as a continuation. That exact bug shipped once in this file, in the row
-// writer at 32 patterns, and there is no reason to keep the shape that caused
-// it anywhere it could recur.
+// hdrLoad and hdrStore access the cache header's field at byte offset off.
 func (e *ckptEmit) hdrLoad(b []byte, off int) []byte {
 	b = e.get(b, e.pScratch)
-	return hdrLoadOp(b, off)
+	return ld32(b, off)
 }
 func (e *ckptEmit) hdrStore(b []byte, off int, push func([]byte) []byte) []byte {
 	b = e.get(b, e.pScratch)
 	b = push(b)
-	return hdrStoreOp(b, off)
+	return st32(b, off)
 }
 
 // storeConstAt writes a constant i32 at a byte offset from the region base.
-//
-// Separate from hdrStore because the offset is not a header slot and can pass
-// 127, where a bare byte would be read as the first byte of a multi-byte
-// ULEB128 and silently address somewhere else entirely.
 func (e *ckptEmit) storeConstAt(b []byte, off, val int32) []byte {
 	b = e.get(b, e.pScratch)
-	b = e.konst(b, val)
-	b = append(b, 0x36, 0x02)
-	return utils.AppendULEB128(b, uint32(off))
+	return st32(i32c(b, val), off)
 }
 
 // emitFitsOrRefuse returns -1 when the region cannot hold the layout, where
@@ -288,14 +269,14 @@ func (e *ckptEmit) emitFitsOrRefuse(b []byte, pScratchLen byte, pushBlkOff64 fun
 	b = pushBlkOff64(b)
 	b = e.get(b, e.lStride)
 	b = append(b, 0xAD) // i64.extend_i32_u
-	b = e.konst64(b, uint64(e.rowBytesB()))
+	b = i64c(b, int64(e.rowBytesB()))
 	b = append(b, 0x7E) // i64.mul
 	b = append(b, 0x7C) // i64.add
 	b = e.get(b, pScratchLen)
 	b = append(b, 0xAD)
 	b = append(b, 0x56) // i64.gt_u
 	b = append(b, 0x04, 0x40)
-	b = e.konst(b, -1)
+	b = i32c(b, -1)
 	b = append(b, 0x0F)
 	b = append(b, 0x0B)
 	return b
@@ -304,9 +285,9 @@ func (e *ckptEmit) emitFitsOrRefuse(b []byte, pScratchLen byte, pushBlkOff64 fun
 // loadMask64 pushes the i64 accept mask for the state in stateLocal.
 func (e *ckptEmit) loadMask64(b []byte, off int32, stateLocal byte) []byte {
 	b = e.get(b, stateLocal)
-	b = e.konst(b, 8)
+	b = i32c(b, 8)
 	b = append(b, 0x6C) // i32.mul
-	b = e.konst(b, off)
+	b = i32c(b, off)
 	b = append(b, 0x6A) // i32.add
 	return appendTableLoad64(b, e.tableMem)
 }
@@ -320,36 +301,36 @@ func (e *ckptEmit) emitEOFColumn(b []byte) []byte {
 	if e.proj != nil {
 		return e.emitEOFColumnProj(b)
 	}
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = e.set(b, e.lState)
 	b = append(b, 0x02, 0x40) // block
 	b = append(b, 0x03, 0x40) // loop
 	b = e.get(b, e.lState)
-	b = e.konst(b, int32(e.numStates))
+	b = i32c(b, int32(e.numStates))
 	b = append(b, 0x4E)       // i32.ge_s
 	b = append(b, 0x0D, 0x01) // br_if done
 	b = e.loadMask64(b, e.dp.eofBitmaskOff, e.lState)
 	b = e.set(b, e.lEofMask)
 	b = e.get(b, e.lCur)
 	b = e.get(b, e.lState)
-	b = e.konst(b, e.rowBytes)
+	b = i32c(b, e.rowBytes)
 	b = append(b, 0x6C, 0x6A) // i32.mul, i32.add
 	b = e.set(b, e.lCurRow)
 	for k := 0; k < e.numPat; k++ {
 		b = e.get(b, e.lCurRow)
 		b = e.get(b, e.lEofMask)
-		b = e.konst64(b, uint64(1)<<uint(k))
+		b = i64c(b, int64(uint64(1)<<uint(k)))
 		b = append(b, 0x83) // i64.and
 		b = append(b, 0x50) // i64.eqz
 		b = append(b, 0x04, 0x7F)
-		b = e.konst(b, -1)
+		b = i32c(b, -1)
 		b = append(b, 0x05)
 		b = e.get(b, e.pLen)
 		b = append(b, 0x0B)
 		b = appendTableStore32(b, e.tableMem, uint32(k*4))
 	}
 	b = e.get(b, e.lState)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A)
 	b = e.set(b, e.lState)
 	b = append(b, 0x0C, 0x00)
@@ -397,12 +378,12 @@ func (e *ckptEmit) emitAdvance(b []byte) []byte {
 	b = e.set(b, e.lByte)
 	b = emitOverlapDPCell(b, e.dp, e.tableMem, e.lByte, e.lCell)
 
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = e.set(b, e.lState)
 	b = append(b, 0x02, 0x40)
 	b = append(b, 0x03, 0x40)
 	b = e.get(b, e.lState)
-	b = e.konst(b, int32(e.numStates))
+	b = i32c(b, int32(e.numStates))
 	b = append(b, 0x4E)
 	b = append(b, 0x0D, 0x01)
 
@@ -412,12 +393,12 @@ func (e *ckptEmit) emitAdvance(b []byte) []byte {
 
 	b = e.get(b, e.lCur)
 	b = e.get(b, e.lState)
-	b = e.konst(b, e.rowBytes)
+	b = i32c(b, e.rowBytes)
 	b = append(b, 0x6C, 0x6A)
 	b = e.set(b, e.lCurRow)
 	b = e.get(b, e.lPrev)
 	b = e.get(b, e.lNext)
-	b = e.konst(b, e.rowBytes)
+	b = i32c(b, e.rowBytes)
 	b = append(b, 0x6C, 0x6A)
 	b = e.set(b, e.lPrevRow)
 
@@ -428,19 +409,19 @@ func (e *ckptEmit) emitAdvance(b []byte) []byte {
 		b = e.get(b, e.lPrevRow)
 		b = appendTableLoad32(b, e.tableMem, uint32(k*4))
 		b = append(b, 0x05)
-		b = e.konst(b, -1)
+		b = i32c(b, -1)
 		b = append(b, 0x0B)
 		b = e.tee(b, e.lVal)
-		b = e.konst(b, -1)
+		b = i32c(b, -1)
 		b = append(b, 0x47) // i32.ne -> the suffix answered
 		b = append(b, 0x04, 0x7F)
 		b = e.get(b, e.lVal)
 		b = append(b, 0x05)
 		b = e.get(b, e.lMidMask)
-		b = e.konst64(b, uint64(1)<<uint(k))
+		b = i64c(b, int64(uint64(1)<<uint(k)))
 		b = append(b, 0x83, 0x50)
 		b = append(b, 0x04, 0x7F)
-		b = e.konst(b, -1)
+		b = i32c(b, -1)
 		b = append(b, 0x05)
 		b = e.get(b, e.lPos)
 		b = append(b, 0x0B, 0x0B)
@@ -448,7 +429,7 @@ func (e *ckptEmit) emitAdvance(b []byte) []byte {
 	}
 
 	b = e.get(b, e.lState)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A)
 	b = e.set(b, e.lState)
 	b = append(b, 0x0C, 0x00)
@@ -468,7 +449,7 @@ func (e *ckptEmit) emitAdvance(b []byte) []byte {
 func (e *ckptEmit) emitAtPosition(b []byte, startState uint32, write bool) []byte {
 	if e.proj == nil {
 		b = e.get(b, e.lCur)
-		b = e.konst(b, int32(startState)*e.rowBytes)
+		b = i32c(b, int32(startState)*e.rowBytes)
 		b = append(b, 0x6A)
 		b = e.set(b, e.lStart)
 	} else {
@@ -485,11 +466,11 @@ func (e *ckptEmit) emitAtPosition(b []byte, startState uint32, write bool) []byt
 		b = e.get(b, e.lPos)
 		b = e.get(b, e.lRowBase)
 		b = append(b, 0x6B) // pos - rowBase
-		b = e.konst(b, e.rowBytesB())
+		b = i32c(b, e.rowBytesB())
 		b = append(b, 0x6C, 0x6A)
 		b = e.set(b, e.lWrite)
 		if !e.maskWide() {
-			b = e.konst(b, 0)
+			b = i32c(b, 0)
 			b = e.set(b, e.lMask)
 		}
 	}
@@ -500,7 +481,7 @@ func (e *ckptEmit) emitAtPosition(b []byte, startState uint32, write bool) []byt
 		// unrolled in order, so a word's are consecutive, and the local count
 		// does not grow with the set.
 		if write && e.maskWide() && k%64 == 0 {
-			b = e.konst64(b, 0)
+			b = i64c(b, 0)
 			b = e.set(b, e.lMask)
 		}
 		b = e.get(b, e.lStart)
@@ -510,7 +491,7 @@ func (e *ckptEmit) emitAtPosition(b []byte, startState uint32, write bool) []byt
 			b = appendTableLoad32(b, e.tableMem, uint32(k*4))
 		}
 		b = e.tee(b, e.lVal)
-		b = e.konst(b, -1)
+		b = i32c(b, -1)
 		b = append(b, 0x47) // i32.ne
 		b = append(b, 0x04, 0x40)
 		if write {
@@ -526,16 +507,16 @@ func (e *ckptEmit) emitAtPosition(b []byte, startState uint32, write bool) []byt
 			b = utils.AppendULEB128(b, uint32(config.SetOverlapRowEndOff(k, e.numPat))) //nolint:gosec // a row offset
 			b = e.get(b, e.lMask)
 			if e.maskWide() {
-				b = e.konst64(b, uint64(1)<<uint(k%64))
+				b = i64c(b, int64(uint64(1)<<uint(k%64)))
 				b = append(b, 0x84) // i64.or
 			} else {
-				b = e.konst(b, int32(1)<<uint(k))
+				b = i32c(b, int32(1)<<uint(k))
 				b = append(b, 0x72) // i32.or
 			}
 			b = e.set(b, e.lMask)
 		}
 		b = e.get(b, e.lCount)
-		b = e.konst(b, 1)
+		b = i32c(b, 1)
 		b = append(b, 0x6A)
 		b = e.set(b, e.lCount)
 		b = append(b, 0x0B)
@@ -585,19 +566,19 @@ func (e *ckptEmit) emitAtPositionGuarded(b []byte, write bool) []byte {
 		b = e.get(b, e.lPos)
 		b = e.get(b, e.lRowBase)
 		b = append(b, 0x6B) // pos - rowBase
-		b = e.konst(b, e.rowBytesB())
+		b = i32c(b, e.rowBytesB())
 		b = append(b, 0x6C, 0x6A)
 		b = e.set(b, e.lWrite)
 		if e.maskWide() {
 			for w := 0; w < (e.numPat+63)/64; w++ {
 				b = e.get(b, e.lWrite)
-				b = e.konst64(b, 0)
+				b = i64c(b, 0)
 				b = append(b, 0x37, 0x03) // i64.store
 				b = utils.AppendULEB128(b, uint32(8*w))
 			}
 		} else {
 			b = e.get(b, e.lWrite)
-			b = e.konst(b, 0)
+			b = i32c(b, 0)
 			b = append(b, 0x36, 0x02, 0x00)
 		}
 	}
@@ -615,7 +596,7 @@ func (e *ckptEmit) emitAtPositionStart(b []byte, write bool) []byte {
 		b = e.get(b, e.pPtr)
 		b = e.get(b, e.lPos)
 		b = append(b, 0x6A)
-		b = e.konst(b, 1)
+		b = i32c(b, 1)
 		b = append(b, 0x6B)
 		return appendInputLoad8u(b)
 	}
@@ -624,7 +605,7 @@ func (e *ckptEmit) emitAtPositionStart(b []byte, write bool) []byte {
 			return e.emitAtPosition(b, e.dp.wasmMidStart, write)
 		}
 		b = prevByte(b)
-		b = e.konst(b, '\n')
+		b = i32c(b, '\n')
 		b = append(b, 0x46, 0x04, 0x40) // i32.eq; if
 		b = e.emitAtPosition(b, e.dp.wasmMidStartNewline, write)
 		b = append(b, 0x05)
@@ -632,7 +613,7 @@ func (e *ckptEmit) emitAtPositionStart(b []byte, write bool) []byte {
 		return append(b, 0x0B)
 	}
 	if e.dp.hasWordChar {
-		b = e.konst(b, e.dp.wordCharTableOff)
+		b = i32c(b, e.dp.wordCharTableOff)
 		b = prevByte(b)
 		b = append(b, 0x6A)
 		b = appendTableLoad8u(b, e.tableMem) // wordChar[input[lPos-1]]
@@ -721,10 +702,10 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 
 	// Unsigned, because cache_len is a u32 byte count in the ABI.
 	b = e.get(b, pScratchLen)
-	b = e.konst(b, ckptHdrBytes)
+	b = i32c(b, ckptHdrBytes)
 	b = append(b, 0x49) // i32.lt_u
 	b = append(b, 0x04, 0x40)
-	b = e.konst(b, -1)
+	b = i32c(b, -1)
 	b = append(b, 0x0F)
 	b = append(b, 0x0B)
 
@@ -733,10 +714,10 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	// backwards out of the region.
 	b = e.hdrLoad(b, ckptHdrStride)
 	b = e.tee(b, e.lStride)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x48) // i32.lt_s
 	b = append(b, 0x04, 0x40)
-	b = e.konst(b, int32(abi.OverlapCacheMalformed))
+	b = i32c(b, int32(abi.OverlapCacheMalformed))
 	b = append(b, 0x0F)
 	b = append(b, 0x0B)
 
@@ -754,14 +735,14 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	// does not exist, so one row is all it could ever need, and the caller's k
 	// — sized for the whole input — would otherwise demand a block buffer the
 	// region need not have and turn a legal resume into a refusal.
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = e.set(b, e.lStride)
 	b = e.emitFitsOrRefuse(b, pScratchLen, func(b []byte) []byte {
-		return e.konst64(b, uint64(ckptHdrBytes+cellBytes+8))
+		return i64c(b, int64(ckptHdrBytes+cellBytes+8))
 	})
-	b = e.hdrStore(b, ckptHdrStride, func(b []byte) []byte { return e.konst(b, 1) })
-	b = e.hdrStore(b, ckptHdrCurBlock, func(b []byte) []byte { return e.konst(b, 1) })
-	b = e.hdrStore(b, ckptHdrNumBlocks, func(b []byte) []byte { return e.konst(b, 1) })
+	b = e.hdrStore(b, ckptHdrStride, func(b []byte) []byte { return i32c(b, 1) })
+	b = e.hdrStore(b, ckptHdrCurBlock, func(b []byte) []byte { return i32c(b, 1) })
+	b = e.hdrStore(b, ckptHdrNumBlocks, func(b []byte) []byte { return i32c(b, 1) })
 	// floor and rowBase are len + 1, NOT `from`. This arm serves every
 	// from > len, and serving validates floor <= len + 1: storing `from` made
 	// from = len + 2 sweep, publish ready = 1, and then report its own header as
@@ -770,7 +751,7 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	// last and answers 0.
 	pastEnd := func(b []byte) []byte {
 		b = e.get(b, pLen)
-		b = e.konst(b, 1)
+		b = i32c(b, 1)
 		return append(b, 0x6A) // i32.add
 	}
 	b = e.hdrStore(b, ckptHdrFloor, pastEnd)
@@ -778,8 +759,8 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	// cum[0] = cum[1] = 0: an empty block 0 and a zero total.
 	b = e.storeConstAt(b, ckptHdrBytes+cellBytes, 0)
 	b = e.storeConstAt(b, ckptHdrBytes+cellBytes+4, 0)
-	b = e.hdrStore(b, ckptHdrReady, func(b []byte) []byte { return e.konst(b, 1) })
-	b = e.konst(b, 0)
+	b = e.hdrStore(b, ckptHdrReady, func(b []byte) []byte { return i32c(b, 1) })
+	b = i32c(b, 0)
 	b = append(b, 0x0F) // return 0
 	b = append(b, 0x0B)
 
@@ -788,7 +769,7 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	b = e.get(b, pLen)
 	b = e.get(b, e.lFloor)
 	b = append(b, 0x6B) // i32.sub
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A)
 	b = e.set(b, lM) // m = len - from + 1
 
@@ -824,19 +805,19 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	// NEGATIVE, which a signed "too small" test reads as "fits". Every
 	// checkpoint then lands at a wrapped address in the caller's memory, which
 	// is precisely what this check exists to prevent.
-	b = e.konst64(b, uint64(ckptHdrBytes))
+	b = i64c(b, int64(ckptHdrBytes))
 	b = e.get(b, e.lNumBlocks)
 	b = append(b, 0xAD) // i64.extend_i32_u
-	b = e.konst64(b, uint64(cellBytes))
+	b = i64c(b, int64(cellBytes))
 	b = append(b, 0x7E) // i64.mul
 	b = append(b, 0x7C) // i64.add
 	b = e.set(b, lCnt64)
 	b = e.get(b, lCnt64)
 	b = e.get(b, e.lNumBlocks)
 	b = append(b, 0xAD)
-	b = e.konst64(b, 1)
+	b = i64c(b, 1)
 	b = append(b, 0x7C)
-	b = e.konst64(b, 4)
+	b = i64c(b, 4)
 	b = append(b, 0x7E)
 	b = append(b, 0x7C)
 	b = e.set(b, lBlk64)
@@ -846,7 +827,7 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 
 	// Past the check the three offsets are below cache_len and are used as i32
 	// addresses from here on, exactly as every other address in this file is.
-	b = e.konst(b, ckptHdrBytes)
+	b = i32c(b, ckptHdrBytes)
 	b = e.set(b, e.lCkptOff)
 	b = e.get(b, lCnt64)
 	b = append(b, 0xA7) // i32.wrap_i64
@@ -863,7 +844,7 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	b = e.get(b, e.lFloor)
 	b = e.get(b, e.lStride)
 	b = append(b, 0x6A)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
 	b = e.tee(b, lBlk0End)
 	b = e.get(b, pLen)
@@ -883,11 +864,11 @@ func (e *ckptEmit) emitCkptPassPrologue(b []byte, pFrom, pLen, pScratch, pScratc
 	b = e.get(b, e.lFloor)
 	b = e.set(b, e.lRowBase)
 
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = e.set(b, e.lCount)
-	b = e.konst(b, e.colA)
+	b = i32c(b, e.colA)
 	b = e.set(b, e.lCur)
-	b = e.konst(b, e.colB)
+	b = i32c(b, e.colB)
 	b = e.set(b, e.lPrev)
 	b = e.emitSeedDeadCell(b)
 
@@ -925,7 +906,7 @@ func emitCkptPassBody(cs *compiledSet, tableMemIdx int, colOff int32, advFn int)
 	var b []byte
 	b = a.EmitDecls(b)
 
-	konst := func(v int32) { b = e.konst(b, v) }
+	konst := func(v int32) { b = i32c(b, v) }
 	get := func(l byte) { b = e.get(b, l) }
 	set := func(l byte) { b = e.set(b, l) }
 
@@ -980,9 +961,9 @@ func emitCkptPassBody(cs *compiledSet, tableMemIdx int, colOff int32, advFn int)
 
 	// ---- epilogue: prefix-sum cum[], publish the materialised block ----
 	b = e.emitPrefixSumCounts(b)
-	b = e.hdrStore(b, ckptHdrCurBlock, func(b []byte) []byte { return e.konst(b, 1) })
+	b = e.hdrStore(b, ckptHdrCurBlock, func(b []byte) []byte { return i32c(b, 1) })
 	b = e.hdrStore(b, ckptHdrRowBase, func(b []byte) []byte { return e.get(b, e.lRowBase) })
-	b = e.hdrStore(b, ckptHdrReady, func(b []byte) []byte { return e.konst(b, 1) })
+	b = e.hdrStore(b, ckptHdrReady, func(b []byte) []byte { return i32c(b, 1) })
 
 	get(e.lCount)
 	b = append(b, 0x0B)
@@ -1006,13 +987,13 @@ func (e *ckptEmit) emitCopyColumnToCkpt(b []byte, idxLocal byte, cellBytes int32
 	b = e.get(b, e.lCkptOff)
 	b = append(b, 0x6A)
 	b = e.get(b, idxLocal)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
-	b = e.konst(b, cellBytes)
+	b = i32c(b, cellBytes)
 	b = append(b, 0x6C, 0x6A)
 	// src = the current column
 	b = e.get(b, e.lCur)
-	b = e.konst(b, cellBytes)
+	b = i32c(b, cellBytes)
 	// memory.copy dst src len, with dst memory 0 (caller) and src the table memory.
 	b = append(b, 0xFC, 0x0A, 0x00, byte(e.tableMem))
 	return b
@@ -1026,11 +1007,11 @@ func (e *ckptEmit) emitLoadCkptToColumn(b []byte, idxLocal byte, cellBytes int32
 	b = e.get(b, e.lCkptOff)
 	b = append(b, 0x6A)
 	b = e.get(b, idxLocal)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
-	b = e.konst(b, cellBytes)
+	b = i32c(b, cellBytes)
 	b = append(b, 0x6C, 0x6A)
-	b = e.konst(b, cellBytes)
+	b = i32c(b, cellBytes)
 	b = append(b, 0xFC, 0x0A, byte(e.tableMem), 0x00)
 	return b
 }
@@ -1041,11 +1022,11 @@ func (e *ckptEmit) emitStoreBlockCount(b []byte, idxLocal byte) []byte {
 	b = e.get(b, e.lCntOff)
 	b = append(b, 0x6A)
 	b = e.get(b, idxLocal)
-	b = e.konst(b, 4)
+	b = i32c(b, 4)
 	b = append(b, 0x6C, 0x6A)
 	b = e.get(b, e.lCount)
 	b = append(b, 0x36, 0x02, 0x00)
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = e.set(b, e.lCount)
 	return b
 }
@@ -1054,7 +1035,7 @@ func (e *ckptEmit) emitStoreBlockCount(b []byte, idxLocal byte) []byte {
 // only, saving a checkpoint and closing a block whenever it crosses a boundary.
 func (e *ckptEmit) emitSweepLoop(b []byte, lBlk0End, lBlkIdx, lBound byte, cellBytes int32) []byte {
 	b = e.get(b, e.pLen)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
 	b = e.set(b, e.lPos)
 
@@ -1080,7 +1061,7 @@ func (e *ckptEmit) emitSweepLoop(b []byte, lBlk0End, lBlkIdx, lBound byte, cellB
 	b = e.emitCloseBlockAt(b, lBlkIdx, lBound)
 
 	b = e.get(b, e.lPos)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
 	b = e.set(b, e.lPos)
 	b = append(b, 0x0C, 0x00)
@@ -1100,7 +1081,7 @@ func (e *ckptEmit) emitSweepLoopBlockZero(b []byte) []byte {
 	b = e.emitAdvance(b)
 	b = e.emitAtPositionGuarded(b, true)
 	b = e.get(b, e.lPos)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
 	b = e.set(b, e.lPos)
 	b = append(b, 0x0C, 0x00)
@@ -1116,9 +1097,9 @@ func (e *ckptEmit) emitSweepLoopBlockZero(b []byte) []byte {
 func (e *ckptEmit) emitPrefixSumCounts(b []byte) []byte {
 	// Walk j = nb-1 .. 0 turning cnt[j] into a running total shifted up by one
 	// slot, so cnt[] becomes cum[] in place with cum[0] = 0.
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = e.set(b, e.lTmp) // running
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = e.set(b, e.lLo) // j
 	b = append(b, 0x02, 0x40)
 	b = append(b, 0x03, 0x40)
@@ -1132,7 +1113,7 @@ func (e *ckptEmit) emitPrefixSumCounts(b []byte) []byte {
 	b = e.get(b, e.lCntOff)
 	b = append(b, 0x6A)
 	b = e.get(b, e.lLo)
-	b = e.konst(b, 4)
+	b = i32c(b, 4)
 	b = append(b, 0x6C, 0x6A)
 	b = e.set(b, e.lHi)
 
@@ -1149,7 +1130,7 @@ func (e *ckptEmit) emitPrefixSumCounts(b []byte) []byte {
 	b = e.set(b, e.lTmp)
 
 	b = e.get(b, e.lLo)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A)
 	b = e.set(b, e.lLo)
 	b = append(b, 0x0C, 0x00)
@@ -1160,7 +1141,7 @@ func (e *ckptEmit) emitPrefixSumCounts(b []byte) []byte {
 	b = e.get(b, e.lCntOff)
 	b = append(b, 0x6A)
 	b = e.get(b, e.lNumBlocks)
-	b = e.konst(b, 4)
+	b = i32c(b, 4)
 	b = append(b, 0x6C, 0x6A)
 	b = e.get(b, e.lTmp)
 	b = append(b, 0x36, 0x02, 0x00)
@@ -1208,7 +1189,7 @@ func emitCkptBlockBody(cs *compiledSet, tableMemIdx int, colOff int32, advFn int
 	var b []byte
 	b = a.EmitDecls(b)
 
-	konst := func(v int32) { b = e.konst(b, v) }
+	konst := func(v int32) { b = i32c(b, v) }
 	get := func(l byte) { b = e.get(b, l) }
 	set := func(l byte) { b = e.set(b, l) }
 
@@ -1318,7 +1299,7 @@ func emitCkptBlockBody(cs *compiledSet, tableMemIdx int, colOff int32, advFn int
 
 	b = e.hdrStore(b, ckptHdrCurBlock, func(b []byte) []byte {
 		b = e.get(b, pBlk)
-		b = e.konst(b, 1)
+		b = i32c(b, 1)
 		return append(b, 0x6A)
 	})
 	b = e.hdrStore(b, ckptHdrRowBase, func(b []byte) []byte { return e.get(b, e.lRowBase) })
@@ -1345,7 +1326,7 @@ func (e *ckptEmit) emitCheckpointAt(b []byte, lBlkIdx, lBound byte, cellBytes in
 	b = e.get(b, lBound)
 	b = append(b, 0x46) // i32.eq
 	b = e.get(b, lBlkIdx)
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x4A) // i32.gt_s
 	b = append(b, 0x71) // i32.and
 	b = append(b, 0x04, 0x40)
@@ -1376,13 +1357,13 @@ func (e *ckptEmit) emitCloseBlockAt(b []byte, lBlkIdx, lBound byte) []byte {
 	b = e.get(b, lBound)
 	b = append(b, 0x46)
 	b = e.get(b, lBlkIdx)
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x4A) // i32.gt_s
 	b = append(b, 0x71) // i32.and
 	b = append(b, 0x04, 0x40)
 	b = e.emitStoreBlockCount(b, lBlkIdx)
 	b = e.get(b, lBlkIdx)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B)
 	b = e.set(b, lBlkIdx)
 	b = e.get(b, lBound)
@@ -1416,7 +1397,7 @@ func (e *ckptEmit) emitEOFColumnProj(b []byte) []byte {
 			if e.dp.eofHas(w, pat) {
 				b = e.get(b, e.pLen)
 			} else {
-				b = e.konst(b, -1)
+				b = i32c(b, -1)
 			}
 			b = appendTableStore32(b, e.tableMem, uint32(c*4))
 		}
@@ -1453,13 +1434,13 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 
 	// The class's offset within a step-table row, once per position.
 	b = e.get(b, e.lCell)
-	b = e.konst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x74) // i32.shl: two bytes per entry
 	b = e.set(b, e.lNext)
 
 	// The byte's boundary classes, once per position, for the accepts below.
 	if e.dp.hasWordChar {
-		b = e.konst(b, e.dp.wordCharTableOff)
+		b = i32c(b, e.dp.wordCharTableOff)
 		b = e.get(b, e.lByte)
 		b = append(b, 0x6A)
 		b = appendTableLoad8u(b, e.tableMem)
@@ -1467,7 +1448,7 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 	}
 	if e.dp.hasNewlineBoundary {
 		b = e.get(b, e.lByte)
-		b = e.konst(b, '\n')
+		b = i32c(b, '\n')
 		b = append(b, 0x46)
 		b = e.set(b, e.lIsNL)
 	}
@@ -1491,7 +1472,7 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 			if wDom || nwDom {
 				switch {
 				case wDom && nwDom:
-					b = e.konst(b, 1)
+					b = i32c(b, 1)
 				case wDom:
 					b = e.get(b, e.lIsWord)
 				default:
@@ -1507,14 +1488,14 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 			// lands on cell 0, which holds -1 permanently, so the "is it dead"
 			// branch the unprojected form needs is gone.
 			b = e.get(b, e.lPrev)
-			b = e.konst(b, e.stepOff+int32(c*cps*2))
+			b = i32c(b, e.stepOff+int32(c*cps*2))
 			b = e.get(b, e.lNext)
 			b = append(b, 0x6A)
 			b = appendTableLoad16u(b, e.tableMem)
 			b = append(b, 0x6A)
 			b = appendTableLoad32(b, e.tableMem, 0)
 			b = e.tee(b, e.lVal)
-			b = e.konst(b, -1)
+			b = i32c(b, -1)
 			b = append(b, 0x47) // the suffix answered
 			b = append(b, 0x04, 0x7F)
 			b = e.get(b, e.lVal)
@@ -1526,7 +1507,7 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 			case e.dp.midHas(w, pat) || (wAcc && nwAcc):
 				b = e.get(b, e.lPos)
 			case !wAcc && !nwAcc && !nlAcc:
-				b = e.konst(b, -1)
+				b = i32c(b, -1)
 			default:
 				or := false
 				push := func(f func([]byte) []byte) {
@@ -1548,7 +1529,7 @@ func (e *ckptEmit) emitAdvanceProj(b []byte) []byte {
 				b = append(b, 0x04, 0x7F) // if (result i32)
 				b = e.get(b, e.lPos)
 				b = append(b, 0x05)
-				b = e.konst(b, -1)
+				b = i32c(b, -1)
 				b = append(b, 0x0B)
 			}
 			b = append(b, 0x0B)
@@ -1574,8 +1555,8 @@ func (e *ckptEmit) emitSeedDeadCell(b []byte) []byte {
 		return b
 	}
 	for _, col := range []int32{e.colA, e.colB} {
-		b = e.konst(b, col)
-		b = e.konst(b, -1)
+		b = i32c(b, col)
+		b = i32c(b, -1)
 		b = appendTableStore32(b, e.tableMem, 0)
 	}
 	return b
@@ -1714,7 +1695,7 @@ func emitCkptAdvanceBody(cs *compiledSet, tableMemIdx int, colOff int32) []byte 
 	var b []byte
 	b = a.EmitDecls(b)
 	b = e.emitAdvance(b)
-	b = e.konst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x0B)
 	return append(utils.AppendULEB128(nil, uint32(len(b))), b...)
 }

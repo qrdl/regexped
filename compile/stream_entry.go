@@ -100,9 +100,9 @@ func checkReadPast(d *streamAuto, owner, member string, st config.StreamingConfi
 			"before deciding the match, and must keep them; add streaming: {unbounded_buffer: %s} to %s (the most bytes one stream may keep; %s is a starting value), "+
 			"or turn streaming off for it", who, config.UnboundedBufferHint, entryWord(member), config.UnboundedBufferHint)
 	}
-	if r := d.notesRecordBytes(); r > maxNotesRecordBytes {
+	if r := d.notesRecordBytes(); r > maxNotesBytesPerPos {
 		return 0, fmt.Errorf("%s: a STREAMING find of it needs %d bytes of notes per kept byte, over the %d it may have; "+
-			"turn streaming off for %s, or simplify the pattern", who, r, maxNotesRecordBytes, entryWord(member))
+			"turn streaming off for %s, or simplify the pattern", who, r, maxNotesBytesPerPos, entryWord(member))
 	}
 	return rp, nil
 }

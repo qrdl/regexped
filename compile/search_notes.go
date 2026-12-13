@@ -46,76 +46,8 @@ import (
 // row: a state on no such cycle is left within a bounded number of bytes, and
 // a note missed there costs only speed.
 func dfaCycleStates(t *dfaTable) []bool {
-	n := t.numStates
-	acc := func(s int) bool { return t.midAcceptStates[s] != 0 }
-	succ := make([][]int, n)
-	for s := 0; s < n; s++ {
-		if acc(s) {
-			continue
-		}
-		seen := map[int]bool{}
-		for c := 0; c < 256; c++ {
-			d := t.transitions[s*256+c]
-			if d >= 0 && !acc(d) && !seen[d] {
-				seen[d] = true
-				succ[s] = append(succ[s], d)
-			}
-		}
-	}
-	// Tarjan's strongly connected components; a component is a cycle when it
-	// has two states or one state with a self-loop.
-	index := make([]int, n)
-	low := make([]int, n)
-	on := make([]bool, n)
-	for i := range index {
-		index[i] = -1
-	}
-	var stack []int
-	next := 0
-	out := make([]bool, n)
-	var visit func(v int)
-	visit = func(v int) {
-		index[v], low[v] = next, next
-		next++
-		stack = append(stack, v)
-		on[v] = true
-		for _, w := range succ[v] {
-			if index[w] < 0 {
-				visit(w)
-				low[v] = min(low[v], low[w])
-			} else if on[w] {
-				low[v] = min(low[v], index[w])
-			}
-		}
-		if low[v] != index[v] {
-			return
-		}
-		var comp []int
-		for {
-			w := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			on[w] = false
-			comp = append(comp, w)
-			if w == v {
-				break
-			}
-		}
-		cyc := len(comp) > 1
-		for _, w := range succ[v] {
-			cyc = cyc || w == v
-		}
-		if cyc {
-			for _, w := range comp {
-				out[w] = true
-			}
-		}
-	}
-	for s := 0; s < n; s++ {
-		if !acc(s) && index[s] < 0 {
-			visit(s)
-		}
-	}
-	return out
+	return onCycles(t.numStates, 256, func(s int) bool { return t.midAcceptStates[s] == 0 },
+		func(s, c int) int { return t.transitions[s*256+c] })
 }
 
 // notesRows is which states of ONE automaton have a row in a search's notes,
@@ -240,9 +172,9 @@ func emitBumpEpoch(b []byte, epochP1 uint32) []byte {
 	if epochP1 == 0 {
 		return b
 	}
-	b = appendGlobalGet(b, epochP1-1)
+	b = gget(b, epochP1-1)
 	b = append(b, 0x41, 0x01, 0x6A) // i32.const 1; i32.add
-	return appendGlobalSet(b, epochP1-1)
+	return gset(b, epochP1-1)
 }
 
 // searchGlobal reports the search global, if some body allocated it.
@@ -351,18 +283,13 @@ func newBodyNotes(rows *notesRows, l *dfaLayout, copy notesCopy, tableMemIdx int
 func (c *notesCtx) pushAbs(b []byte, local byte, add int32) []byte {
 	b = append(b, 0x20, local)
 	if add != 0 {
-		b = nConst(b, add)
+		b = i32c(b, add)
 		b = append(b, 0x6A)
 	}
 	if c.bias != noBias {
 		b = append(b, 0x20, c.bias, 0x6A)
 	}
 	return b
-}
-
-func nConst(b []byte, v int32) []byte {
-	b = append(b, 0x41)
-	return utils.AppendSLEB128(b, v)
 }
 
 func (c *notesCtx) gget(b []byte) []byte {
@@ -377,7 +304,7 @@ func (c *notesCtx) ld(b []byte, off byte) []byte {
 
 func (c *notesCtx) stConst(b []byte, off byte, v int32) []byte {
 	b = append(b, 0x20, c.lBlk())
-	b = nConst(b, v)
+	b = i32c(b, v)
 	return append(b, 0x36, 0x02, off)
 }
 
@@ -387,7 +314,7 @@ func (c *notesCtx) stLocal(b []byte, off byte, local byte) []byte {
 
 // emitMask pushes the row bit of the state in stateLocal (0: no row).
 func (c *notesCtx) emitMask(b []byte, stateLocal byte) []byte {
-	b = nConst(b, c.rows.tabOff)
+	b = i32c(b, c.rows.tabOff)
 	b = append(b, 0x20, stateLocal, 0x6A)
 	return appendTableLoad8u(b, c.tableMemIdx)
 }
@@ -398,19 +325,19 @@ func (c *notesCtx) emitNoteAddr(b []byte, posLocal byte, posAdd int32, stateLoca
 	r := c.rows
 	b = append(b, 0x20, c.lNotes())
 	if add := posAdd*r.stride + r.at; add != 0 {
-		b = nConst(b, add)
+		b = i32c(b, add)
 		b = append(b, 0x6A)
 	}
 	b = c.pushAbs(b, posLocal, 0)
 	if r.stride != 1 {
-		b = nConst(b, r.stride)
+		b = i32c(b, r.stride)
 		b = append(b, 0x6C) // i32.mul
 	}
 	b = append(b, 0x6A)
 	if r.bytes == 1 {
 		return b
 	}
-	b = nConst(b, r.tabOff+int32(r.numWASM))
+	b = i32c(b, r.tabOff+int32(r.numWASM))
 	b = append(b, 0x20, stateLocal, 0x6A)
 	b = appendTableLoad8u(b, c.tableMemIdx)
 	return append(b, 0x6A)
@@ -453,7 +380,7 @@ func (c *notesCtx) emitRecord(b []byte) []byte {
 	b = append(b, 0x0B)
 	// p = last_accept >= 0 ? last_accept : start; s = state there
 	b = append(b, 0x20, c.last, 0x20, c.lStart(), 0x20, c.last)
-	b = nConst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x4E, 0x1B, 0x21, c.lP()) // ge_s; select
 	b = append(b, 0x20, c.lAcc(), 0x21, c.lS())
 	b = append(b, 0x02, 0x40) // block $done
@@ -481,7 +408,7 @@ func (c *notesCtx) emitRecord(b []byte) []byte {
 	b = append(b, 0x20, c.lP(), 0x20, c.lEnd(), 0x46, 0x0D, 0x01) // p == end: done
 	b = emitWalkerTransition(b, c.l, c.lS(), c.ptr, c.lP(), c.lB(), c.tableMemIdx)
 	b = append(b, 0x20, c.lP())
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A, 0x21, c.lP(), 0x0C, 0x00)
 	return append(b, 0x0B, 0x0B) // loop, block
 }
@@ -493,7 +420,7 @@ func (c *notesCtx) emitRecord(b []byte) []byte {
 func (c *notesCtx) emitStop(b []byte, extra byte, endAdd int32) []byte {
 	b = append(b, 0x20, nPos)
 	if endAdd != 0 {
-		b = nConst(b, endAdd)
+		b = i32c(b, endAdd)
 		b = append(b, 0x6A)
 	}
 	b = append(b, 0x21, c.lEnd())
@@ -509,7 +436,7 @@ func (c *notesCtx) emitStop(b []byte, extra byte, endAdd int32) []byte {
 		b = append(b, 0x0B)
 	}
 	b = append(b, 0x20, nLast)
-	b = nConst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x4E, 0x0D, 2+extra) // ge_s → $found
 	if c.sw != nil {
 		if sw := c.sw(); len(sw) > 0 {
@@ -523,11 +450,11 @@ func (c *notesCtx) emitStop(b []byte, extra byte, endAdd int32) []byte {
 			b = emitAddWalk(b,
 				func(b []byte) []byte { return append(b, 0x20, w) },
 				func(b []byte) []byte { return append(b, 0x21, w) },
-				func(b []byte) []byte { return nConst(b, 2*switchShortWalk) })
+				func(b []byte) []byte { return i32c(b, 2*switchShortWalk) })
 		}
 	}
 	b = append(b, 0x20, nStart)
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A, 0x21, nStart)
 	return append(b, 0x0C, 3+extra) // → $outer
 }
@@ -563,7 +490,7 @@ func (c *notesCtx) emitEofHook(b []byte) []byte {
 		return b
 	}
 	b = append(b, 0x20, nPos)
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6B, 0x21, c.lEnd())
 	return c.emitRecord(b)
 }
@@ -586,14 +513,14 @@ func (c *notesCtx) emitJudge(b []byte) []byte {
 	b = append(b, 0x45, 0x04, 0x40) // eqz; if
 	b = append(b, 0x20, c.lBlk(), 0x23)
 	b = utils.AppendULEB128(b, findFromGlobalIdx)
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A, 0x36, 0x02, blkFirst, 0x0B)
 	b = append(b, 0x20, c.lBlk(), 0x29, 0x03, blkWasted) // i64.load wasted
 	b = append(b, 0x23)
 	b = utils.AppendULEB128(b, findFromGlobalIdx)
 	b = c.ld(b, blkFirst)
 	b = append(b, 0x6B) // from - first
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A, 0xAD, 0x42) // + 1; extend_u; i64.const
 	b = utils.AppendSLEB128_64(b, abi.SearchRuleMult)
 	b = append(b, 0x7E, 0x42) // i64.mul; i64.const
@@ -611,9 +538,9 @@ func (c *notesCtx) emitReturnHook(b []byte) []byte {
 	case c.marked():
 		// resume = max(match end, start + 1): where the host calls next.
 		b = append(b, 0x20, c.lBlk(), 0x20, nLast, 0x20, nStart)
-		b = nConst(b, 1)
+		b = i32c(b, 1)
 		b = append(b, 0x6A, 0x20, nLast, 0x20, nStart)
-		b = nConst(b, 1)
+		b = i32c(b, 1)
 		b = append(b, 0x6A, 0x4A, 0x1B, 0x36, 0x02, blkResume) // gt_s; select; store
 	case c.ordinary():
 		// Bytes read past the match are waste. The cheap test first: most
@@ -646,7 +573,7 @@ func (c *notesCtx) emitFailHook(b []byte) []byte {
 		return b
 	}
 	b = append(b, 0x20, nPos, 0x20, nStart, 0x6B)
-	b = nConst(b, switchShortWalk)
+	b = i32c(b, switchShortWalk)
 	b = append(b, 0x4A, 0x04, 0x40)           // gt_s; if — the cheap test first
 	b = append(b, 0x20, c.lBlk(), 0x04, 0x40) // if (block)
 	// min(pos, far) − start, signed: negative when the walk began past far.
@@ -656,7 +583,7 @@ func (c *notesCtx) emitFailHook(b []byte) []byte {
 	b = c.ld(b, blkFar)
 	b = append(b, 0x49, 0x1B) // lt_u; select: min(pos, far)
 	b = append(b, 0x20, nStart, 0x6B, 0x22, c.lB())
-	b = nConst(b, 0)
+	b = i32c(b, 0)
 	b = append(b, 0x4A, 0x04, 0x40) // gt_s; if — something was read twice
 	b = c.addWasted(b, func(b []byte) []byte { return append(b, 0x20, c.lB()) })
 	b = c.emitJudge(b)
@@ -769,10 +696,10 @@ func (c *notesCtx) emitTextCheck(b []byte, ptr, length, resume func([]byte) []by
 // lB is free here: every caller clears at entry, before any transition.
 func (c *notesCtx) emitClear(b []byte) []byte {
 	b = append(b, 0x20, c.lNotes())
-	b = nConst(b, 0)
+	b = i32c(b, 0)
 	b = c.ld(b, blkHigh)
 	if c.rows.stride != 1 {
-		b = nConst(b, c.rows.stride)
+		b = i32c(b, c.rows.stride)
 		b = append(b, 0x6C)
 	}
 	b = append(b, 0x22, c.lB()) // tee: high × stride
@@ -877,7 +804,7 @@ func emitStoreResume(b []byte, search uint32, blk byte, start, end func([]byte) 
 	b = append(b, 0x22, blk, 0x04, 0x40, 0x20, blk) // tee; if (block)
 	b = end(b)
 	b = start(b)
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x6A)
 	b = end(b)
 	b = start(b)
@@ -1088,7 +1015,7 @@ func (c *notesCtx) emitWalkEntry(b []byte, checkResume bool) []byte {
 	}
 	b = c.emitTextCheck(b, absPtr, absLen, resume)
 	b = append(b, 0x0C, 0x04, 0x0B) // not ours: walk plain (out of the cap `if`); end $ok
-	b = nConst(b, 1)
+	b = i32c(b, 1)
 	b = append(b, 0x21, c.lMarked())
 	return append(b, 0x0B, 0x0B, 0x0B, 0x0B) // cap, notes, armed, block
 }
@@ -1097,7 +1024,7 @@ func (c *notesCtx) emitWalkEntry(b []byte, checkResume bool) []byte {
 func (c *notesCtx) emitWalkInit(b []byte) []byte {
 	b = append(b, 0x20, c.st, 0x21, c.lAcc())
 	b = append(b, 0x20, c.pos, 0x21, c.lStart())
-	b = nConst(b, -2)
+	b = i32c(b, -2)
 	return append(b, 0x21, c.lEnd())
 }
 
@@ -1130,7 +1057,7 @@ func (c *notesCtx) emitStopCharge(walkLocal byte) func([]byte) []byte {
 	return func(b []byte) []byte {
 		b = append(b, 0x20, c.last, 0x41, 0x00, 0x48, 0x04, 0x40) // last < 0
 		b = append(b, 0x20, walkLocal)
-		b = nConst(b, 2*switchShortWalk)
+		b = i32c(b, 2*switchShortWalk)
 		return append(b, 0x6A, 0x21, walkLocal, 0x0B)
 	}
 }

@@ -72,6 +72,13 @@ regexped/
 │   │                          #   and accepts, no skip (splitASCIIRunStates): the ASCII skip stopped
 │   │                          #   at once after every Cyrillic letter (#\pL+ 366,964 → 535,664 fuel;
 │   │                          #   with the twin 383,053). Not under prefer-match
+│   │                          #   MINIMIZATION is Hopcroft's (minimizeDFA → hopcroftClasses, the
+│   │                          #   streams' one), no pass limit: the Moore refinement before it gave up
+│   │                          #   after 256 passes, so `.{0,870}` kept 1,742 states (871 minimized),
+│   │                          #   over max_dfa_states, and went to Backtracking. The byte skip's
+│   │                          #   bounds exit probes the last 1-15 bytes with one masked probe
+│   │                          #   (emitDominantTailExit over the streams' emitTailProbeMask):
+│   │                          #   url-parse −12% to −25% fuel, an 11-byte `.+` input +3.8%
 │   ├── engine_compiled_dfa.go # Compiled DFA: direct-index dispatch, literal-chain prefix
 │   ├── engine_tdfa.go         # TDFA (Laurikari tagged DFA): subset construction, register ops, WASM emission
 │   ├── engine_backtrack.go    # Backtracking engine: hybrid DFA+NFA, br_table dispatch, explicit stack, WASM emission.
@@ -208,7 +215,7 @@ regexped/
 │   │                          #   the pattern's MODE on resolvedPattern/Tree/Prog, so every
 │   │                          #   automaton is built under them wherever it is built
 │   │                          #   (dfaBuildCap = max(mode cap 2,048 / 16,384, the limit)). A
-│   │                          #   flat 2,048 in the set path dropped `.{0,870}` (7,832 states)
+│   │                          #   flat 2,048 in the set path dropped `.{0,870}` (6,961 states)
 │   ├── funcsize.go            # WebAssembly's 7,654,321-byte function cap: a module with a body
 │   │                          #   over it is a compile error naming its pattern/set (codeOwners,
 │   │                          #   filled by both assemblers). Only Backtracking bodies near it:
@@ -827,6 +834,11 @@ regexped/
 │   │                          #   ComponentPackage is refused here rather than surfacing later
 │   │                          #   as a wasm-tools complaint about the WIT
 │   ├── diag.go                # Diagnostics structures (set composition diagnostics JSON)
+│   ├── automata.go            # What every automaton builder shares: the walk over a program's empty
+│   │                          #   instructions (progWalk — the stream automata and the program sweep;
+│   │                          #   nfaEpsilonClosure has its own flags), bytes → classes by signature
+│   │                          #   (byteClassesBy), strongly connected components (sccs, onCycles: the
+│   │                          #   notes' cycle states, set_split's and the sweep's nesting tests)
 │   ├── absence_lit.go         # Literal-existence absence prefilter for the set preflights
 │   ├── alt_lit_anchor.go      # Literal-anchored find over an alternation's branches, one shared frontend
 │   ├── lit_alt_ac.go          # A FIND over an alternation of plain literals (a keyword list, optionally
@@ -838,6 +850,9 @@ regexped/
 │   │                          #   → 32. match_func/groups_func keep their engines (compilePatternBodies
 │   │                          #   builds the match without the find)
 │   ├── blockstack.go          # WASM branch-depth bookkeeping for hand-written emitters
+│   │                          #   — the stream emitters' wbuf too: its blocks on blockStack, its
+│   │                          #   locals on wlocals (newWbuf / i32L, declared by endBody, which also
+│   │                          #   refuses a body ending with a block open)
 │   ├── byte_rarity.go         # Byte-rarity classes: route a 17..64-byte first-byte set to Shufti or scalar;
 │   │                          #   byteFreq, a byte's share of text per mille (a stream's lazy pair probe)
 │   ├── class_chain_prefix.go  # Chain-start SIMD verify for `[class]{N,}` patterns — every hint
@@ -954,7 +969,8 @@ regexped/
 │   │                          #   only when max_memory is set. Every iterator gives its bytes back
 │   │                          #   when it ends — Rust Drop, Go Close(), C _free, AS free(), all
 │   │                          #   mandatory — and every AS buffer is explicit (heap.alloc/heap.free)
-│   ├── overflow.go            # The error sentinels' names and messages, shared by every generator
+│   ├── overflow.go            # The error sentinels' names and messages, shared by every generator,
+│   │                          #   the stream errors' (streamErrors) included
 │   ├── wit.go                 # WIT generator (stub_type: wit). ALSO the single source of the
 │   │                          #   canonical export names compile/ stamps into its adapters, so
 │   │                          #   the .wit and the core module cannot disagree about a name.
@@ -1733,7 +1749,7 @@ input (whole-input acceptance, run after the DFA part; the full report's
 `anchored_backtracking`), which moves the set's `_all` pair to the out_ptr
 form. Until 2026-10-12 that member was dropped from `match_any`/`match_all`
 with a warning and re2test excluded it. Any drop warning now FAILS the chunk;
-`custom-sets-unicode.txt`'s `UniMemberOverOldBuildCap` (`.{0,870}`: 7,832
+`custom-sets-unicode.txt`'s `UniMemberOverOldBuildCap` (`.{0,870}`: 6,961
 states, 21,752 instructions, built under a fixed 2,048 and dropped) is the
 regression. An entry with `groups_func` is a member too (captures stripped for
 the set); the old diagnostics' `capture_bearing*` fields and

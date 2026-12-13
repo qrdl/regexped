@@ -1328,7 +1328,7 @@ func TestUnicodeSets(t *testing.T) {
 // max_dfa_states and max_bt_instructions travel with a pattern's mode onto
 // every tree and program built from it, and an automaton is built up to the
 // larger of the mode's cap and the limit. A set member's DFA used to stop at a
-// fixed 2,048, so `.{0,870}` in Unicode mode (7,832 states) left its set —
+// fixed 2,048, so `.{0,870}` in Unicode mode (6,961 states) left its set —
 // its Backtracking program, 21,752 instructions, being over 20,000 too.
 func TestSetLimitsTravelWithTheMode(t *testing.T) {
 	for _, c := range []struct {
@@ -1395,8 +1395,8 @@ func TestSetLimitsTravelWithTheMode(t *testing.T) {
 		for _, p := range b.Patterns {
 			if p.Name == "any" {
 				found = true
-				if b.Type == "bt-fallback" || b.SuffixStates != 7832 {
-					t.Errorf("`.{0,870}` in bucket %+v, want a 7,832-state DFA bucket", b)
+				if b.Type == "bt-fallback" || b.SuffixStates != 6961 {
+					t.Errorf("`.{0,870}` in bucket %+v, want a 6,961-state DFA bucket", b)
 				}
 			}
 		}

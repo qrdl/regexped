@@ -668,73 +668,18 @@ func dfaCrossesLiteralUnboundedly(t *dfaTable, lit []byte, throughAccepts bool) 
 		return !throughAccepts && (t.midAcceptStates[s] != 0 || t.acceptStates[s] != 0)
 	}
 	node := func(q, j int) int { return q*L + j }
-	// Tarjan's SCC, iteratively, over (state, matcher state) with the state
-	// non-accepting; an edge that completes an occurrence inside one SCC is a
-	// cycle that reads the literal.
+	// The components of (state, matcher state) with the state non-accepting; an
+	// edge that completes an occurrence inside one is a cycle that reads the
+	// literal.
 	n := t.numStates * L
-	index := make([]int, n)
-	low := make([]int, n)
-	onStack := make([]bool, n)
-	comp := make([]int, n)
-	for i := range index {
-		index[i], comp[i] = -1, -1
-	}
-	var stack []int
-	counter, ncomp := 0, 0
-	type frame struct{ v, c int }
-	for root := 0; root < n; root++ {
-		if index[root] >= 0 || accepting(root/L) {
-			continue
+	comp := sccs(n, 256, func(v int) bool { return !accepting(v / L) }, func(v, c int) int {
+		q2 := t.transitions[v/L*256+c]
+		if q2 < 0 {
+			return -1
 		}
-		frames := []frame{{root, 0}}
-		index[root], low[root] = counter, counter
-		counter++
-		stack = append(stack, root)
-		onStack[root] = true
-		for len(frames) > 0 {
-			f := &frames[len(frames)-1]
-			if f.c < 256 {
-				c := f.c
-				f.c++
-				q, j := f.v/L, f.v%L
-				q2 := t.transitions[q*256+c]
-				if q2 < 0 || accepting(q2) {
-					continue
-				}
-				j2, _ := next(j, byte(c))
-				w := node(q2, j2)
-				if index[w] < 0 {
-					index[w], low[w] = counter, counter
-					counter++
-					stack = append(stack, w)
-					onStack[w] = true
-					frames = append(frames, frame{w, 0})
-				} else if onStack[w] && index[w] < low[f.v] {
-					low[f.v] = index[w]
-				}
-				continue
-			}
-			v := f.v
-			frames = frames[:len(frames)-1]
-			if len(frames) > 0 {
-				if u := frames[len(frames)-1].v; low[v] < low[u] {
-					low[u] = low[v]
-				}
-			}
-			if low[v] == index[v] {
-				for {
-					w := stack[len(stack)-1]
-					stack = stack[:len(stack)-1]
-					onStack[w] = false
-					comp[w] = ncomp
-					if w == v {
-						break
-					}
-				}
-				ncomp++
-			}
-		}
-	}
+		j2, _ := next(v%L, byte(c)) //nolint:gosec // a byte
+		return node(q2, j2)
+	})
 	for v := 0; v < n; v++ {
 		if comp[v] < 0 {
 			continue
