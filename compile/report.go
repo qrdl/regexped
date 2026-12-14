@@ -564,6 +564,12 @@ func (r *Reporter) noteCode(wasm []byte, owners codeOwners) {
 		switch {
 		case set != "":
 			r.mod.setCode[set] += perMark[j]
+		case o.stream && j > 0 && owners[j-1].name == o.name:
+			// A pattern's stream functions, marked after its others: the
+			// same pattern's code.
+			if next > 0 && r.Patterns[next-1].displayName() == name {
+				r.Patterns[next-1].CodeBytes += perMark[j]
+			}
 		case o.name != "":
 			for q := next; q < len(r.Patterns); q++ {
 				if pp := &r.Patterns[q]; pp.displayName() == name {

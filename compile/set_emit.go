@@ -3224,6 +3224,9 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		if p.prefixMatch {
 			cs_bytes = appendPrefixMatchCodeEntry(cs_bytes, base+p.findWrapperOffset(), globals)
 		}
+		if p.stream != nil {
+			opts.owners.markStream(len(cs_bytes), p.ownerName())
+		}
 		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base)
 	}
 	// Set function bodies: find fn (if any), anchored match fn (if any), suffix DFA fns, prefix DFA fns.

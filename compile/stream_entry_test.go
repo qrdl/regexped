@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -272,11 +273,7 @@ func TestStreamSetProductOps(t *testing.T) {
 		n := len(ss.findSide)
 		for _, p := range ss.findProducts {
 			n += len(p.members)
-			ops := 0
-			for _, a := range p.actions {
-				ops += a.ops()
-			}
-			if ops > streamProductMaxOps {
+			if ops := productOps(p); ops > streamProductMaxOps {
 				t.Errorf("a product of %d operations, over %d", ops, streamProductMaxOps)
 			}
 		}
@@ -296,6 +293,80 @@ func TestStreamSetProductOps(t *testing.T) {
 	streamProductMaxOps = 20
 	if n := len(build().findSide); n <= side {
 		t.Errorf("%d members side by side under a limit of 20 operations, %d under the default", n, side)
+	}
+}
+
+// productOps is p's operations as the budget counts them: every distinct
+// action, its transitions' and its states' end-of-input emits.
+func productOps(p *streamProduct) int {
+	seen := map[string]bool{}
+	ops := 0
+	add := func(a spAction) {
+		if k := a.key(); !a.empty() && !seen[k] {
+			seen[k] = true
+			ops += a.ops()
+		}
+	}
+	for _, a := range p.actions {
+		add(a)
+	}
+	for _, e := range p.eof {
+		add(spAction{emit: e})
+	}
+	return ops
+}
+
+// TestStreamSetProductOpsEOF: a product's end-of-input emits count against
+// the operations limit. Fourteen members that each match at the end of the
+// input, under max_states 65,536, built ONE product whose next function was
+// 15,529,780 bytes — twice WebAssembly's cap — because only the transitions'
+// actions were counted; counted, the set splits and compiles. Past the limit
+// (raised here), the compile is refused naming the set's stream function and
+// the streaming setting, not a Backtracking body.
+func TestStreamSetProductOpsEOF(t *testing.T) {
+	yml := "import_module: t\npatterns: []\nsets:\n  - name: s\n    find: sf\n" +
+		"    streaming: {max_states: 65536}\n    regexps:\n"
+	for x := 'a'; x <= 'n'; x++ {
+		yml += "      - '[a-n]*" + string(x) + "[a-n]*\\z'\n"
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := buildStreamSet(cfg, cfg.Sets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(ss.findSide)
+	for _, p := range ss.findProducts {
+		n += len(p.members)
+		if ops := productOps(p); ops > streamProductMaxOps {
+			t.Errorf("a product of %d operations, over %d", ops, streamProductMaxOps)
+		}
+	}
+	if n != 14 || len(ss.findProducts) < 2 {
+		t.Errorf("%d members placed in %d products, want 14 split over 2 or more", n, len(ss.findProducts))
+	}
+	if _, _, err := CompileFile(cfg, ""); err != nil {
+		t.Fatalf("the split set does not compile: %v", err)
+	}
+	defer func(v int) { streamProductMaxOps = v }(streamProductMaxOps)
+	streamProductMaxOps = 1 << 30
+	_, _, err = CompileFile(cfg, "")
+	if !errors.Is(err, ErrFunctionTooLarge) {
+		t.Fatalf("one product past the cap: err = %v, want ErrFunctionTooLarge", err)
+	}
+	for _, w := range []string{`stream function generated for set "s"`, "streaming: {max_states: N}"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("error lacks %q: %v", w, err)
+		}
+	}
+	if strings.Contains(err.Error(), "max_bt_instructions") {
+		t.Errorf("error blames a Backtracking body: %v", err)
 	}
 }
 

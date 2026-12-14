@@ -3084,6 +3084,13 @@ func TestFunctionSizeCap(t *testing.T) {
 	if err := checkFunctionSizes(module, owners); err == nil || !strings.Contains(err.Error(), `member "b" of set "s"`) {
 		t.Errorf("oversized body: err = %v, want it named by its owner", err)
 	}
+	var streams codeOwners
+	streams.mark(small, `pattern "p"`)
+	streams.markStream(big, `pattern "p"`)
+	if err := checkFunctionSizes(module, streams); err == nil || !strings.Contains(err.Error(), `stream function generated for pattern "p"`) ||
+		strings.Contains(err.Error(), "max_bt_instructions") {
+		t.Errorf("an oversized stream body: err = %v, want it named a stream function, with no Backtracking advice", err)
+	}
 	if err := checkFunctionSizes(module, codeOwners{{at: big + 1, name: "later"}}); err == nil ||
 		!strings.Contains(err.Error(), "the module's own glue") {
 		t.Errorf("a body before every owner mark: err = %v, want the glue named", err)
@@ -3102,6 +3109,7 @@ func TestFunctionSizeCap(t *testing.T) {
 	}
 	var none *codeOwners
 	none.mark(1, "ignored") // nil-safe: an assembly nobody checks records nothing
+	none.markStream(1, "ignored")
 }
 
 // TestBTFindBodyRareParams emits Backtracking find bodies under parameters no

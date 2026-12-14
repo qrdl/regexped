@@ -138,8 +138,23 @@ func buildStreamProduct(autos []*lockAuto, members []int, limit int) *streamProd
 		return nil
 	}
 	p.actions = []spAction{{}}
-	ops := 0
 	actIdx := map[string]int32{p.actions[0].key(): 0}
+	// charge counts a distinct action's operations against
+	// streamProductMaxOps: a transition's, and a state's end-of-input emits,
+	// which buildProductEmit adds to the same table — uncharged, a set whose
+	// members each match at the end of the input (`[a-n]*a[a-n]*\z`, …, 14 of
+	// them) built one product whose function was twice WebAssembly's cap.
+	// false when over.
+	ops, charged := 0, map[string]bool{}
+	charge := func(a spAction) bool {
+		k := a.key()
+		if charged[k] {
+			return true
+		}
+		charged[k] = true
+		ops += a.ops()
+		return ops <= streamProductMaxOps
+	}
 	for si := 0; si < len(p.tuples); si++ {
 		cur := p.tuples[si]
 		for _, c := range p.reps {
@@ -157,7 +172,7 @@ func buildStreamProduct(autos []*lockAuto, members []int, limit int) *streamProd
 				k := a.key()
 				v, ok := actIdx[k]
 				if !ok {
-					if ops += a.ops(); ops > streamProductMaxOps {
+					if !charge(a) {
 						return nil
 					}
 					v = int32(len(p.actions))
@@ -174,6 +189,9 @@ func buildStreamProduct(autos []*lockAuto, members []int, limit int) *streamProd
 			for _, e := range d.eof[cur[i]] {
 				emits = append(emits, productEmit(int32(i), p.offs[i], e)) //nolint:gosec // a member index
 			}
+		}
+		if len(emits) > 0 && !charge(spAction{emit: emits}) {
+			return nil
 		}
 		p.eof = append(p.eof, emits)
 	}

@@ -30,6 +30,9 @@ var ErrFunctionTooLarge = errors.New("compile: a generated function is over WebA
 type codeOwner struct {
 	at   int
 	name string
+	// stream: the owner's stream functions (markStream), whose size comes
+	// from its streaming automata, not from a Backtracking program.
+	stream bool
 }
 
 // codeOwners is filled by the assemblers (asmOpts.owners) as they append
@@ -42,16 +45,23 @@ func (o *codeOwners) mark(at int, name string) {
 	}
 }
 
+// markStream marks where name's stream functions start.
+func (o *codeOwners) markStream(at int, name string) {
+	if o != nil {
+		*o = append(*o, codeOwner{at: at, name: name, stream: true})
+	}
+}
+
 // ownerAt is the owner of the body starting at offset at.
-func (o codeOwners) ownerAt(at int) string {
-	name := ""
+func (o codeOwners) ownerAt(at int) codeOwner {
+	var owner codeOwner
 	for _, c := range o {
 		if c.at > at {
 			break
 		}
-		name = c.name
+		owner = c
 	}
-	return name
+	return owner
 }
 
 // checkFunctionSizes refuses a module with a function body over
@@ -78,14 +88,22 @@ func checkFunctionSizes(wasm []byte, owners codeOwners) error {
 			continue
 		}
 		owner := owners.ownerAt(start)
-		if owner == "" {
-			owner = "the module's own glue"
+		if owner.stream {
+			return fmt.Errorf("%w: one stream function generated for %s is %d bytes, over WebAssembly's cap of %d bytes "+
+				"per function, so no runtime would load the module. It grows with the streaming automaton: lower "+
+				"streaming: {max_states: N} on it (a set's members are then grouped into smaller products), or "+
+				"turn streaming off for it",
+				ErrFunctionTooLarge, owner.name, size, maxWasmFunctionBytes)
+		}
+		name := owner.name
+		if name == "" {
+			name = "the module's own glue"
 		}
 		return fmt.Errorf("%w: one function generated for %s is %d bytes, over WebAssembly's cap of %d bytes "+
 			"per function, so no runtime would load the module. It is a Backtracking body, which grows with "+
 			"the pattern's program: lower max_bt_instructions below the program's size, raise max_dfa_states "+
 			"to keep the pattern on a DFA, or simplify the pattern",
-			ErrFunctionTooLarge, owner, size, maxWasmFunctionBytes)
+			ErrFunctionTooLarge, name, size, maxWasmFunctionBytes)
 	}
 	return nil
 }

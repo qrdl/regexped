@@ -3884,6 +3884,9 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		if p.prefixMatch {
 			cs = appendPrefixMatchCodeEntry(cs, base+p.findWrapperOffset(), globals)
 		}
+		if p.stream != nil {
+			opts.owners.markStream(len(cs), p.ownerName())
+		}
 		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base)
 	}
 	opts.owners.mark(len(cs), "")
@@ -3912,6 +3915,9 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 
 // ownerName is how a message about one of p's function bodies names p.
 func (p *compiledPattern) ownerName() string {
+	if p.stream != nil && p.stream.set != nil {
+		return fmt.Sprintf("set %q", p.stream.set.name)
+	}
 	return fmt.Sprintf("pattern %q", p.label)
 }
 
