@@ -293,7 +293,7 @@ func emitSetFindWrapperBody(cs *compiledSet, innerIdx, dpIdx, blkIdx int) []byte
 			// j = (from - floor) / stride. `from` is at or above the floor here:
 			// the out-of-order check above answered anything below it.
 			b = append(b, 0x20, lCache)
-			b = hdrLoadOp(b, ckptHdrNumBlocks)
+			b = ld32(b, ckptHdrNumBlocks)
 			b = append(b, 0x21, lNb)
 			b = cache.emitLayoutBases(b, lNb)
 			b = cache.emitLocateBlock(b, pFrom, lJ, lTmp)
@@ -571,7 +571,7 @@ func emitNoCacheRoute(cs *compiledSet, b []byte, cache overlapCacheCtx, gate, de
 	b = utils.AppendSLEB128(b, int32(cs.idSpaceSize()*4)) //nolint:gosec // a small size
 	b = append(b, 0xFC, 0x0B, 0x00)                       // memory.fill
 	b = append(b, 0x20, cache.pCache, 0x41, 0x7E)         // -2: switched
-	b = hdrStoreOp(b, ckptHdrReady)
+	b = st32(b, ckptHdrReady)
 	b = append(b, 0x0B)
 	for i := 0; i < nparams; i++ {
 		if byte(i) == gate {
@@ -699,11 +699,11 @@ func (cs *compiledSet) emitBatchCacheServe(b []byte, cache overlapCacheCtx, x ba
 	b = cache.emitOutOfOrderCheck(b, x.lResumePos)
 
 	b = append(b, 0x20, pScratch)
-	b = hdrLoadOp(b, ckptHdrNumBlocks)
+	b = ld32(b, ckptHdrNumBlocks)
 	b = append(b, 0x21, x.lCacheNb)
 	b = cache.emitLayoutBases(b, x.lCacheNb)
 	b = append(b, 0x20, pScratch)
-	b = hdrLoadOp(b, ckptHdrFloor)
+	b = ld32(b, ckptHdrFloor)
 	b = append(b, 0x21, x.lCacheFloor)
 
 	// Which block holds that position.

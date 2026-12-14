@@ -40,7 +40,7 @@ func (x *sfNext) openIdle() {
 		return
 	}
 	w.get(x.kSt)
-	w.i32(x.f.nIdle)
+	w.i32(x.f.stateOf(x.f.nIdle))
 	w.op(0x49) // lt_u
 	w.ifThen()
 }
@@ -51,7 +51,7 @@ func (x *sfNext) openIdle() {
 func (x *sfNext) skipIfIdle(skip, then func()) {
 	w := x.w
 	w.get(x.kSt)
-	w.i32(x.f.nIdle)
+	w.i32(x.f.stateOf(x.f.nIdle))
 	w.op(0x49) // lt_u
 	w.ifThen()
 	x.idleKnown = true
@@ -65,14 +65,20 @@ func (x *sfNext) skipIfIdle(skip, then func()) {
 // exit-set skip over fewer.
 func (x *sfNext) prefixOrExitSkip(sk skipLocals) {
 	w := x.w
-	w.get(nxPE)
-	w.get(nxP)
+	if x.f.lead > 0 {
+		// An inner literal: the scan over any number of bytes (TODO 143,
+		// measured: the exit-set skip below 256 B saved less than it cost).
+		x.prefixSkip(sk)
+		return
+	}
+	w.get(x.kPE)
+	w.get(x.kP)
 	w.op(0x6B)
 	w.i32(prefixScanMin)
 	w.op(0x4F) // ge_u
 	w.ifThen()
 	x.prefixSkip(sk)
-	w.op(0x05) // else
+	w.els() // else
 	x.idleSkip(sk)
 	w.end()
 }
@@ -118,6 +124,10 @@ func (f *streamFindEmit) planIdleSkip() {
 	}
 	if pre := streamPrefix(d.prog); len(pre) >= 2 {
 		f.prefix = pre
+	} else if l := streamInnerLiteral(d.prog, d.unicode); l != nil && f.sm == nil && !d.uE {
+		// A literal behind a bounded prefix (stream_innerlit.go): a
+		// pattern's find only, not a set member's.
+		f.prefix, f.fold, f.lead = l.lit, l.folded(), l.lead
 	}
 	all := false // an exit byte that acts by itself: no pair
 	for c1 := 0; c1 < 256 && !all; c1++ {
@@ -192,6 +202,10 @@ type skipLocals struct {
 	v0, v1     byte
 	// The prefix scan's length and position, relative to I (prefix only).
 	ln, as uint32
+	// guard: an inner literal's scan runs only from here (an address): a
+	// hit resumes the walk up to lead bytes BEFORE it, and the walk may be
+	// idle again before it passes the hit.
+	guard uint32
 }
 
 // streamPrefix is the literal every match begins with, as bytes (the
@@ -222,20 +236,31 @@ func streamPrefix(p *syntax.Prog) []byte {
 // at an idle state, on to the next position the literal begins at with all
 // of it pushed — emitPrefixScan over I — or, with none, to len − 1 bytes
 // before the end of what was pushed (a literal there may straddle the next
-// chunk), the state then the idle state of the byte before.
+// chunk), the state then the idle state of the byte before. An inner literal
+// (lead > 0): on to lead bytes before the hit, or lead + len − 1 bytes before
+// the end, never back; no scan again until the walk passes the hit (guard).
 func (x *sfNext) prefixSkip(sk skipLocals) {
 	f, w := x.f, x.w
-	// Idle (the caller has checked that prefixScanMin bytes are pushed).
+	// Idle (a prefix: the caller has checked that prefixScanMin bytes are
+	// pushed).
 	x.openIdle()
+	var guarded int
+	if f.lead > 0 {
+		guarded = w.block()
+		w.get(x.kP)
+		w.get(sk.guard)
+		w.op(0x49) // lt_u: a hit not yet passed
+		w.brIf(guarded)
+	}
 	{
-		w.get(nxP)
+		w.get(x.kP)
 		w.set(sk.from)
-		w.get(nxPE)
-		w.get(nxI)
+		w.get(x.kPE)
+		w.get(x.kI)
 		w.op(0x6B)
 		w.set(sk.ln)
-		w.get(nxP)
-		w.get(nxI)
+		w.get(x.kP)
+		w.get(x.kI)
 		w.op(0x6B)
 		w.set(sk.as)
 		w.block() // done
@@ -243,43 +268,68 @@ func (x *sfNext) prefixSkip(sk skipLocals) {
 		w.loop()
 		// The scan's own blocks are counted by EngineDepth (2: the loop and
 		// $nm), so wbuf's depth bookkeeping sees none of them.
-		w.b, _ = emitPrefixScan(w.b, prefixScanParams{
+		pp := prefixScanParams{
 			Prefix:      f.prefix,
 			UTF8Text:    f.auto.unicode,
 			EngineDepth: 2,
 			Locals: prefixScanLocals{
-				Ptr: byte(nxI), Len: byte(sk.ln), AttemptStart: byte(sk.as), //nolint:gosec // < 128
+				Ptr: byte(x.kI), Len: byte(sk.ln), AttemptStart: byte(sk.as), //nolint:gosec // < 128
 				SimdMask: byte(sk.mask), Chunk: sk.v0, //nolint:gosec // < 128
 			},
 			OnMatch: func(b []byte) []byte {
+				if f.lead > 0 {
+					// guard = I + as + 1; as −= lead; p = I + as when that
+					// is further (signed: I may hold fewer than lead bytes
+					// before the hit); leave both blocks.
+					b = append(b, 0x20, byte(x.kI), 0x20, byte(sk.as), 0x6A, 0x41, 0x01, 0x6A, 0x21, byte(sk.guard)) //nolint:gosec // < 128
+					b = append(b, 0x20, byte(sk.as))                                                                 //nolint:gosec // < 128
+					b = i32c(b, f.lead)
+					b = append(b, 0x6B, 0x22, byte(sk.as))                                                       //nolint:gosec // < 128
+					b = append(b, 0x20, byte(x.kP), 0x20, byte(x.kI), 0x6B, 0x4A)                                //nolint:gosec // gt_s
+					b = append(b, 0x04, 0x40, 0x20, byte(x.kI), 0x20, byte(sk.as), 0x6A, 0x21, byte(x.kP), 0x0B) //nolint:gosec // < 128
+					return append(b, 0x0C, 0x02)
+				}
 				// p = I + as; leave both blocks.
-				b = append(b, 0x20, byte(nxI), 0x20, byte(sk.as), 0x6A, 0x21, byte(nxP)) //nolint:gosec // < 128
+				b = append(b, 0x20, byte(x.kI), 0x20, byte(sk.as), 0x6A, 0x21, byte(x.kP)) //nolint:gosec // < 128
 				return append(b, 0x0C, 0x02)
 			},
-		})
+		}
+		if f.fold != nil {
+			// A folded letter: the case-insensitive scan.
+			pp.Prefix, pp.FoldPrefix, pp.FoldLetter = nil, f.prefix, f.fold
+		}
+		w.b, _ = emitPrefixScan(w.b, pp)
 		w.end() // loop
 		w.end() // nm
 		// No literal begins with all of it pushed: on to len − 1 bytes before
 		// the end, if that is further.
 		// Relative to I, signed: I may hold fewer than len − 1 bytes.
+		if f.lead > 0 {
+			// The rest is walked: no scan again in what was pushed.
+			w.get(x.kPE)
+			w.set(sk.guard)
+		}
 		w.get(sk.ln)
-		w.i32(int32(len(f.prefix) - 1)) //nolint:gosec // ≤ 15
+		w.i32(int32(len(f.prefix)-1) + f.lead) //nolint:gosec // ≤ 15 + a bounded lead
 		w.op(0x6B)
 		w.tee(sk.as)
-		w.get(nxP)
-		w.get(nxI)
+		w.get(x.kP)
+		w.get(x.kI)
 		w.op(0x6B)
 		w.get(sk.as)
-		w.get(nxP)
-		w.get(nxI)
+		w.get(x.kP)
+		w.get(x.kI)
 		w.op(0x6B)
 		w.op(0x4A) // gt_s
 		w.op(0x1B) // select
-		w.get(nxI)
+		w.get(x.kI)
 		w.op(0x6A)
-		w.set(nxP)
+		w.set(x.kP)
 		w.end() // done
 		x.idleAfterSkip(sk)
+	}
+	if f.lead > 0 {
+		w.end() // guarded
 	}
 	w.end()
 }
@@ -293,7 +343,8 @@ func (x *sfNext) idleAfterSkip(sk skipLocals) {
 	w.ifThen()
 	if f.idleNextOff != 0 {
 		// Several groups of idle states: the state's own idle successor for
-		// the kind of the byte before (kindOff: byte → kind).
+		// the kind of the byte before (kindOff: byte → kind). A product's
+		// only: its states are numbers (rowR 0).
 		w.get(x.kSt)
 		w.i32(2)
 		w.op(0x74)
@@ -317,6 +368,7 @@ func (x *sfNext) idleAfterSkip(sk skipLocals) {
 	w.i32(1)
 	w.op(0x74)
 	w.tLoad16(x.memIdx, f.idleOff)
+	x.rowScale()
 	w.set(x.kSt)
 	w.end()
 }
@@ -399,37 +451,39 @@ func (x *sfNext) probeRun(sk skipLocals, need int32, exit []byte, mask func()) {
 	w.op(0x49) // lt_u
 	w.op(0x71)
 	w.ifThen()
-	{
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
-		w.op(0x21, sk.v0)
-		w.b = emitShuftiMask(w.b, exit, sk.v0, false)
-		// Not the lanes below the read position: & −1 << (p − (pe − 16)).
-		w.i32(-1)
-		w.get(x.kP)
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.op(0x6B)
-		w.op(0x74) // shl
-		w.op(0x71)
-		w.tee(sk.mask)
-		w.ifThen()
-		w.get(x.kPE)
-		w.i32(16)
-		w.op(0x6B)
-		w.get(sk.mask)
-		w.op(0x68, 0x6A)
-		w.set(x.kP)
-		w.op(0x05) // else: every byte left crossed
-		w.get(x.kPE)
-		w.set(x.kP)
-		w.end()
-	}
+	w.b = emitMaskedTailProbe(w.b, exit, x.kP, x.kPE, uint32(sk.v0), sk.mask)
 	w.end()
 	w.end() // found
+}
+
+// emitMaskedTailProbe moves p to the first byte of exit at or past it, or to
+// end, with one probe over the 16 bytes ending at end, the lanes below p cut
+// from its mask: p < end, fewer than 16 bytes from p to end, and the 16 bytes
+// before end readable (the caller tests all three). v is a v128 scratch, mask
+// an i32 one.
+func emitMaskedTailProbe(b []byte, exit []byte, p, end, v, mask uint32) []byte {
+	base := func(b []byte) []byte { return append(i32c(lget(b, end), 16), 0x6B) }
+	b = emitTailProbeMask(b, base,
+		func(b []byte) []byte { return emitShuftiMask(b, exit, byte(v), false) }, //nolint:gosec // < 128
+		func(b []byte) []byte { return append(base(lget(b, p)), 0x6B) }, v)
+	b = append(ltee(b, mask), 0x04, 0x40)
+	b = lset(append(lget(base(b), mask), 0x68, 0x6A), p) // the first one left: end − 16 + ctz
+	b = append(b, 0x05)                                  // else: every byte left crossed
+	b = lset(lget(b, end), p)
+	return append(b, 0x0B)
+}
+
+// emitTailProbeMask is the masked last-bytes probe every skip shares (the
+// streams' emitMaskedTailProbe, the whole-input dominant skip's bounds exit):
+// v = the 16 bytes at addr, then mask(v) & −1 << shift on the stack — the
+// lanes from the first byte still to be probed on. addr pushes the address of
+// the 16 bytes ending at the input's end, mask pushes the i32 lane mask of the
+// bytes that stop the skip, shift pushes the first byte's lane, 0-15.
+func emitTailProbeMask(b []byte, addr, mask, shift func([]byte) []byte, v uint32) []byte {
+	b = lset(append(addr(b), 0xFD, 0x00, 0x00, 0x00), v) // v128.load
+	b = mask(b)
+	b = shift(i32c(b, -1))
+	return append(b, 0x74, 0x71) // shl, and
 }
 
 // hasTopByte reports whether set holds one of the commonest bytes in text
@@ -511,4 +565,13 @@ func productPairSet(exit *[256]bool, ex []byte, walk func(c1 int, second *[256]b
 		return nil
 	}
 	return sec
+}
+
+// rowScale turns the state number on the stack into the walk's terms (a row
+// offset; streamFindEmit.rowR): the skips' tables hold state numbers.
+func (x *sfNext) rowScale() {
+	if x.f.rowR > 0 {
+		x.w.i32(x.f.rowR)
+		x.w.op(0x6C) // i32.mul
+	}
 }

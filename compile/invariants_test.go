@@ -1939,7 +1939,7 @@ func TestNotesStopEndOffset(t *testing.T) {
 	c := &notesCtx{}
 	at := c.emitStop(nil, 0, 0)
 	past := c.emitStop(nil, 0, 3)
-	if want := append(append([]byte{0x20, nPos}, nConst(nil, 3)...), 0x6A, 0x21, c.lEnd()); !bytes.HasPrefix(past, want) {
+	if want := append(append([]byte{0x20, nPos}, i32c(nil, 3)...), 0x6A, 0x21, c.lEnd()); !bytes.HasPrefix(past, want) {
 		t.Errorf("endAdd 3: % x, want it to start % x", past[:len(want)], want)
 	}
 	if !bytes.HasPrefix(at, []byte{0x20, nPos, 0x21, c.lEnd()}) {
@@ -1950,16 +1950,18 @@ func TestNotesStopEndOffset(t *testing.T) {
 // The bounds-exit hook of the bulk skips: run before the skip leaves through
 // its bounds check, and nowhere else. Only the UTF-8 byte-run skip takes one
 // in a build today (the hysteresis channel's); the byte and character-loop
-// skips accept one on the same terms, and a nil hook leaves their bytes as
-// they were.
+// skips accept one on the same terms. In the byte skip it runs first inside
+// the bounds `if`, before the tail probe.
 func TestBulkSkipBoundsExitHook(t *testing.T) {
 	hook := func(b []byte) []byte { return append(b, 0x01) } // nop
-	plain := emitBulkSkipBoundsExit(nil, 1, 2, nil)
-	hooked := emitBulkSkipBoundsExit(nil, 1, 2, hook)
-	if !bytes.HasSuffix(plain, []byte{0x0D, 0x01}) {
-		t.Errorf("no hook: exit % x, want a br_if 1", plain)
+	byteInfo := dominantInfo{exitBytes: []byte{'x'}}
+	plain := emitDominantTailExit(nil, byteInfo, 1, 2, 3, 4, nil)
+	hooked := emitDominantTailExit(nil, byteInfo, 1, 2, 3, 4, hook)
+	head := []byte{0x20, 1, 0x41, 17, 0x6A, 0x20, 2, 0x4B, 0x04, 0x40} // if pos + 17 > len
+	if !bytes.HasPrefix(plain, head) || !bytes.HasSuffix(plain, []byte{0x0C, 0x02, 0x0B}) {
+		t.Errorf("no hook: exit % x, want it to open % x and end with br 2", plain, head)
 	}
-	if want := append(append([]byte(nil), plain[:len(plain)-2]...), 0x04, 0x40, 0x01, 0x0C, 0x02, 0x0B); !bytes.Equal(hooked, want) {
+	if want := append(append(append([]byte(nil), head...), 0x01), plain[len(head):]...); !bytes.Equal(hooked, want) {
 		t.Errorf("hooked exit % x, want % x", hooked, want)
 	}
 	info := dominantInfo{utf8: true, allowSet: []byte{'a'}}

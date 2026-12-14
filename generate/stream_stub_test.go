@@ -35,6 +35,10 @@ patterns:
   - regexp: 'ab+c'
     match_func: abc_match
     streaming: true
+  - regexp: 'a(?:b*c)?'
+    match_func: pre_match
+    match_prefix: true
+    streaming: true
 sets:
   - name: sx
     find: sx_find
@@ -84,9 +88,10 @@ type streamStubOp struct {
 	fn, re   string
 	find     bool
 	in, chnk int
+	prefix   bool // match_prefix: rebased to the keep count at every NEED INPUT
 }
 
-// The set sx's members, ids 3, 4, 5 (after the three patterns).
+// The set sx's members, ids 4, 5, 6 (after the four patterns).
 var streamStubSet = []string{`foo[0-9]+`, `b+`, `q[a-z]*@[a-z]+\.com`}
 
 func streamStubOps() []streamStubOp {
@@ -95,10 +100,11 @@ func streamStubOps() []streamStubOp {
 		fn, re string
 		find   bool
 	}{{"unb_find", `a\w*z|a`, true}, {"mail_find", `[a-z]+@[a-z]+\.com`, true}, {"abc_match", `ab+c`, false},
-		{"sx_find", "", true}, {"sx_any", "", false}, {"sx_all", "", false}, {"sx_many", "", false}, {"sx_mall", "", false}} {
+		{"sx_find", "", true}, {"sx_any", "", false}, {"sx_all", "", false}, {"sx_many", "", false}, {"sx_mall", "", false},
+		{"pre_match", `a(?:b*c)?`, false}} {
 		for i := range streamStubInputs {
 			for _, c := range streamStubChunks {
-				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c})
+				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c, s.fn == "pre_match"})
 			}
 		}
 	}
@@ -117,7 +123,7 @@ func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
 				re = regexp.MustCompile(`^(?:` + p + `)$`)
 			}
 			if re.MatchString(x) {
-				out = append(out, uint32(3+k))
+				out = append(out, uint32(4+k))
 			}
 		}
 		return out
@@ -134,7 +140,7 @@ func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
 		sum, cnt := uint32(0), 0
 		for k, p := range streamStubSet {
 			for _, m := range regexp.MustCompile(p).FindAllStringIndex(x, -1) {
-				sum += diffMix(diffMix(diffMix(diffBasis, uint32(3+k)), uint32(m[0])), uint32(m[1]))
+				sum += diffMix(diffMix(diffMix(diffBasis, uint32(4+k)), uint32(m[0])), uint32(m[1]))
 				cnt++
 			}
 		}
@@ -166,6 +172,12 @@ func streamStubInput(i int) string {
 // streamStubWant is Go's answer, hashed as the drivers hash theirs.
 func streamStubWant(op streamStubOp) uint32 {
 	x := streamStubInput(op.in)
+	if op.prefix {
+		if loc := regexp.MustCompile(`\A(?:` + op.re + `)`).FindStringIndex(x); loc != nil {
+			return uint32(loc[1])
+		}
+		return 0xFFFFFFFF
+	}
 	if !op.find {
 		if regexp.MustCompile(`^(?:` + op.re + `)$`).MatchString(x) {
 			return uint32(len(x))
@@ -363,8 +375,42 @@ fn abc(x: &[u8], c: usize) -> u32 {
     }
 }
 
+fn pre(x: &[u8], c: usize) -> u32 {
+    let mut s = match pre_match() { Ok(s) => s, Err(_) => return ERR };
+    let (mut ans, mut base, mut pushed, mut sent, mut fin) = (NONE, 0usize, 0usize, 0usize, false);
+    loop {
+        match s.step() {
+            Ok(Step::Match(end)) => ans = (end + base) as u32,
+            Ok(Step::Done) => return ans,
+            Ok(Step::NeedInput(keep)) => {
+                if fin || s.rebase(keep).is_err() {
+                    return ERR;
+                }
+                base = pushed - keep;
+                if sent == x.len() {
+                    if s.finish().is_err() {
+                        return ERR;
+                    }
+                    fin = true;
+                    continue;
+                }
+                let end = (sent + c).min(x.len());
+                match s.push(&x[sent..end]) {
+                    Ok(Pushed::Taken(n)) => {
+                        sent += n;
+                        pushed += n;
+                    }
+                    Ok(Pushed::Complete) => {}
+                    Err(_) => return ERR,
+                }
+            }
+            Err(_) => return ERR,
+        }
+    }
+}
+
 fn main() {
-    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml] {
+    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre] {
         for &(p, n) in INPUTS {
             let x = p.repeat(n).into_bytes();
             for &c in CHUNKS {
@@ -691,6 +737,47 @@ static unsigned sx_drive(size_t len, size_t c) {
     return r < 0 ? mix(BASIS, ERRV) : mix(sum, cnt);
 }
 
+static unsigned pre_drive(size_t len, size_t c) {
+    rx_pre_match_stream_t s;
+    rx_match_t m;
+    unsigned ans = NONE;
+    size_t base = 0, pushed = 0, sent = 0;
+    int fin = 0;
+    if (pre_match_open(&s) != 0) return ERRV;
+    for (;;) {
+        int r = pre_match_step(&s, &m);
+        if (r == RX_STEP_MATCH) {
+            ans = (unsigned)(m.end + base);
+            continue;
+        }
+        if (r == RX_STEP_DONE) break;
+        if (r != RX_STEP_NEED_INPUT || fin || pre_match_rebase(&s, m.start) != 0) {
+            ans = ERRV;
+            break;
+        }
+        base = pushed - (size_t)m.start;
+        if (sent == len) {
+            if (pre_match_finish(&s) != 0) {
+                ans = ERRV;
+                break;
+            }
+            fin = 1;
+            continue;
+        }
+        size_t n = len - sent < c ? len - sent : c;
+        int t = pre_match_push(&s, x + sent, n);
+        if (t == RX_PUSH_COMPLETE) continue;
+        if (t < 0) {
+            ans = ERRV;
+            break;
+        }
+        sent += (size_t)t;
+        pushed += (size_t)t;
+    }
+    pre_match_close(&s);
+    return ans;
+}
+
 #define DRIVE_IDS(f, any) \
 static unsigned f##_drive(size_t len, size_t c) { \
     rx_##f##_stream_t s; \
@@ -770,8 +857,9 @@ unsigned line(int k) {
     case 4: return sx_any_drive(len, c);
     case 5: return sx_all_drive(len, c);
     case 6: return sx_many_drive(len, c);
+    case 7: return sx_mall_drive(len, c);
     }
-    return sx_mall_drive(len, c);
+    return pre_drive(len, c);
 }
 `, streamStubInputsLiteral("{", ", ", "}"))
 	return b.String()
@@ -1177,9 +1265,9 @@ func TestStreamStubSources(t *testing.T) {
 				}
 				src = append(src, c...)
 			}
-			names := []string{"abc_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "plain_pat", "plain_find"}
+			names := []string{"abc_match", "pre_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "plain_pat", "plain_find"}
 			if k.st == "wit" {
-				names = []string{"abc-match", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "plain-pat", "plain-find"}
+				names = []string{"abc-match", "pre-match", "prefix-push", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "plain-pat", "plain-find"}
 			}
 			for _, want := range names {
 				if !strings.Contains(string(src), want) {
@@ -1196,7 +1284,7 @@ func TestStreamStubSources(t *testing.T) {
 	// One-shot streams with no find stream: the JS/TS runtime carries no find
 	// class and no buffer that grows (a config's tests running it need node).
 	for _, ts := range []bool{false, true} {
-		src := jsStreamShared(ts, false, true, true)
+		src := jsStreamShared(ts, false, true, true, false)
 		if !strings.Contains(src, "class _RxMatchStream") || strings.Contains(src, "// A find stream") ||
 			strings.Contains(src, "function _resize(") || !strings.Contains(src, "function _drop(") {
 			t.Errorf("ts %v: one-shot-only runtime:\n%s", ts, src)
@@ -1398,6 +1486,47 @@ func abc(x []byte, c int) uint32 {
 	}
 }
 
+func pre(x []byte, c int) uint32 {
+	s, err := pre_match()
+	if err != nil {
+		return errv
+	}
+	defer s.Close()
+	ans, base, pushed, sent, fin := none, uint(0), uint(0), 0, false
+	for {
+		st, err := s.Step()
+		if err != nil {
+			return errv
+		}
+		switch st.Kind {
+		case StepMatch:
+			ans = uint32(st.Match + base)
+			continue
+		case StepDone:
+			return ans
+		}
+		if fin || s.Rebase(st.Keep) != nil {
+			return errv
+		}
+		base = pushed - st.Keep
+		if sent == len(x) {
+			if s.Finish() != nil {
+				return errv
+			}
+			fin = true
+			continue
+		}
+		n, complete, err := s.Push(x[sent:min(sent+c, len(x))])
+		if err != nil {
+			return errv
+		}
+		if !complete {
+			sent += int(n)
+			pushed += n
+		}
+	}
+}
+
 func span(m StreamSpan) (uint32, uint, uint) { return 0, m.Start, m.End }
 func setm(m SetMatch) (uint32, uint, uint)   { return uint32(m.PatternID), m.Start, m.End }
 
@@ -1411,6 +1540,7 @@ func main() {
 		func(x []byte, c int) uint32 { s, err := sx_all(); return driveIDs(s, err, x, c, false) },
 		func(x []byte, c int) uint32 { s, err := sx_many(); return driveIDs(s, err, x, c, true) },
 		func(x []byte, c int) uint32 { s, err := sx_mall(); return driveIDs(s, err, x, c, false) },
+		pre,
 	}
 	for _, f := range fs {
 		for _, in := range inputs {
@@ -1480,6 +1610,25 @@ function abc(x, c) {
     const r = driveIDs(rx.abc_match, x, c, true);
     return r;
 }
+function pre(x, c) {
+    let s;
+    try { s = rx.pre_match(); } catch { return errv; }
+    const b = new TextEncoder().encode(x);
+    let ans = none, base = 0, pushed = 0, sent = 0, fin = false;
+    try {
+        for (;;) {
+            const st = s.step();
+            if (st.kind === rx.STEP_MATCH) { ans = (st.end + base) >>> 0; continue; }
+            if (st.kind === rx.STEP_DONE) return ans;
+            if (fin) return errv;
+            s.rebase(st.keep);
+            base = pushed - st.keep;
+            if (sent === b.length) { s.finish(); fin = true; continue; }
+            const n = s.push(b.subarray(sent, Math.min(sent + c, b.length)));
+            if (n !== rx.PUSH_COMPLETE) { sent += n; pushed += n; }
+        }
+    } catch { return errv; } finally { s.close(); }
+}
 const fs = [
     (x, c) => driveFind(rx.unb_find, x, c, false),
     (x, c) => driveFind(rx.mail_find, x, c, false),
@@ -1489,6 +1638,7 @@ const fs = [
     (x, c) => driveIDs(rx.sx_all, x, c, false),
     (x, c) => driveIDs(rx.sx_many, x, c, true),
     (x, c) => driveIDs(rx.sx_mall, x, c, false),
+    pre,
 ];
 const out = [];
 for (const f of fs) for (const [p, n] of inputs) for (const c of chunks) out.push(f(p.repeat(n), c));
@@ -1498,7 +1648,7 @@ console.log(out.join('\n'));
 
 // streamStubASDriver: line(k) answers operation k through the AS stub.
 func streamStubASDriver() string {
-	return `import { unb_find, mail_find, abc_match, sx_find, sx_any, sx_all, sx_many, sx_mall,
+	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall,
   STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE } from "./stubs";
 
 const BASIS: u32 = 2166136261;
@@ -1588,6 +1738,32 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
 
 `, x[0], x[1], map[bool]string{true: "s.end", false: "<u32>s.id"}[x[0] == "abc_match"])
 		}
+		b.WriteString(`function drive_pre_match(x: ArrayBuffer, c: i32): u32 {
+  const s = pre_match();
+  if (s == null) return ERRV;
+  let ans = NONE, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
+  while (true) {
+    const k = s.step();
+    if (k == STEP_MATCH) { ans = s.end + base; continue; }
+    if (k == STEP_DONE) break;
+    if (k != STEP_NEED_INPUT || fin || s.rebase(s.keep) != 0) { bad = true; break; }
+    base = pushed - s.keep;
+    if (sent == x.byteLength) {
+      if (s.finish() != 0) { bad = true; break; }
+      fin = true;
+      continue;
+    }
+    const n = s.push(slice(x, sent, min(sent + c, x.byteLength)));
+    if (n == PUSH_COMPLETE) continue;
+    if (n < 0) { bad = true; break; }
+    sent += n;
+    pushed += <u32>n;
+  }
+  s.close();
+  return bad ? ERRV : ans;
+}
+
+`)
 		return b.String()
 	}() + `export function line(k: i32): u32 {
   const per = P.length * 3;
@@ -1602,8 +1778,9 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
     case 4: return drive_sx_any(x, c);
     case 5: return drive_sx_all(x, c);
     case 6: return drive_sx_many(x, c);
+    case 7: return drive_sx_mall(x, c);
   }
-  return drive_sx_mall(x, c);
+  return drive_pre_match(x, c);
 }
 `
 }

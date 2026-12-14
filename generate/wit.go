@@ -57,6 +57,8 @@ type witFunc struct {
 	// sig is the function's signature for witKindMatch, and the RETURN type of
 	// `next` for a resource.
 	sig string
+	// prefix: a match_prefix match_func (a stream's push answers prefix-push).
+	prefix bool
 }
 
 // witParts validates and derives, in ONE place, everything the WIT and the
@@ -181,7 +183,8 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 			kind                  witKind
 		}{
 			{"match_func", re.MatchFunc,
-				"Anchored match against the whole input. some(end) on a match.",
+				map[bool]string{false: "Anchored match against the whole input. some(end) on a match.",
+					true: "Anchored match from the first byte that may end before the input's end\n(match_prefix): Go's FindIndex of \\A(?:regexp). some(end) on a match."}[re.MatchPrefix],
 				"func(input: list<u8>) -> result<option<u32>, error-code>", witKindMatch},
 			{"find_func", re.FindFunc,
 				"A scan in progress. `next` answers the leftmost match at or after the\nposition the scan has reached, and none means it is finished. Positions\nare absolute.\n\nA resource rather than a function because the scan needs state between\ncalls — the input and the position — and a function would be handed the\ninput again on every step, which the canonical ABI copies. Constructed\nonce, the input crosses once.",
@@ -194,6 +197,8 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				continue
 			}
 			switch {
+			case c.field == "match_func" && streamMatch && re.MatchPrefix:
+				c.kind, c.doc = witKindStreamMatch, streamDoc("match_prefix")
 			case c.field == "match_func" && streamMatch:
 				c.kind, c.doc = witKindStreamMatch, streamDoc("match_func")
 			case c.field == "find_func" && streamFind:
@@ -204,9 +209,14 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				return nil, fmt.Errorf("%s %q cannot be used as a WIT function name (%v): rename it, or use wasm_format: module",
 					c.field, c.name, err)
 			}
-			f := witFunc{kebab: kebab, origin: c.name, field: c.field, kind: c.kind, doc: c.doc, sig: c.sig}
+			f := witFunc{kebab: kebab, origin: c.name, field: c.field, kind: c.kind, doc: c.doc, sig: c.sig,
+				prefix: c.field == "match_func" && re.MatchPrefix}
 			if c.kind.stream() {
-				f.sig = streamResource(kebab, c.field, "find-step")
+				shape := c.field
+				if f.prefix {
+					shape = "match_prefix"
+				}
+				f.sig = streamResource(kebab, shape, "find-step")
 			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
@@ -443,9 +453,19 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.
 func witMatcherStreamTypes(funcs []witFunc) string {
+	prefix := ""
+	for _, f := range funcs {
+		if f.prefix && f.kind == witKindStreamMatch {
+			prefix = "\n    /// What a match_prefix stream's push did: need-input with the keep count\n" +
+				"    /// (the last bytes pushed the answer may end in: rebase's floor); matched,\n" +
+				"    /// with the answer's end as a stream position; complete — no continuation\n" +
+				"    /// can match.\n" +
+				"    variant prefix-push { need-input(u32), matched(u32), complete }\n"
+		}
+	}
 	for _, f := range funcs {
 		if f.kind == witKindStreamFind {
-			return "\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
+			return prefix + "\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
 				"    /// max_input_buffer is full: step, then push the rest), or complete —\n" +
 				"    /// nothing more can be reported, nothing taken.\n" +
 				"    variant push-result { taken(u32), complete }\n" +
@@ -455,7 +475,7 @@ func witMatcherStreamTypes(funcs []witFunc) string {
 				"    variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }\n"
 		}
 	}
-	return ""
+	return prefix
 }
 
 // streamDoc is a stream resource's doc comment.
@@ -463,6 +483,8 @@ func streamDoc(field string) string {
 	switch field {
 	case "match_func":
 		return "A STREAM of the input, pushed in chunks: finish answers whether the whole\ninput matched, with its end as a stream position. push answers true once\nno continuation can match."
+	case "match_prefix":
+		return "A STREAM of the input, pushed in chunks (match_prefix): the end of the match\nthat starts at the first byte, from the push that decides it (matched) or\nfrom finish, as a stream position."
 	case "find_func", "find":
 		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, need-input when every byte pushed has been\nread, done at the end. Positions count from rebase's origin."
 	case "scan_any":
@@ -483,6 +505,8 @@ func streamResource(kebab, field, step string) string {
 		push, finish, rebase = "result<push-result, error-code>", "result<_, error-code>", true
 	case "match_func":
 		push, finish, rebase = "result<bool, error-code>", "result<option<u32>, error-code>", true
+	case "match_prefix":
+		push, finish, rebase = "result<prefix-push, error-code>", "result<option<u32>, error-code>", true
 	case "match_any":
 		push, finish = "result<bool, error-code>", "result<option<u32>, error-code>"
 	case "scan_any":

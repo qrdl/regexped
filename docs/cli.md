@@ -72,6 +72,8 @@ patterns:                  # optional when every regexp lives inside sets (their
     match_func:        "url_match"         # anchored match
     find_func:         "url_find"          # non-anchored find
     groups_func:       "url_groups"        # match iterator; each item is that match's capture groups
+    match_prefix: true         # optional; match_func answers the match from the first byte, which may
+                               #   end before the input's end — see "match_prefix:" below
 
     hints: [prefer-match, batch-find]   # optional; see "hints:" below
     anchor_literal: '/api/v1/' # optional; the literal the find scans for — see "anchor_literal:" below
@@ -254,7 +256,7 @@ table-driven search.
 `max_dfa_states` and a construction cap — 2,048 states in byte mode, 16,384 in
 Unicode mode — so a configured limit above the cap always takes effect, and a
 set member is built as far as the same pattern alone. A set member used to stop
-at a fixed 2,048: `.{0,870}` in Unicode mode needs 7,832 states and 21,752
+at a fixed 2,048: `.{0,870}` in Unicode mode needs 6,961 states and 21,752
 Backtracking instructions, and the set compiled without it.
 
 **`max_bt_instructions` and WebAssembly's function size.** A Backtracking body
@@ -629,6 +631,29 @@ it executes somewhat MORE than one call per match. For `groups_func` the
 margin is small where the pattern cannot match empty (no empty-match test, and
 the position kept absolute): `(a)(b?)` 313,236 instructions against 278,133
 for one `groups` call per match, `(\w+)=(\w+)` 359,824 against 348,838.
+
+### `match_prefix:` — a match from the first byte
+
+`match_func` answers whether the WHOLE input matches: `ab|a` over `"ab"` answers
+2, `a+` over `"aab"` no match. `match_prefix: true` beside it drops the end
+anchor: the function answers the match that starts at the input's first byte
+and may end before its end — Go's `FindIndex` of `\A(?:regexp)`, leftmost-first,
+so `a|ab` over `"ab"` answers 1, `a+` over `"aab"` 2. It suits a header, a magic
+number or a request line read from the front of a longer input:
+
+```yaml
+patterns:
+  - regexp: '[A-Z]+ /\S* HTTP/1\.[01]\r\n'
+    match_func: request_line
+    match_prefix: true
+```
+
+The function and every stub keep their shape; only the answer changes. With
+`streaming:` the stream answers as soon as the match's end is decided — often
+long before the end of the stream — and a push that decides nothing gives a
+keep count, rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)).
+`match_prefix:` acts only on its entry's `match_func`, not on set capabilities;
+without `match_func` on the same entry it is a load error.
 
 ### `anchor_literal:` — which literal the find scans for
 

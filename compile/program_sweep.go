@@ -99,6 +99,7 @@ const (
 // sweepProg is one member's program sweep.
 type sweepProg struct {
 	prog  *syntax.Prog
+	walk  *progWalk
 	roots []int       // root pcs; roots[0] is the start
 	root  map[int]int // pc -> root index
 	// flags is the empty-width assertions the program tests, in bit order:
@@ -123,7 +124,7 @@ func planSweepProg(pattern resolvedPattern) *sweepProg {
 	if prog == nil {
 		return nil
 	}
-	sp := &sweepProg{prog: prog, root: map[int]int{}}
+	sp := &sweepProg{prog: prog, walk: newProgWalk(prog), root: map[int]int{}}
 	addRoot := func(pc int) {
 		if _, ok := sp.root[pc]; !ok {
 			sp.root[pc] = len(sp.roots)
@@ -181,31 +182,12 @@ func (sp *sweepProg) ctxOps(ctx int) syntax.EmptyOp {
 // epsilon edges reaches from pc, each pc at most once, where the assertions in
 // ops hold.
 func (sp *sweepProg) closure(pc int, ops syntax.EmptyOp) []int {
-	visited := make([]bool, len(sp.prog.Inst))
 	var out []int
-	var walk func(pc int)
-	walk = func(pc int) {
-		if visited[pc] {
-			return
-		}
-		visited[pc] = true
-		in := sp.prog.Inst[pc]
-		switch in.Op {
-		case syntax.InstAlt, syntax.InstAltMatch:
-			walk(int(in.Out))
-			walk(int(in.Arg))
-		case syntax.InstNop, syntax.InstCapture:
-			walk(int(in.Out))
-		case syntax.InstEmptyWidth:
-			if syntax.EmptyOp(in.Arg)&^ops == 0 {
-				walk(int(in.Out))
-			}
-		case syntax.InstFail:
-		default: // Match and the consuming instructions
-			out = append(out, pc)
-		}
-	}
-	walk(pc)
+	sp.walk.begin(ops)
+	sp.walk.from(uint32(pc), func(pc uint32, _ bool) bool { //nolint:gosec // a pc
+		out = append(out, int(pc))
+		return true
+	})
 	return out
 }
 
@@ -279,9 +261,7 @@ func placeProgramSweeps(full SetSpec, split []splitCand, ra *regionAlloc) (*setS
 		}
 		sp.byteTab = map[int]int32{}
 		for pc, in := range sp.prog.Inst {
-			switch in.Op {
-			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
-			default:
+			if !isConsuming(&in) {
 				continue
 			}
 			t := sweepByteSet(in)

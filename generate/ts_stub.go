@@ -99,6 +99,7 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 	// between every loop.
 	sb.WriteString("function _align(x: number): number { return (x + 7) & ~7; }\n\n")
 	sb.WriteString(jsGrowFunc(true))
+	sb.WriteString(jsRegionsHere)
 	// lib.dom.d.ts declares TextEncoderEncodeIntoResult.read/written as
 	// optional, so strict TypeScript needs the non-null assertions; both are
 	// always present at runtime per the Encoding spec.
@@ -190,8 +191,7 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 			"    // that iterator later (its notes, memo, set descriptor: owner === at),\n" +
 			"    // then gives back every free region at the top of the stack.\n" +
 			"    for (const r of _regs) if (r.at === at || r.owner === at) r.free = true;\n" +
-			"    while (_regs.length > 0 && _regs[_regs.length - 1]!.free) _regs.pop();\n" +
-			"    _bump = _regs.length > 0 ? _regs[_regs.length - 1]!.top : _staticTop;\n" +
+			"    _giveTop();\n" +
 			"}\n\n")
 		// Generic over the view type rather than typed as a union: _att must hand
 		// back the SAME kind of array it was given, or every indexed read after a
@@ -243,7 +243,7 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 		return "", err
 	}
 	sb.WriteString(streams)
-	return addOffsetChecks(sb.String(), true), nil
+	return addOffsetChecks(jsWithRegions(sb.String(), cfg, true), true), nil
 }
 
 // genTSSetSection generates TypeScript set wrappers.

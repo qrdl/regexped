@@ -1365,15 +1365,15 @@ func (c *setFindCtx) emitFallbackBuckets(b []byte, posLocal byte) []byte {
 		u := utf8Emit{l}
 		b = append(b, 0x02, 0x40) // block $fallbacks
 		b = append(b, 0x02, 0x40) // block $start
-		b = u.get(append(b, 0x20, posLocal), l.len)
+		b = lget(append(b, 0x20, posLocal), l.len)
 		b = append(b, 0x4F, 0x0D, 0x00) // pos >= len → a start position
-		b = append(u.get(b, l.ptr), 0x20, posLocal, 0x6A, 0x2D, 0x00, 0x00)
+		b = append(lget(b, l.ptr), 0x20, posLocal, 0x6A, 0x2D, 0x00, 0x00)
 		b = u.isCont(b)
 		b = append(b, 0x45, 0x0D, 0x00)                 // not a continuation byte → a start position
 		b = append(b, 0x02, 0x40)                       // block $seq: c, k and l.pos set
 		b = append(b, 0x02, 0x40)                       // block $lead1
 		b = append(b, 0x20, posLocal, 0x45, 0x0D, 0x02) // pos == 0: no lead → $start
-		b = append(u.get(b, l.ptr), 0x20, posLocal, 0x6A, 0x41, 0x01, 0x6B, 0x2D, 0x00, 0x00)
+		b = append(lget(b, l.ptr), 0x20, posLocal, 0x6A, 0x41, 0x01, 0x6B, 0x2D, 0x00, 0x00)
 		b = u.set(b, 0x22, l.c)
 		b = u.isCont(b)
 		b = append(b, 0x45, 0x0D, 0x00) // the byte before leads → $lead1
@@ -1381,12 +1381,12 @@ func (c *setFindCtx) emitFallbackBuckets(b []byte, posLocal byte) []byte {
 		// last found posLocal inside when l.pos, its end, is still ahead —
 		// the second byte paid the lookback, the rest of the character skips
 		// it.
-		b = u.get(append(b, 0x20, posLocal), l.pos)
+		b = lget(append(b, 0x20, posLocal), l.pos)
 		b = append(b, 0x49, 0x0D, 0x03) // pos < end → $fallbacks
 		b = append(b, 0x20, posLocal, 0x21, byte(l.pos))
 		b = u.lookbackFrom(b, 2, 2)
 		b = append(b, 0x0C, 0x01, 0x0B) // br $seq; end $lead1
-		b = u.set(u.i32c(b, 1), 0x21, l.k)
+		b = u.set(i32c(b, 1), 0x21, l.k)
 		b = append(b, 0x20, posLocal, 0x21, byte(l.pos))
 		b = append(b, 0x0B) // end $seq
 		b = u.seqEnd(b, 0, false)

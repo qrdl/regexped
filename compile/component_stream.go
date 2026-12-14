@@ -237,9 +237,7 @@ func (c *streamComp) errCode(w *wbuf, code uint32) {
 // area, the payload at off, and returns the area.
 func errOut(w *wbuf, area uint32, off uint32, codeTmp uint32) {
 	w.set(codeTmp)
-	w.get(area)
-	w.i32(1)
-	w.op(0x3A, 0x00, 0x00) // store8 @0
+	w.b = storeDisc(w.b, byte(area), 0, 1) //nolint:gosec // < 128
 	w.get(area)
 	w.get(codeTmp)
 	w.op(0x3A, 0x00)
@@ -251,15 +249,13 @@ func errOut(w *wbuf, area uint32, off uint32, codeTmp uint32) {
 // okDisc writes the result's ok discriminant: a reused area holds what it
 // held, and a success writes only its payload.
 func okDisc(w *wbuf, area uint32) {
-	w.get(area)
-	w.i32(0)
-	w.op(0x3A, 0x00, 0x00) // store8 @0
+	w.b = storeDisc(w.b, byte(area), 0, 0) //nolint:gosec // < 128
 }
 
 // deadCheck answers a dead stream's error.
 func (c *streamComp) deadCheck(w *wbuf, area, off, tmp uint32) {
 	w.get(0)
-	w.b = smLoad(w.b, srDead)
+	w.b = ld32(w.b, srDead)
 	w.tee(tmp)
 	w.ifThen()
 	w.get(tmp)
@@ -282,45 +278,26 @@ func (c *streamComp) alloc(w *wbuf, size, p, lChain, lSz64, lNeed uint32, fail f
 	w.ifThen()
 	fail()
 	w.end()
-	w.b = append(w.b, 0x23)
-	w.b = utils.AppendULEB128(w.b, c.chain)
-	w.set(lChain)
-	w.b = callReallocDyn(w.b, int(c.realloc), 8, byte(size)) //nolint:gosec // < 128
-	w.set(p)
-	w.get(lChain)
-	w.b = append(w.b, 0x24)
-	w.b = utils.AppendULEB128(w.b, c.chain)
+	w.b = emitDetachedAlloc(w.b, int(c.realloc), 8, c.chain, size, p, lChain)
 }
 
 // freeAt frees the block whose address is at rep+off (if any) and zeroes it.
 func (c *streamComp) freeAt(w *wbuf, off int32, tmp uint32) {
-	w.get(0)
-	w.b = smLoad(w.b, uint32(off)) //nolint:gosec // a field
-	w.tee(tmp)
-	w.ifThen()
-	w.get(tmp)
-	w.call(c.free)
-	w.get(0)
-	w.i32(0)
-	w.b = smStore(w.b, uint32(off)) //nolint:gosec // a field
-	w.end()
+	w.b = emitReleaseHeld(w.b, func(b []byte) []byte { return lget(b, 0) }, off, int(c.free), tmp)
 }
 
 // ctor: () → handle.
 func (c *streamComp) ctor(resNew uint32) []byte {
-	const lRep, lChain = 0, 1
-	w := &wbuf{b: []byte{0x01, 0x02, 0x7F}}
-	w.b = append(w.b, 0x23)
-	w.b = utils.AppendULEB128(w.b, c.chain)
-	w.set(lChain)
+	w := newWbuf(0)
+	var lRep, lChain uint32
+	w.i32s(&lRep, &lChain)
+	w.b = lset(gget(w.b, c.chain), lChain)
 	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.repBytes())
 	w.tee(lRep)
 	w.i32(0)
 	w.i32(srBytes)
 	w.op(0xFC, 0x0B, 0x00) // memory.fill: the header
-	w.get(lChain)
-	w.b = append(w.b, 0x24)
-	w.b = utils.AppendULEB128(w.b, c.chain)
+	w.b = gset(lget(w.b, lChain), c.chain)
 	w.get(lRep)
 	w.i32(srA)
 	w.op(0x6A)
@@ -331,43 +308,40 @@ func (c *streamComp) ctor(resNew uint32) []byte {
 	w.end()
 	w.get(lRep)
 	w.call(resNew)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // dtor: (rep) → ().
 func (c *streamComp) dtor() []byte {
-	w := &wbuf{b: []byte{0x01, 0x01, 0x7F}}
-	c.freeAt(w, srN, 1)
-	c.freeAt(w, srI, 1)
+	w := newWbuf(1)
+	lt := w.i32L()
+	c.freeAt(w, srN, lt)
+	c.freeAt(w, srI, lt)
 	w.get(0)
 	w.call(c.free)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // voidResult: a call answering 0 or a module code, lifted to
 // result<_, error-code> (2 bytes: @0 the discriminant, @1 the error).
 // nParams: finish has (rep), rebase (rep, origin).
 func (c *streamComp) voidResult(nParams uint32, call func(w *wbuf)) []byte {
-	lArea, lR, lT := nParams, nParams+1, nParams+2
-	w := &wbuf{b: []byte{0x01, 0x03, 0x7F}}
+	w := newWbuf(nParams)
+	var lArea, lR, lT uint32
+	w.i32s(&lArea, &lR, &lT)
 	c.area(w, 1, 2, lArea)
 	c.deadCheck(w, lArea, 1, lT)
 	call(w)
 	w.tee(lR)
 	w.op(0x45)
 	w.ifThen()
-	w.get(lArea)
-	w.i32(0)
-	w.op(0x3A, 0x00, 0x00)
+	okDisc(w, lArea)
 	w.get(lArea)
 	w.op(0x0F)
 	w.end()
 	c.errCode(w, lR)
 	errOut(w, lArea, 1, lT)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // split leaves a one-shot push/finish result's status (high half) in local
@@ -377,7 +351,7 @@ func split(w *wbuf, st, n, tmp64 uint32) {
 	w.op(0xA7) // i32.wrap_i64
 	w.set(n)
 	w.get(tmp64)
-	w.b = i64Const(w.b, 32)
+	w.b = i64c(w.b, 32)
 	w.op(0x87) // i64.shr_s
 	w.op(0xA7)
 	w.set(st)
@@ -389,66 +363,8 @@ func split(w *wbuf, st, n, tmp64 uint32) {
 // answers 0 and leaves B as the push that completed it wrote it.
 func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // bounded by checkStreamLayout
-	w.get(n)
-	w.i32(2)
-	w.op(0x74)
-	w.set(lId)
-	w.b = callReallocDyn(w.b, int(c.realloc), 4, byte(lId)) //nolint:gosec // < 128
-	w.tee(list)
-	w.set(lId) // the next element's address
-	w.i32(0)
-	w.set(lw)
-	brk := w.block()
-	w.get(n)
-	w.op(0x45) // i32.eqz
-	w.brIf(brk)
-	l := w.loop()
-	w.get(lw)
-	w.i32(words)
-	w.op(0x4E) // ge_s
-	w.brIf(brk)
-	w.get(0)
-	w.get(lw)
-	w.i32(3)
-	w.op(0x74)
-	w.op(0x6A)
-	w.op(0x29, 0x03) // i64.load
-	w.b = utils.AppendULEB128(w.b, uint32(c.e.bOff()))
-	w.set(lv)
-	bits := w.block()
-	bl := w.loop()
-	w.get(lv)
-	w.op(0x50) // i64.eqz
-	w.brIf(bits)
-	w.get(lId)
-	w.get(lw)
-	w.i32(6)
-	w.op(0x74)
-	w.get(lv)
-	w.op(0x7A) // i64.ctz
-	w.op(0xA7)
-	w.op(0x6A)
-	w.b = smStore(w.b, 0)
-	w.get(lId)
-	w.i32(4)
-	w.op(0x6A)
-	w.set(lId)
-	w.get(lv)
-	w.get(lv)
-	w.b = i64Const(w.b, 1)
-	w.op(0x7D) // i64.sub
-	w.op(0x83) // i64.and
-	w.set(lv)
-	w.br(bl)
-	w.end()
-	w.end()
-	w.get(lw)
-	w.i32(1)
-	w.op(0x6A)
-	w.set(lw)
-	w.br(l)
-	w.end()
-	w.end()
+	w.b = emitBitmapIDs(w.b, int(c.realloc), n, list, lId, lw, lv, words,
+		func(b []byte) []byte { return lget(b, 0) }, c.e.bOff())
 }
 
 // oneShotPush: (rep, ptr, len) → retptr, the core push over the lowered
@@ -456,14 +372,16 @@ func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 // or the error); scan_any: result<scan-push, error-code> (@4 the option's
 // discriminant, @8 the id, @12 complete); scan_all and match_all:
 // result<ids-push, error-code> (@4 the list, @8 its length, @12 complete).
+// A match_prefix match_func: result<prefix-push, error-code> (@4 the
+// variant's discriminant — need-input 0, matched 1, complete 2 — @8 the keep
+// count or the end).
 func (c *streamComp) oneShotPush() []byte {
-	const (
-		lArea, lSt, lN, lT, lList, lw, lId = 3, 4, 5, 6, 7, 8, 9
-		l64, lv                            = 10, 11
-	)
 	e := c.e
-	w := &wbuf{b: []byte{0x02, 7, 0x7F, 0x02, 0x7E}}
-	small := e.size.Answer == StreamAnswerPattern || e.field == "match_any"
+	w := newWbuf(3)
+	var lArea, lSt, lN, lT, lList, lw, lId uint32
+	w.i32s(&lArea, &lSt, &lN, &lT, &lList, &lw, &lId)
+	l64, lv := w.i64L(), w.i64L()
+	small := (e.size.Answer == StreamAnswerPattern && !e.size.Prefix) || e.field == "match_any"
 	off := uint32(4)
 	if small {
 		c.area(w, 1, 2, lArea)
@@ -480,6 +398,8 @@ func (c *streamComp) oneShotPush() []byte {
 	w.call(e.fnPush())
 	split(w, lSt, lN, l64)
 	w.get(lSt)
+	w.i32(0)
+	w.op(0x47) // ne: a boolean, or `and` tests st's low bit and lets an even code pass
 	w.get(lSt)
 	w.i32(abi.StreamComplete)
 	w.op(0x47)
@@ -488,14 +408,31 @@ func (c *streamComp) oneShotPush() []byte {
 	c.errCode(w, lSt)
 	errOut(w, lArea, off, lT)
 	w.end()
-	w.get(lArea)
-	w.i32(0)
-	w.op(0x3A, 0x00, 0x00)
+	okDisc(w, lArea)
 	completeAt := uint32(12)
 	if small {
 		completeAt = 1
 	}
 	switch {
+	case e.size.Prefix:
+		// COMPLETE with an answer: matched; without: complete; else need-input.
+		w.get(lArea)
+		w.i32(1)
+		w.i32(2)
+		w.get(lN)
+		w.op(0x1B) // select: n ≠ 0 ? 1 : 2
+		w.i32(0)
+		w.get(lSt)
+		w.i32(abi.StreamComplete)
+		w.op(0x46)
+		w.op(0x1B) // select: COMPLETE ? that : 0
+		w.op(0x3A, 0x00, 0x04)
+		w.get(lArea)
+		w.get(0)
+		w.b = ld32(w.b, uint32(e.bOff()))
+		w.b = st32(w.b, 8)
+		w.get(lArea)
+		return w.endBody()
 	case small:
 	case e.size.Answer == StreamAnswerID: // scan_any
 		w.get(lArea)
@@ -505,16 +442,16 @@ func (c *streamComp) oneShotPush() []byte {
 		w.op(0x3A, 0x00, 0x04)
 		w.get(lArea)
 		w.get(0)
-		w.b = smLoad(w.b, uint32(e.bOff()))
-		w.b = smStore(w.b, 8)
+		w.b = ld32(w.b, uint32(e.bOff()))
+		w.b = st32(w.b, 8)
 	default: // the `_all` form
 		c.idsList(w, lN, lList, lw, lId, lv)
 		w.get(lArea)
 		w.get(lList)
-		w.b = smStore(w.b, 4)
+		w.b = st32(w.b, 4)
 		w.get(lArea)
 		w.get(lN)
-		w.b = smStore(w.b, 8)
+		w.b = st32(w.b, 8)
 	}
 	w.get(lArea)
 	w.get(lSt)
@@ -523,8 +460,7 @@ func (c *streamComp) oneShotPush() []byte {
 	w.op(0x3A, 0x00)
 	w.b = utils.AppendULEB128(w.b, completeAt)
 	w.get(lArea)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // oneShotFinish: (rep) → retptr. match_func, scan_any, match_any:
@@ -532,12 +468,11 @@ func (c *streamComp) oneShotPush() []byte {
 // answer); scan_all and match_all: result<list<u32>, error-code> (@4 the
 // list, @8 its length).
 func (c *streamComp) oneShotFinish() []byte {
-	const (
-		lArea, lSt, lN, lT, lList, lw, lId = 1, 2, 3, 4, 5, 6, 7
-		l64, lv                            = 8, 9
-	)
 	e := c.e
-	w := &wbuf{b: []byte{0x02, 7, 0x7F, 0x02, 0x7E}}
+	w := newWbuf(1)
+	var lArea, lSt, lN, lT, lList, lw, lId uint32
+	w.i32s(&lArea, &lSt, &lN, &lT, &lList, &lw, &lId)
+	l64, lv := w.i64L(), w.i64L()
 	c.area(w, 4, 12, lArea)
 	c.a(w)
 	w.get(0)
@@ -550,17 +485,15 @@ func (c *streamComp) oneShotFinish() []byte {
 	c.errCode(w, lSt)
 	errOut(w, lArea, 4, lT)
 	w.end()
-	w.get(lArea)
-	w.i32(0)
-	w.op(0x3A, 0x00, 0x00)
+	okDisc(w, lArea)
 	if e.size.Answer == StreamAnswerIDs {
 		c.idsList(w, lN, lList, lw, lId, lv)
 		w.get(lArea)
 		w.get(lList)
-		w.b = smStore(w.b, 4)
+		w.b = st32(w.b, 4)
 		w.get(lArea)
 		w.get(lN)
-		w.b = smStore(w.b, 8)
+		w.b = st32(w.b, 8)
 	} else {
 		w.get(lArea)
 		w.get(lN)
@@ -569,24 +502,21 @@ func (c *streamComp) oneShotFinish() []byte {
 		w.op(0x3A, 0x00, 0x04)
 		w.get(lArea)
 		w.get(0)
-		w.b = smLoad(w.b, uint32(e.bOff()))
-		w.b = smStore(w.b, 8)
+		w.b = ld32(w.b, uint32(e.bOff()))
+		w.b = st32(w.b, 8)
 	}
 	w.get(lArea)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // findPush: (rep, ptr, len) → retptr, result<push-result, error-code>:
 // @0 the discriminant, @4 push-result's (taken 0, complete 1), @8 the count.
 func (c *streamComp) findPush() []byte {
-	const (
-		pRep, pPtr, pLen                                = 0, 1, 2
-		lArea, lD, lKeep, lTake, lNeed, lNew, lDrop, lR = 3, 4, 5, 6, 7, 8, 9, 10
-		lCap, lChain, lT                                = 11, 12, 13
-		lSz64, lNeed64                                  = 14, 15
-	)
-	w := &wbuf{b: []byte{0x02, 11, 0x7F, 0x02, 0x7E}}
+	const pRep, pPtr, pLen = 0, 1, 2
+	w := newWbuf(3)
+	var lArea, lD, lKeep, lTake, lNeed, lNew, lDrop, lR, lCap, lChain, lT uint32
+	w.i32s(&lArea, &lD, &lKeep, &lTake, &lNeed, &lNew, &lDrop, &lR, &lCap, &lChain, &lT)
+	lSz64, lNeed64 := w.i64L(), w.i64L()
 	c.area(w, 4, 12, lArea)
 	okDisc(w, lArea)
 	c.deadCheck(w, lArea, 4, lT)
@@ -595,7 +525,7 @@ func (c *streamComp) findPush() []byte {
 	w.call(c.e.coreFn(1))
 	w.set(lD)
 	w.get(pRep)
-	w.b = smLoad(w.b, srILen)
+	w.b = ld32(w.b, srILen)
 	w.get(lD)
 	w.op(0x6B)
 	w.set(lKeep)
@@ -625,13 +555,13 @@ func (c *streamComp) findPush() []byte {
 	w.op(0x6A)
 	w.tee(lNeed)
 	w.get(pRep)
-	w.b = smLoad(w.b, srICap)
+	w.b = ld32(w.b, srICap)
 	w.op(0x4B) // gt_u: I must grow
 	w.ifThen()
 	{
 		// max(need, 2 × cap), within the limit.
 		w.get(pRep)
-		w.b = smLoad(w.b, srICap)
+		w.b = ld32(w.b, srICap)
 		w.i32(1)
 		w.op(0x74)
 		w.tee(lCap)
@@ -658,7 +588,7 @@ func (c *streamComp) findPush() []byte {
 		// The bytes kept, to the new I's start.
 		w.get(lNew)
 		w.get(pRep)
-		w.b = smLoad(w.b, srI)
+		w.b = ld32(w.b, srI)
 		w.get(lD)
 		w.op(0x6A)
 		w.get(lKeep)
@@ -666,27 +596,27 @@ func (c *streamComp) findPush() []byte {
 		c.freeAt(w, srI, lT)
 		w.get(pRep)
 		w.get(lNew)
-		w.b = smStore(w.b, srI)
+		w.b = st32(w.b, srI)
 		w.get(pRep)
 		w.get(lCap)
-		w.b = smStore(w.b, srICap)
+		w.b = st32(w.b, srICap)
 		w.get(lD)
 		w.set(lDrop)
 	}
-	w.op(0x05)
+	w.els()
 	{
 		w.get(pRep)
-		w.b = smLoad(w.b, srILen)
+		w.b = ld32(w.b, srILen)
 		w.get(lTake)
 		w.op(0x6A)
 		w.get(pRep)
-		w.b = smLoad(w.b, srICap)
+		w.b = ld32(w.b, srICap)
 		w.op(0x4B) // gt_u: it does not fit at the end
 		w.ifThen()
 		w.get(pRep)
-		w.b = smLoad(w.b, srI)
+		w.b = ld32(w.b, srI)
 		w.get(pRep)
-		w.b = smLoad(w.b, srI)
+		w.b = ld32(w.b, srI)
 		w.get(lD)
 		w.op(0x6A)
 		w.get(lKeep)
@@ -698,9 +628,9 @@ func (c *streamComp) findPush() []byte {
 	w.end()
 	// The chunk after what stays: I + ilen − dropped.
 	w.get(pRep)
-	w.b = smLoad(w.b, srI)
+	w.b = ld32(w.b, srI)
 	w.get(pRep)
-	w.b = smLoad(w.b, srILen)
+	w.b = ld32(w.b, srILen)
 	w.op(0x6A)
 	w.get(lDrop)
 	w.op(0x6B)
@@ -715,25 +645,25 @@ func (c *streamComp) findPush() []byte {
 	// The dropped bytes are recorded whatever the answer.
 	w.get(pRep)
 	w.get(pRep)
-	w.b = smLoad(w.b, srILen)
+	w.b = ld32(w.b, srILen)
 	w.get(lDrop)
 	w.op(0x6B)
-	w.b = smStore(w.b, srILen)
+	w.b = st32(w.b, srILen)
 	w.get(lR)
 	w.op(0x45)
 	w.ifThen()
 	w.get(pRep)
 	w.get(pRep)
-	w.b = smLoad(w.b, srILen)
+	w.b = ld32(w.b, srILen)
 	w.get(lTake)
 	w.op(0x6A)
-	w.b = smStore(w.b, srILen)
+	w.b = st32(w.b, srILen)
 	w.get(lArea)
 	w.i32(0)
 	w.op(0x3A, 0x00, 0x04) // store8 @4: taken
 	w.get(lArea)
 	w.get(lTake)
-	w.b = smStore(w.b, 8)
+	w.b = st32(w.b, 8)
 	w.get(lArea)
 	w.op(0x0F)
 	w.end()
@@ -749,8 +679,7 @@ func (c *streamComp) findPush() []byte {
 	w.end()
 	c.errCode(w, lR)
 	errOut(w, lArea, 4, lT)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // next: (rep) → retptr, result<step, error-code>: @0 the discriminant, @4
@@ -759,14 +688,12 @@ func (c *streamComp) findPush() []byte {
 // own and the list is B itself (the same layout), valid until the next call
 // on the resource: next allocates nothing unless the notes grow.
 func (c *streamComp) next() []byte {
-	const (
-		pRep                        = 0
-		lArea, lR, lT, lNew, lChain = 1, 2, 3, 4, 5
-		lSz                         = 6
-		lSz64, lNeed64              = 7, 8
-	)
+	const pRep = 0
 	e := c.e
-	w := &wbuf{b: []byte{0x02, 6, 0x7F, 0x02, 0x7E}}
+	w := newWbuf(1)
+	var lArea, lR, lT, lNew, lChain, lSz uint32
+	w.i32s(&lArea, &lR, &lT, &lNew, &lChain, &lSz)
+	lSz64, lNeed64 := w.i64L(), w.i64L()
 	w.get(pRep)
 	w.i32(e.nextAreaOff())
 	w.op(0x6A)
@@ -777,11 +704,11 @@ func (c *streamComp) next() []byte {
 		c.freeAt(w, srN, lT)
 		w.get(pRep)
 		w.i32(0)
-		w.b = smStore(w.b, srNCap)
+		w.b = st32(w.b, srNCap)
 		c.freeAt(w, srI, lT)
 		w.get(pRep)
 		w.i32(0)
-		w.b = smStore(w.b, srICap)
+		w.b = st32(w.b, srICap)
 	}
 	b := func() {
 		w.get(pRep)
@@ -791,11 +718,11 @@ func (c *streamComp) next() []byte {
 	l := w.loop()
 	c.a(w)
 	w.get(pRep)
-	w.b = smLoad(w.b, srI)
+	w.b = ld32(w.b, srI)
 	w.get(pRep)
-	w.b = smLoad(w.b, srN)
+	w.b = ld32(w.b, srN)
 	w.get(pRep)
-	w.b = smLoad(w.b, srNCap)
+	w.b = ld32(w.b, srNCap)
 	b()
 	w.i32(int32(e.size.ResultsPerCall)) //nolint:gosec // a small count
 	w.call(e.coreFn(3))
@@ -806,29 +733,29 @@ func (c *streamComp) next() []byte {
 	{
 		// N at the size asked, the old records first (the module clears the rest).
 		b()
-		w.b = smLoad(w.b, 0)
+		w.b = ld32(w.b, 0)
 		w.set(lSz)
 		c.alloc(w, lSz, lNew, lChain, lSz64, lNeed64, func() {
 			w.get(pRep)
 			w.i32(errCodeOutOfMemory + 1)
-			w.b = smStore(w.b, srDead)
+			w.b = st32(w.b, srDead)
 			release()
 			w.i32(errCodeOutOfMemory)
 			errOut(w, lArea, 4, lT)
 		})
 		w.get(lNew)
 		w.get(pRep)
-		w.b = smLoad(w.b, srN)
+		w.b = ld32(w.b, srN)
 		w.get(pRep)
-		w.b = smLoad(w.b, srNCap)
+		w.b = ld32(w.b, srNCap)
 		w.op(0xFC, 0x0A, 0x00, 0x00)
 		c.freeAt(w, srN, lT)
 		w.get(pRep)
 		w.get(lNew)
-		w.b = smStore(w.b, srN)
+		w.b = st32(w.b, srN)
 		w.get(pRep)
 		w.get(lSz)
-		w.b = smStore(w.b, srNCap)
+		w.b = st32(w.b, srNCap)
 		w.br(l)
 	}
 	w.end()
@@ -852,8 +779,8 @@ func (c *streamComp) next() []byte {
 	w.op(0x3A, 0x00, 0x04)
 	w.get(lArea)
 	b()
-	w.b = smLoad(w.b, 0)
-	w.b = smStore(w.b, 8)
+	w.b = ld32(w.b, 0)
+	w.b = st32(w.b, 8)
 	w.get(lArea)
 	w.op(0x0F)
 	w.end()
@@ -867,7 +794,7 @@ func (c *streamComp) next() []byte {
 	w.get(lSz)
 	w.i32(1)
 	w.op(0x6A)
-	w.b = smStore(w.b, srDead)
+	w.b = st32(w.b, srDead)
 	release()
 	w.get(lSz)
 	errOut(w, lArea, 4, lT)
@@ -878,11 +805,10 @@ func (c *streamComp) next() []byte {
 	w.op(0x3A, 0x00, 0x04)
 	w.get(lArea)
 	b()
-	w.b = smStore(w.b, 8)
+	w.b = st32(w.b, 8)
 	w.get(lArea)
 	w.get(lR)
-	w.b = smStore(w.b, 12)
+	w.b = st32(w.b, 12)
 	w.get(lArea)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }

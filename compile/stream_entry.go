@@ -100,9 +100,9 @@ func checkReadPast(d *streamAuto, owner, member string, st config.StreamingConfi
 			"before deciding the match, and must keep them; add streaming: {unbounded_buffer: %s} to %s (the most bytes one stream may keep; %s is a starting value), "+
 			"or turn streaming off for it", who, config.UnboundedBufferHint, entryWord(member), config.UnboundedBufferHint)
 	}
-	if r := d.notesRecordBytes(); r > maxNotesRecordBytes {
+	if r := d.notesRecordBytes(); r > maxNotesBytesPerPos {
 		return 0, fmt.Errorf("%s: a STREAMING find of it needs %d bytes of notes per kept byte, over the %d it may have; "+
-			"turn streaming off for %s, or simplify the pattern", who, r, maxNotesRecordBytes, entryWord(member))
+			"turn streaming off for %s, or simplify the pattern", who, r, maxNotesBytesPerPos, entryWord(member))
 	}
 	return rp, nil
 }
@@ -155,8 +155,16 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 	}
 	ss := &streamSet{}
 	if sc.Find != "" {
-		autos := make([]*streamAuto, len(members))
 		var lock []int
+		locks := make([]*lockAuto, len(members))
+		product := func(g []int) (*streamProduct, bool) {
+			as := make([]*lockAuto, len(g))
+			for k, i := range g {
+				as[k] = locks[i]
+			}
+			p := buildStreamProduct(as, g, limit)
+			return p, p != nil
+		}
 		for i := range members {
 			d, err := buildStreamFind(progs[i], limit, false)
 			if err != nil {
@@ -165,22 +173,22 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			if _, err := checkReadPast(d, owner, labels[i], sc.Streaming); err != nil {
 				return nil, err
 			}
-			autos[i] = d
-			if d.lockstepOK() {
+			locks[i] = d.lockstep(limit)
+			fits := locks[i] != nil
+			if fits {
+				_, fits = product([]int{i})
+			}
+			if fits {
 				lock = append(lock, i)
 			} else {
 				ss.findSide = append(ss.findSide, d)
 				ss.sideIdx = append(ss.sideIdx, i)
 			}
 		}
-		_, ss.findProducts = partitionGreedy(lock, func(g []int) (*streamProduct, bool) {
-			as := make([]*streamAuto, len(g))
-			for k, i := range g {
-				as[k] = autos[i]
-			}
-			p := buildStreamProduct(as, g, limit)
-			return p, p != nil
-		})
+		_, ss.findProducts = partitionGreedy(lock, product)
+		for i, p := range ss.findProducts {
+			ss.findProducts[i] = minimizeStreamProduct(p)
+		}
 	}
 	if sc.ScanAny != "" || sc.ScanAll != "" {
 		autos := make([]*existAuto, len(members))
@@ -192,7 +200,17 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			}
 			autos[i], all[i] = e, i
 		}
-		_, ss.scan = partitionGreedy(all, func(g []int) (*existProduct, bool) {
+		// A member with an inner literal (stream_innerlit.go) in a product
+		// of its own, which scans for it; the rest grouped as before.
+		var own, rest []int
+		for _, i := range all {
+			if autos[i].innerLiteral() != nil {
+				own = append(own, i)
+			} else {
+				rest = append(rest, i)
+			}
+		}
+		_, ss.scan = partitionGreedy(rest, func(g []int) (*existProduct, bool) {
 			as := make([]*existAuto, len(g))
 			for k, i := range g {
 				as[k] = autos[i]
@@ -200,6 +218,16 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildExistProduct(as, g, limit)
 			return p, p != nil
 		})
+		for _, i := range own {
+			p := buildExistProduct([]*existAuto{autos[i]}, []int{i}, limit)
+			if p == nil {
+				panic("regexped: buildStreamSet: one member alone does not build")
+			}
+			ss.scan = append(ss.scan, p)
+		}
+		for i, p := range ss.scan {
+			ss.scan[i] = minimizeExistProduct(p)
+		}
 	}
 	if sc.MatchAny != "" || sc.MatchAll != "" {
 		autos := make([]*anchoredAuto, len(members))
@@ -219,6 +247,9 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 			p := buildAnchoredProduct(as, g, limit)
 			return p, p != nil
 		})
+		for i, p := range ss.anchored {
+			ss.anchored[i] = minimizeAnchoredProduct(p)
+		}
 	}
 	return ss, nil
 }

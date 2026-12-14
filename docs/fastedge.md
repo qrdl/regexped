@@ -179,7 +179,8 @@ The calls are the ones a module build makes; see
 [component.md](component.md) for what changes under `wasm_format: component`.
 A composed component copies each request body it scans into its own memory and
 holds it for the scan; for large bodies see
-[component.md](component.md#module-or-component-the-input-copy).
+[Avoiding the copy](component.md#avoiding-the-copy), which needs the step that
+folds the memories into one.
 
 ## Go HTTP apps: componentize-go
 

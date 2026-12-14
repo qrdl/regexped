@@ -625,6 +625,46 @@ func freestandingCfg() config.BuildConfig {
 	}
 }
 
+// TestGeneratedTSExportEndingInRegion: an export whose name ends in _region
+// (my_region) once made the generator emit the _region helper into a
+// match-only stub, which reads the undeclared _regs and is itself unused.
+func TestGeneratedTSExportEndingInRegion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("compiling generated stubs is slow; skipped in -short")
+	}
+	for _, lang := range []struct {
+		file  string
+		write func(config.BuildConfig, string) error
+	}{{"stubs.js", jsStub}, {"stubs.ts", tsStub}} {
+		t.Run(lang.file, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, lang.file)
+			cfg := config.BuildConfig{
+				ImportModule: "demo",
+				StubFile:     lang.file,
+				Patterns:     []config.PatternEntry{{Regexp: `a+b`, MatchFunc: "my_region"}},
+			}
+			if err := lang.write(cfg, path); err != nil {
+				t.Fatalf("generate: %v", err)
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(src), "function _region(") {
+				t.Errorf("a match-only stub carries the _region helper:\n%s", src)
+			}
+			if lang.file != "stubs.ts" {
+				return
+			}
+			if _, err := exec.LookPath("tsc"); err != nil {
+				t.Skip("tsc not on PATH: the stub was generated, not compiled")
+			}
+			compileTS(t, dir, path)
+		})
+	}
+}
+
 // checkJS parses the module. Node has no type checker, so this catches syntax
 // errors only — which is still more than a source-text assertion does.
 func checkJS(t *testing.T, dir, path string) {

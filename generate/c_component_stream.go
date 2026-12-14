@@ -69,7 +69,7 @@ extern int %snew(void);
 	case "find_func", "find":
 		b.WriteString(r.Replace(cComponentFindStream(field == "find", sz)))
 	case "match_func":
-		b.WriteString(r.Replace(cComponentMatchStream))
+		b.WriteString(r.Replace(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...)))
 	default:
 		b.WriteString(r.Replace(cComponentIDStream(field, sz)))
 	}
@@ -144,6 +144,37 @@ int {F}_finish({T} *s) {
 }
 
 `
+
+// cComponentPrefixEdits make cComponentMatchStream a match_prefix stream's.
+var cComponentPrefixEdits = []string{
+	"    s->answered = 0;\n    s->complete = 0;\n", "    s->answered = 0;\n    s->keep = 0;\n    s->complete = 0;\n",
+	`    /* result<bool, error-code>: @0 disc, @1 complete or the code. */
+    __attribute__((aligned(4))) unsigned char area[4] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[1]);
+    if (area[1] != 0) {
+        s->complete = 1;
+        return RX_PUSH_COMPLETE;
+    }
+    return (int)len;`,
+	`    /* result<prefix-push, error-code>: @0 disc, @4 the variant's disc
+       (need-input 0, matched 1, complete 2) or the code, @8 the keep count
+       or the end. */
+    __attribute__((aligned(4))) unsigned char area[12] = {0};
+    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);
+    if (area[0] != 0) return rx_stream_err_(area[4]);
+    if (area[4] == 0) {
+        s->keep = rx_cabi_u32(area + 8);
+        return (int)len;
+    }
+    if (area[4] == 1) {
+        s->answer = (size_t)rx_cabi_u32(area + 8);
+        s->answered = 1;
+    }
+    s->complete = 1;
+    return RX_PUSH_COMPLETE;`,
+	"    m->start = 0;\n    return RX_STEP_NEED_INPUT;", "    m->start = (size_t)s->keep;\n    return RX_STEP_NEED_INPUT;",
+}
 
 // cComponentIDStream is a set's one-shot stream: the same struct and step as
 // the module stub's (genCIDStream), its ids from the resource's answers.

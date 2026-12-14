@@ -296,10 +296,16 @@ the same two questions apply: does it re-read, and what does it keep.
   cannot take the memory of the others. The notes add about ⌈rows / 8⌉ bytes
   per kept byte. `max_input_buffer` caps the buffer outright: a push takes
   what fits. A one-shot stream keeps no input at all.
-- **A set's find stream** runs its members in lockstep products where they fit
-  and side by side where they do not; an automaton reads at most
-  `set_switch_window` bytes ahead of the one furthest behind, so the bytes the
-  set must keep for the slowest stay bounded by it plus the members' read-past.
+- **A set's find stream** steps the members whose read-past is bounded
+  together, in as few combined automata (products) as fit `max_states` and a
+  fixed limit of 65,536 operations on one product's code, which keeps the
+  module loadable ([sets.md](sets.md), "Streaming sets"). A product reads no byte twice: while a match waits to be decided, its state
+  also carries the search that would start at the match's end. The other
+  members — an unbounded read-past, or a possible empty match in Unicode
+  mode — run side by side, each re-reading as a pattern's stream does. An
+  automaton reads at most `set_switch_window` bytes ahead of the one furthest
+  behind, so the bytes the set must keep for the slowest stay bounded by it
+  plus the side-by-side members' read-past.
 - **The caller's keep count is not bounded by regexped.** The bytes a caller
   keeps to print a match — a line never ended, a quote never closed — grow up
   to 2 GiB on adversarial input, past which the stream answers

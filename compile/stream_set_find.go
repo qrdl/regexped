@@ -14,7 +14,7 @@ import (
 // find_func (stream_find_emit.go), its results {id, start, end} — 12 bytes.
 //
 // The set runs several AUTOMATA over the one input buffer I: PRODUCTS of the
-// members whose read-past is at most 1, stepped in lockstep and never
+// members whose read-past is bounded, stepped in lockstep and never
 // re-reading a byte (stream_product.go), and the other members SIDE BY SIDE,
 // each a pattern's find automaton in set mode (sfSetMode). Each automaton is
 // six internal functions over its own part of the state block, and the set's
@@ -271,7 +271,7 @@ func buildProductEmit(p *streamProduct, ids []uint32, at int32) (*sfProductEmit,
 		var regs []uint32
 		for i, d := range p.autos {
 			// A dead member reports nothing more: its threads keep nothing.
-			if !d.dead[v[i]] && d.states[v[i]].nregs > 0 {
+			if !d.dead[v[i]] && d.nregs[v[i]] > 0 {
 				regs = append(regs, uint32(p.offs[i])) //nolint:gosec // a register
 			}
 		}
@@ -381,7 +381,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 	for k := int8(0); k < 4; k++ { // skBound (0) first: the start state
 		t := make([]int32, len(p.autos))
 		for i, d := range p.autos {
-			t[i] = d.restart[k][0][0]
+			t[i] = d.restart[k]
 		}
 		s, ok := idx[key(t)]
 		if !ok {
@@ -436,7 +436,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 			return true
 		})
 	}
-	if nExit > maxSkipExitBytes || !(shuftiBeatsScalar(ex) || sec != nil && shuftiBeatsScalar(sec)) {
+	if nExit > maxSkipExitBytes || !shuftiBeatsScalar(ex) && (sec == nil || !shuftiBeatsScalar(sec)) {
 		return p, nil
 	}
 	perm := make([]int32, n)
@@ -458,7 +458,7 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 	q.tuples = make([][]int32, n)
 	q.trans = make([]int32, len(p.trans))
 	q.act = make([]int32, len(p.act))
-	q.eof = make([][][2]int32, n)
+	q.eof = make([][][3]int32, n)
 	q.dead = make([]bool, n)
 	for s := 0; s < n; s++ {
 		ns := perm[s]
@@ -643,7 +643,7 @@ func notDone(w *wbuf, s ssfSub) {
 
 // openBody: (a, a_size) → i32.
 func (f *setFindEmit) openBody(base int) []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(2)
 	w.get(1)
 	w.i32(int32(f.block)) //nolint:gosec // a small block
 	w.op(0x49)
@@ -654,7 +654,7 @@ func (f *setFindEmit) openBody(base int) []byte {
 	for _, o := range []uint32{sshFlags, sshFatal, sshILen, sshEnd} {
 		w.get(0)
 		w.i32(0)
-		w.b = smStore(w.b, o)
+		w.b = st32(w.b, o)
 	}
 	for k, s := range f.subs {
 		subA(w, s)
@@ -663,14 +663,14 @@ func (f *setFindEmit) openBody(base int) []byte {
 		w.op(0x1A) // drop
 	}
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // discardableBody: (a) → i32, the smallest of the automata not done.
 func (f *setFindEmit) discardableBody(base int) []byte {
-	const ld, lt = 1, 2
-	w := &wbuf{b: []byte{0x01, 0x02, 0x7F}}
+	w := newWbuf(1)
+	var ld, lt uint32
+	w.i32s(&ld, &lt)
 	w.aLoad(0, sshILen)
 	w.set(ld)
 	w.aLoad(0, sshFatal)
@@ -692,19 +692,19 @@ func (f *setFindEmit) discardableBody(base int) []byte {
 		w.end()
 	}
 	w.get(ld)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // pushBody: (a, dropped, written) → i32.
 func (f *setFindEmit) pushBody(base int) []byte {
-	const la, ldrop, lwr, lalive = 0, 1, 2, 3
-	w := &wbuf{b: []byte{0x01, 0x01, 0x7F}}
+	const la, ldrop, lwr = 0, 1, 2
+	w := newWbuf(3)
+	lalive := w.i32L()
 	w.get(la)
 	w.aLoad(la, sshILen)
 	w.get(ldrop)
 	w.op(0x6B)
-	w.b = smStore(w.b, sshILen)
+	w.b = st32(w.b, sshILen)
 	for k, s := range f.subs {
 		notDone(w, s)
 		subA(w, s)
@@ -739,7 +739,7 @@ func (f *setFindEmit) pushBody(base int) []byte {
 	w.b = utils.AppendULEB128(w.b, sshEnd)
 	w.get(lwr)
 	w.op(0xAD, 0x7C)
-	w.b = i64Const(w.b, 0xFFFFFFFF)
+	w.b = i64c(w.b, 0xFFFFFFFF)
 	w.op(0x56)
 	w.ifThen()
 	w.i32(abi.StreamPositionOverflow)
@@ -752,7 +752,7 @@ func (f *setFindEmit) pushBody(base int) []byte {
 		w.aLoad(la, o)
 		w.get(lwr)
 		w.op(0x6A)
-		w.b = smStore(w.b, o)
+		w.b = st32(w.b, o)
 	}
 	for k, s := range f.subs {
 		notDone(w, s)
@@ -765,13 +765,12 @@ func (f *setFindEmit) pushBody(base int) []byte {
 	}
 	w.end()
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // finishBody: (a) → i32.
 func (f *setFindEmit) finishBody(base int) []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(1)
 	w.aLoad(0, sshFatal)
 	w.ifThen()
 	w.aLoad(0, sshFatal)
@@ -786,7 +785,7 @@ func (f *setFindEmit) finishBody(base int) []byte {
 	w.end()
 	w.get(0)
 	w.i32(sshFinished)
-	w.b = smStore(w.b, sshFlags)
+	w.b = st32(w.b, sshFlags)
 	for k, s := range f.subs {
 		notDone(w, s)
 		subA(w, s)
@@ -795,14 +794,13 @@ func (f *setFindEmit) finishBody(base int) []byte {
 		w.end()
 	}
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // rebaseBody: (a, y) → i32. Every automaton checked first, then shifted.
 func (f *setFindEmit) rebaseBody(base int) []byte {
-	const lr = 2
-	w := &wbuf{b: []byte{0x01, 0x01, 0x7F}}
+	w := newWbuf(2)
+	lr := w.i32L()
 	w.aLoad(0, sshFatal)
 	w.ifThen()
 	w.aLoad(0, sshFatal)
@@ -829,19 +827,17 @@ func (f *setFindEmit) rebaseBody(base int) []byte {
 	}
 	w.get(0)
 	w.get(1)
-	w.b = smStore(w.b, sshEnd)
+	w.b = st32(w.b, sshEnd)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // nextBody: (a, i, n, n_size, out, cap) → i32.
 func (f *setFindEmit) nextBody(base int) []byte {
-	const (
-		la, li, ln, lns, lout, lcap                    = 0, 1, 2, 3, 4, 5
-		lcnt, lm1, lm2, lj, lr, lkeep, lgot, llim, lse = 6, 7, 8, 9, 10, 11, 12, 13, 14
-	)
-	w := &wbuf{b: []byte{0x01, 0x09, 0x7F}}
+	const la, li, ln, lns, lout, lcap = 0, 1, 2, 3, 4, 5
+	w := newWbuf(6)
+	var lcnt, lm1, lm2, lj, lr, lkeep, lgot, llim, lse uint32
+	w.i32s(&lcnt, &lm1, &lm2, &lj, &lr, &lkeep, &lgot, &llim, &lse)
 	w.aLoad(la, sshFatal)
 	w.ifThen()
 	w.aLoad(la, sshFatal)
@@ -859,7 +855,7 @@ func (f *setFindEmit) nextBody(base int) []byte {
 	callNext := func(k int, s ssfSub) {
 		w.get(la)
 		w.get(llim)
-		w.b = smStore(w.b, s.off+uint32(s.blk)) //nolint:gosec // a small offset
+		w.b = st32(w.b, s.off+uint32(s.blk)) //nolint:gosec // a small offset
 		subA(w, s)
 		w.get(li)
 		w.get(ln)
@@ -885,7 +881,7 @@ func (f *setFindEmit) nextBody(base int) []byte {
 		w.ifThen()
 		w.get(la)
 		w.get(lr)
-		w.b = smStore(w.b, sshFatal)
+		w.b = st32(w.b, sshFatal)
 		w.get(lcnt)
 		w.get(lr)
 		w.get(lcnt)
@@ -953,7 +949,7 @@ func (f *setFindEmit) nextBody(base int) []byte {
 			w.set(lm1)
 			w.i32(int32(k)) //nolint:gosec // a small index
 			w.set(lj)
-			w.op(0x05)
+			w.els()
 			w.get(lr)
 			w.get(lm2)
 			w.op(0x49)
@@ -1047,7 +1043,7 @@ func (f *setFindEmit) nextBody(base int) []byte {
 			w.i32(abi.StreamSetFindEntryBytes)
 			w.op(0x6C)
 			w.op(0x6A)
-			w.b = smLoad(w.b, 0)
+			w.b = ld32(w.b, 0)
 			w.tee(lr)
 			w.get(lkeep)
 			w.get(lr)
@@ -1070,21 +1066,20 @@ func (f *setFindEmit) nextBody(base int) []byte {
 	w.end()
 	w.get(lout)
 	w.get(lkeep)
-	w.b = smStore(w.b, 0)
+	w.b = st32(w.b, 0)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // ── A product's six functions ───────────────────────────────────────────────
 
 // openBody: (a, a_size) → i32.
 func (e *sfProductEmit) openBody() []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(2)
 	for _, o := range []uint32{ppState, ppPos, ppEnd, ppILen, ppFatal, ppEmitK} {
 		w.get(0)
 		w.i32(0)
-		w.b = smStore(w.b, o)
+		w.b = st32(w.b, o)
 	}
 	w.get(0)
 	fl := int32(sfbRebase)
@@ -1092,15 +1087,14 @@ func (e *sfProductEmit) openBody() []byte {
 		fl |= sfbDone
 	}
 	w.i32(fl)
-	w.b = smStore(w.b, ppFlags)
+	w.b = st32(w.b, ppFlags)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // discardableBody: (a) → i32. Nothing behind the read position is needed.
 func (e *sfProductEmit) discardableBody() []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(1)
 	w.aLoad(0, ppFatal)
 	w.aLoad(0, ppFlags)
 	w.i32(sfbDone)
@@ -1114,19 +1108,18 @@ func (e *sfProductEmit) discardableBody() []byte {
 	w.op(0x6B)
 	w.aLoad(0, ppILen)
 	w.op(0x6A)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // pushBody: (a, dropped, written) → i32; the set checked the refusals.
 func (e *sfProductEmit) pushBody() []byte {
 	const la, ldrop, lwr = 0, 1, 2
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(3)
 	w.get(la)
 	w.aLoad(la, ppILen)
 	w.get(ldrop)
 	w.op(0x6B)
-	w.b = smStore(w.b, ppILen)
+	w.b = st32(w.b, ppILen)
 	w.get(lwr)
 	w.ifThen()
 	for _, off := range []uint32{ppILen, ppEnd} {
@@ -1134,30 +1127,28 @@ func (e *sfProductEmit) pushBody() []byte {
 		w.aLoad(la, off)
 		w.get(lwr)
 		w.op(0x6A)
-		w.b = smStore(w.b, off)
+		w.b = st32(w.b, off)
 	}
 	w.get(la)
 	w.aLoad(la, ppFlags)
 	w.i32(^int32(sfbRebase))
 	w.op(0x71)
-	w.b = smStore(w.b, ppFlags)
+	w.b = st32(w.b, ppFlags)
 	w.end()
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // finishBody: (a) → i32.
 func (e *sfProductEmit) finishBody() []byte {
-	w := &wbuf{b: []byte{0x00}}
+	w := newWbuf(1)
 	w.get(0)
 	w.aLoad(0, ppFlags)
 	w.i32(sfbFinish)
 	w.op(0x72)
-	w.b = smStore(w.b, ppFlags)
+	w.b = st32(w.b, ppFlags)
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
 // keepFloor pushes the product's floor from its block: the smallest first
@@ -1189,7 +1180,7 @@ func (e *sfProductEmit) keepFloor(w *wbuf, memIdx int, la, lk, lc, lv, lr uint32
 	w.i32(2)
 	w.op(0x74)
 	w.op(0x6A)
-	w.b = smLoad(w.b, ppRegs)
+	w.b = ld32(w.b, ppRegs)
 	w.tee(lr)
 	w.get(lv)
 	w.get(lr)
@@ -1213,8 +1204,10 @@ func (e *sfProductEmit) keepFloor(w *wbuf, memIdx int, la, lk, lc, lv, lr uint32
 
 // rebaseBody: (a, y, apply) → i32.
 func (e *sfProductEmit) rebaseBody(memIdx int) []byte {
-	const la, ly, lapply, lk, lc, lv, lsh, lr = 0, 1, 2, 3, 4, 5, 6, 7
-	w := &wbuf{b: []byte{0x01, 0x05, 0x7F}}
+	const la, ly, lapply = 0, 1, 2
+	w := newWbuf(3)
+	var lk, lc, lv, lsh, lr uint32
+	w.i32s(&lk, &lc, &lv, &lsh, &lr)
 	w.get(lapply)
 	w.op(0x45)
 	w.ifThen()
@@ -1253,18 +1246,15 @@ func (e *sfProductEmit) rebaseBody(memIdx int) []byte {
 		w.aLoad(la, off)
 		w.get(lsh)
 		w.op(0x6B)
-		w.b = smStore(w.b, off)
+		w.b = st32(w.b, off)
 	}
 	w.i32(0)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }
 
-// The product next's locals.
+// The product next's parameters; nextBody allocates its locals.
 const (
-	pnA, pnI, pnN, pnNS, pnOut, pnCap                               = 0, 1, 2, 3, 4, 5
-	pnSt, pnP, pnPE, pnBias, pnCnt, pnE, pnAct, pnReal, pnRet, pnFl = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-	pnK, pnNeedKeep, pnT1, pnT2, pnR0                               = 16, 17, 18, 19, 20
+	pnA, pnI, pnN, pnNS, pnOut, pnCap = 0, 1, 2, 3, 4, 5
 )
 
 // nextBody: (a, i, n, n_size, out, cap) → i32; the window limit follows the
@@ -1272,7 +1262,13 @@ const (
 func (e *sfProductEmit) nextBody(memIdx int) []byte {
 	p := e.p
 	R := uint32(p.maxRegs) //nolint:gosec // a register count
-	w := &wbuf{}
+	w := newWbuf(6)
+	var pnSt, pnP, pnPE, pnBias, pnCnt, pnE, pnAct, pnReal, pnRet, pnFl, pnK, pnNeedKeep, pnT1, pnT2 uint32
+	w.i32s(&pnSt, &pnP, &pnPE, &pnBias, &pnCnt, &pnE, &pnAct, &pnReal, &pnRet, &pnFl, &pnK, &pnNeedKeep, &pnT1, &pnT2)
+	pnR0 := w.loc.Next()
+	for range R {
+		w.i32L()
+	}
 	// The skip's locals after the walk's: from, mask, and two v128s — byte
 	// indices, so a product whose locals would pass 127 goes without.
 	var x *sfNext
@@ -1285,14 +1281,9 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		}
 		x = newSFNext(fe, memIdx)
 		x.w = w
-		sk = skipLocals{from: 6 + 14 + R, mask: 6 + 14 + R + 1, v0: byte(6 + 14 + R + 2), v1: byte(6 + 14 + R + 3)} //nolint:gosec // < 128
-		w.b = append(w.b, 0x02)
-		w.b = utils.AppendULEB128(w.b, 14+R+2)
-		w.b = append(w.b, 0x7F, 0x02, 0x7B)
-	} else {
-		w.b = append(w.b, 0x01)
-		w.b = utils.AppendULEB128(w.b, 14+R)
-		w.b = append(w.b, 0x7F)
+		x.kSt, x.kP, x.kPE, x.kI = pnSt, pnP, pnPE, pnI
+		w.i32s(&sk.from, &sk.mask)
+		sk.v0, sk.v1 = w.v128L(), w.v128L()
 	}
 	pos := func() {
 		w.get(pnP)
@@ -1376,17 +1367,24 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 			w.op(0x6A)
 			w.tee(pnT1)
 			w.i32(int32(e.ids[em[0]])) //nolint:gosec // a pattern id
-			w.b = smStore(w.b, 0)
+			w.b = st32(w.b, 0)
 			w.get(pnT1)
-			if em[1] == sfFreshReg {
+			end := func() {
 				pos()
+				if em[2] != 0 {
+					w.i32(em[2])
+					w.op(0x6B)
+				}
+			}
+			if em[1] == sfFreshReg {
+				end()
 			} else {
 				w.get(reg(em[1]))
 			}
-			w.b = smStore(w.b, 4)
+			w.b = st32(w.b, 4)
 			w.get(pnT1)
-			pos()
-			w.b = smStore(w.b, 8)
+			end()
+			w.b = st32(w.b, 8)
 			w.get(pnCnt)
 			w.i32(1)
 			w.op(0x6A)
@@ -1577,6 +1575,21 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		w.i32(1)
 		w.op(0x6A)
 		w.set(pnP)
+		// After a quiet step out of the idle states, 8 bytes a turn. Not
+		// from the loop's top: there the walk has often just left an idle
+		// state on a byte whose step is an action, and log text leaves idle
+		// states for 1-2 bytes at a time — a turn entered at the top cost
+		// +11% to +18% fuel there, entered here +0.8%.
+		t := productTurn{st: pnSt, p: pnP, end: pnPE, e: pnE, rowMul: int32(len(p.reps)), cm4: e.cm4, //nolint:gosec // ≤ 256
+			cmapOff: e.cmapOff, transOff: e.transOff, memIdx: memIdx}
+		if x != nil && e.skip != nil {
+			t.nIdle = e.skip.nIdle
+			w.get(pnSt)
+			w.i32(t.nIdle)
+			w.op(0x49) // lt_u: idle, the skip at the top
+			w.brIf(l)
+		}
+		t.emit(w, l, l, nil)
 		w.br(l)
 		// A loop was entered (never a dead state): past the byte, the
 		// results buffer's test, then across the run. The loop's top has the
@@ -1608,7 +1621,7 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 	w.aStoreLocal(pnA, ppState, pnSt)
 	w.get(pnA)
 	pos()
-	w.b = smStore(w.b, ppPos)
+	w.b = st32(w.b, ppPos)
 	w.aStoreLocal(pnA, ppFlags, pnFl)
 	w.aStoreLocal(pnA, ppEmitK, pnK)
 	for r := uint32(0); r < R; r++ {
@@ -1622,21 +1635,20 @@ func (e *sfProductEmit) nextBody(memIdx int) []byte {
 		e.keepFloor(w, memIdx, pnA, pnT1, pnT2, pnE, pnAct)
 		w.op(0x6B)
 		w.tee(pnT1)
-		w.b = i32Const(w.b, int32(-0x80000000))
+		w.b = i32c(w.b, int32(-0x80000000))
 		w.op(0x4B)
 		w.ifThen()
 		w.get(pnA)
 		w.i32(abi.StreamAttemptTooOld)
-		w.b = smStore(w.b, ppFatal)
+		w.b = st32(w.b, ppFatal)
 		w.i32(abi.StreamAttemptTooOld)
 		w.op(0x0F)
 		w.end()
 		w.get(pnOut)
 		w.get(pnT1)
-		w.b = smStore(w.b, 0)
+		w.b = st32(w.b, 0)
 	}
 	w.end()
 	w.get(pnRet)
-	w.op(0x0B)
-	return w.b
+	return w.endBody()
 }

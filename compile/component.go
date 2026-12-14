@@ -703,19 +703,6 @@ func storeDisc(b []byte, baseLocal byte, off int, value byte) []byte {
 	return utils.AppendULEB128(b, uint32(off))
 }
 
-// storeI32 stores the value on top of the stack at base+off; callers push the
-// base pointer, then the value, then call this.
-func storeI32(b []byte, off int) []byte {
-	b = append(b, 0x36, 0x02) // i32.store, align=2
-	return utils.AppendULEB128(b, uint32(off))
-}
-
-// loadI32 pushes base+off as an i32 load; callers push the base pointer first.
-func loadI32(b []byte, off int) []byte {
-	b = append(b, 0x28, 0x02) // i32.load, align=2
-	return utils.AppendULEB128(b, uint32(off))
-}
-
 // callReallocDyn is callRealloc with the size in a LOCAL rather than a
 // constant, for the one allocation whose size is not known until the call runs:
 // the overlapping answer cache, which is a function of the input length.
@@ -727,6 +714,26 @@ func callReallocDyn(b []byte, reallocIdx int, align int32, sizeLocal byte) []byt
 	b = append(b, 0x20, sizeLocal)
 	b = append(b, 0x10)
 	return utils.AppendULEB128(b, uint32(reallocIdx))
+}
+
+// emitDetachedAlloc leaves in lP a cabi_realloc block of lSize bytes DETACHED
+// from the per-call chain, so that the call's post-return does not free it: the
+// resource that takes it does (emitReleaseHeld, or its destructor). lChain is
+// an i32 scratch. The size is one the allocator can serve: emitTryReserve.
+func emitDetachedAlloc(b []byte, reallocIdx int, align int32, chainGlobal, lSize, lP, lChain uint32) []byte {
+	b = lset(gget(b, chainGlobal), lChain)
+	b = lset(callReallocDyn(b, reallocIdx, align, byte(lSize)), lP) //nolint:gosec // < 128
+	return gset(lget(b, lChain), chainGlobal)
+}
+
+// emitReleaseHeld frees the block whose address is at off past the address base
+// pushes, if there is one, and zeroes that pointer: whoever runs next — a later
+// call or the destructor — finds nothing to free. lTmp is an i32 scratch.
+func emitReleaseHeld[T memOffset](b []byte, base func([]byte) []byte, off T, freeIdx int, lTmp uint32) []byte {
+	b = append(ltee(ld32(base(b), off), lTmp), 0x04, 0x40) // if it is held
+	b = utils.AppendULEB128(append(lget(b, lTmp), 0x10), uint32(freeIdx))
+	b = st32(i32c(base(b), 0), off)
+	return append(b, 0x0B)
 }
 
 // emitTryReserve pushes 1 when cabi_realloc can serve a request of size bytes
@@ -786,19 +793,13 @@ func emitGiveSearchMemory(b []byte, lenPush func([]byte) []byte, nb int32, ptrOf
 	b = append(b, 0x7E, 0x21, lSz64) // × nb
 	b = emitTryReserve(b, heapGlobal, classHeadsBase, lSz64, lNeed)
 	b = append(b, 0x04, 0x40) // if the allocator can serve it
-	b = append(b, 0x23)
-	b = utils.AppendULEB128(b, callListGlobal)
-	b = append(b, 0x21, lChain)
 	b = append(b, 0x20, lSz64, 0xA7, 0x21, lSz)
-	b = callReallocDyn(b, reallocIdx, 1, lSz)
-	b = append(b, 0x22, lP)
-	b = append(b, 0x41, 0x00, 0x20, lSz, 0xFC, 0x0B, 0x00) // memory.fill(p, 0, n)
+	b = emitDetachedAlloc(b, reallocIdx, 1, callListGlobal, uint32(lSz), uint32(lP), uint32(lChain))
+	b = append(b, 0x20, lP, 0x41, 0x00, 0x20, lSz, 0xFC, 0x0B, 0x00) // memory.fill(p, 0, n)
 	b = append(b, 0x20, lBlk, 0x20, lP)
-	b = storeI32(b, ptrOff)
+	b = st32(b, ptrOff)
 	b = append(b, 0x20, lBlk, 0x20, lSz)
-	b = storeI32(b, capOff)
-	b = append(b, 0x20, lChain, 0x24) // detach: the scanner owns them
-	b = utils.AppendULEB128(b, callListGlobal)
+	b = st32(b, capOff)
 	return append(b, 0x0B)
 }
 
@@ -857,7 +858,7 @@ func buildMatchAdapterBody(reallocIdx, innerIdx int) []byte {
 
 	b = storeDisc(b, lRet, 4, 1) // some
 	b = append(b, 0x20, lRet, 0x20, lR)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
@@ -910,11 +911,11 @@ func buildFindAdapterBody(reallocIdx, innerIdx int) []byte {
 	// start = wrap(r >> 32)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x20, lR, 0x42, 0x20, 0x88, 0xA7) // i64.const 32, i64.shr_u, i32.wrap_i64
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	// end = wrap(r)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x20, lR, 0xA7)
-	b = storeI32(b, 12)
+	b = st32(b, 12)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
@@ -981,10 +982,10 @@ func buildGroupsAdapterBody(reallocIdx, innerIdx, numGroups int) []byte {
 
 	b = storeDisc(b, lRet, 4, 1)
 	b = append(b, 0x20, lRet, 0x20, lElems)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x41)
 	b = utils.AppendSLEB128(b, int32(numGroups))
-	b = storeI32(b, 12)
+	b = st32(b, 12)
 
 	for g := 0; g < numGroups; g++ {
 		slotStart := g * slotPairLen
@@ -993,7 +994,7 @@ func buildGroupsAdapterBody(reallocIdx, innerIdx, numGroups int) []byte {
 
 		// if slots[start] < 0 { elem.disc = none } else { some(start, end) }
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotStart)
+		b = ld32(b, slotStart)
 		b = append(b, 0x41, 0x00)
 		b = append(b, 0x48)       // i32.lt_s
 		b = append(b, 0x04, 0x40) // if
@@ -1002,12 +1003,12 @@ func buildGroupsAdapterBody(reallocIdx, innerIdx, numGroups int) []byte {
 		b = storeDisc(b, lElems, elem, 1)
 		b = append(b, 0x20, lElems)
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotStart)
-		b = storeI32(b, elem+4)
+		b = ld32(b, slotStart)
+		b = st32(b, elem+4)
 		b = append(b, 0x20, lElems)
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotEnd)
-		b = storeI32(b, elem+8)
+		b = ld32(b, slotEnd)
+		b = st32(b, elem+8)
 		b = append(b, 0x0B) // end if
 	}
 
@@ -1147,14 +1148,14 @@ func emitResourceNotes(b []byte, notes resourceNotes, pRep byte, numGroups, real
 	b = append(b, 0x20, pRep, 0x41)
 	b = utils.AppendSLEB128(b, patRepBlockOff(numGroups))
 	b = append(b, 0x6A, 0x22, lBlk)
-	b = loadI32(b, abi.SearchArmedOff)
+	b = ld32(b, abi.SearchArmedOff)
 	b = append(b, 0x04, 0x40) // if armed
 	b = append(b, 0x20, lBlk)
-	b = loadI32(b, abi.SearchNotesOff)
+	b = ld32(b, abi.SearchNotesOff)
 	b = append(b, 0x45, 0x04, 0x40) // if no notes yet
 	b = emitGiveSearchMemory(b, func(b []byte) []byte {
 		b = append(b, 0x20, pRep)
-		return loadI32(b, patRepLen)
+		return ld32(b, patRepLen)
 	}, notes.bytesPerPos, abi.SearchNotesOff, abi.SearchNotesCapOff, reallocIdx,
 		notes.heap, notes.heads, callListGlobal, lBlk, lN, lP, lChain, lSz64, lNeed)
 	return append(b, 0x0B, 0x0B)
@@ -1234,13 +1235,13 @@ func buildPatternScannerCtorBody(reallocIdx, resNewIdx int, callListGlobal uint3
 	b = append(b, 0x0B)
 
 	b = append(b, 0x20, lRep, 0x20, lCopy)
-	b = storeI32(b, patRepInput)
+	b = st32(b, patRepInput)
 	b = append(b, 0x20, lRep, 0x20, pLen)
-	b = storeI32(b, patRepLen)
+	b = st32(b, patRepLen)
 	b = append(b, 0x20, lRep, 0x20, pStart)
-	b = storeI32(b, patRepPos)
+	b = st32(b, patRepPos)
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, patRepDone)
+	b = st32(b, patRepDone)
 	if notes.on() {
 		// A fresh search: its block zeroed (memory.fill).
 		b = append(b, 0x20, lRep, 0x41)
@@ -1274,15 +1275,9 @@ func buildPatternScannerCtorBody(reallocIdx, resNewIdx int, callListGlobal uint3
 // calls the FinalizationRegistry its bindings register, so a scan run to its end
 // without an explicit dispose held its whole input until the request ended.
 func emitPatReleaseFinished(b []byte, pRep byte, freeIdx, numGroups int, notes resourceNotes, lTmp byte) []byte {
+	rep := func(b []byte) []byte { return append(b, 0x20, pRep) }
 	release := func(b []byte, at int) []byte {
-		b = append(b, 0x20, pRep)
-		b = loadI32(b, at)
-		b = append(b, 0x22, lTmp, 0x04, 0x40) // if it is still held
-		b = append(b, 0x20, lTmp, 0x10)
-		b = utils.AppendULEB128(b, uint32(freeIdx))
-		b = append(b, 0x20, pRep, 0x41, 0x00)
-		b = storeI32(b, at)
-		return append(b, 0x0B)
+		return emitReleaseHeld(b, rep, at, freeIdx, uint32(lTmp))
 	}
 	b = release(b, patRepInput)
 	if notes.on() {
@@ -1322,14 +1317,14 @@ func buildPatternScannerDtorBody(freeIdx, numGroups int, notes resourceNotes) []
 	// input, which the host lowered before the constructor ran. Freeing the
 	// input first left it on a free list below the representation.
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepInput)
+	b = ld32(b, patRepInput)
 	b = append(b, 0x21, lIn)
 	if notes.on() {
 		b = append(b, 0x20, pRep)
-		b = loadI32(b, int(patRepBlockOff(numGroups))+abi.SearchNotesOff)
+		b = ld32(b, int(patRepBlockOff(numGroups))+abi.SearchNotesOff)
 		b = append(b, 0x21, lHi)
 		b = append(b, 0x20, pRep)
-		b = loadI32(b, int(patRepBlockOff(numGroups))+abi.SearchBTMemoOff)
+		b = ld32(b, int(patRepBlockOff(numGroups))+abi.SearchBTMemoOff)
 		b = append(b, 0x21, lLo)
 		b = append(b, 0x20, lHi, 0x20, lLo, 0x49, 0x04, 0x40) // hi < lo: swap
 		b = append(b, 0x20, lHi, 0x20, lLo, 0x21, lHi, 0x21, lLo)
@@ -1382,7 +1377,7 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	// sentinels exist to prevent, and a raw WIT consumer has no `done` flag of
 	// its own to catch it.
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepDone)
+	b = ld32(b, patRepDone)
 	b = append(b, 0x22, lState)
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, lState, 0x41, 0x02, 0x4E) // state >= 2 -> an error to repeat
@@ -1403,11 +1398,11 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	}
 	// find(input, len, pos)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepInput)
+	b = ld32(b, patRepInput)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepLen)
+	b = ld32(b, patRepLen)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepPos)
+	b = ld32(b, patRepPos)
 	b = append(b, 0x10)
 	b = utils.AppendULEB128(b, uint32(innerIdx))
 	b = append(b, 0x21, lR)
@@ -1416,7 +1411,7 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	b = append(b, 0x20, lR, 0x42, 0x7E, 0x51)
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, pRep, 0x41, 0x02)
-	b = storeI32(b, patRepDone)
+	b = st32(b, patRepDone)
 	b = emitPatReleaseFinished(b, pRep, freeIdx, 0, notes, lTmp)
 	b = storeDisc(b, lRet, 0, 1)
 	b = storeDisc(b, lRet, 4, 0) // enum index 0: out-of-memory
@@ -1428,7 +1423,7 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	b = append(b, 0x20, lR, 0x42, 0x7F, 0x51)
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, pRep, 0x41, 0x01)
-	b = storeI32(b, patRepDone)
+	b = st32(b, patRepDone)
 	b = emitPatReleaseFinished(b, pRep, freeIdx, 0, notes, lTmp)
 	b = storeDisc(b, lRet, 4, 0) // none
 	b = append(b, 0x20, lRet, 0x0F)
@@ -1443,9 +1438,9 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 
 	b = storeDisc(b, lRet, 4, 1)
 	b = append(b, 0x20, lRet, 0x20, lStart)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x20, lEnd)
-	b = storeI32(b, 12)
+	b = st32(b, 12)
 
 	// pos = end > start ? end : start + 1 — the stub advance rule, so a
 	// zero-length match cannot spin the scan.
@@ -1454,7 +1449,7 @@ func buildPatternFindNextBody(reallocIdx, freeIdx, innerIdx int, notes resourceN
 	b = append(b, 0x20, lStart, 0x41, 0x01, 0x6A)
 	b = append(b, 0x20, lEnd, 0x20, lStart, 0x4B) // end > start (unsigned)
 	b = append(b, 0x1B)                           // select
-	b = storeI32(b, patRepPos)
+	b = st32(b, patRepPos)
 
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
@@ -1506,7 +1501,7 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 
 	// Finished, or an error to re-report — see the find body.
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepDone)
+	b = ld32(b, patRepDone)
 	b = append(b, 0x22, lState)
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, lState, 0x41, 0x02, 0x4E)
@@ -1519,9 +1514,9 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	b = append(b, 0x0B)
 	b = storeDisc(b, lRet, 0, 0)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 
@@ -1536,12 +1531,12 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	}
 	// groups(input, len, slots, pos)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepInput)
+	b = ld32(b, patRepInput)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepLen)
+	b = ld32(b, patRepLen)
 	b = append(b, 0x20, lSlots)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, patRepPos)
+	b = ld32(b, patRepPos)
 	b = append(b, 0x10)
 	b = utils.AppendULEB128(b, uint32(innerIdx))
 	b = append(b, 0x21, lR)
@@ -1549,7 +1544,7 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	b = append(b, 0x20, lR, 0x41, 0x7E, 0x46) // r == -2
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, pRep, 0x41, 0x02)
-	b = storeI32(b, patRepDone)
+	b = st32(b, patRepDone)
 	b = emitPatReleaseFinished(b, pRep, freeIdx, numGroups, notes, lTmp)
 	b = storeDisc(b, lRet, 0, 1)
 	b = storeDisc(b, lRet, 4, 0)
@@ -1561,12 +1556,12 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	b = append(b, 0x20, lR, 0x41, 0x7F, 0x46) // r == -1
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, pRep, 0x41, 0x01)
-	b = storeI32(b, patRepDone)
+	b = st32(b, patRepDone)
 	b = emitPatReleaseFinished(b, pRep, freeIdx, numGroups, notes, lTmp)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 
@@ -1579,10 +1574,10 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	// Slot 0 is the whole match and is always set when the engine reported one;
 	// its extent drives the advance.
 	b = append(b, 0x20, lSlots)
-	b = loadI32(b, 0)
+	b = ld32(b, 0)
 	b = append(b, 0x21, lStart)
 	b = append(b, 0x20, lSlots)
-	b = loadI32(b, 4)
+	b = ld32(b, 4)
 	b = append(b, 0x21, lEnd)
 
 	for g := 0; g < numGroups; g++ {
@@ -1591,7 +1586,7 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 		elem := g * groupElemLen
 
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotStart)
+		b = ld32(b, slotStart)
 		b = append(b, 0x41, 0x00)
 		b = append(b, 0x48) // i32.lt_s -> unset
 		b = append(b, 0x04, 0x40)
@@ -1600,20 +1595,20 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 		b = storeDisc(b, lElems, elem, 1)
 		b = append(b, 0x20, lElems)
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotStart)
-		b = storeI32(b, elem+4)
+		b = ld32(b, slotStart)
+		b = st32(b, elem+4)
 		b = append(b, 0x20, lElems)
 		b = append(b, 0x20, lSlots)
-		b = loadI32(b, slotEnd)
-		b = storeI32(b, elem+8)
+		b = ld32(b, slotEnd)
+		b = st32(b, elem+8)
 		b = append(b, 0x0B)
 	}
 
 	b = append(b, 0x20, lRet, 0x20, lElems)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x41)
 	b = utils.AppendSLEB128(b, int32(numGroups))
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 
 	// The same advance rule find uses.
 	b = append(b, 0x20, pRep)
@@ -1621,7 +1616,7 @@ func buildPatternGroupsNextBody(reallocIdx, freeIdx, innerIdx, numGroups int, no
 	b = append(b, 0x20, lStart, 0x41, 0x01, 0x6A)
 	b = append(b, 0x20, lEnd, 0x20, lStart, 0x4B)
 	b = append(b, 0x1B)
-	b = storeI32(b, patRepPos)
+	b = st32(b, patRepPos)
 
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
@@ -1634,14 +1629,14 @@ func emitResourceBTMemo(b []byte, notes resourceNotes, pRep byte, numGroups, rea
 	b = append(b, 0x20, pRep, 0x41)
 	b = utils.AppendSLEB128(b, patRepBlockOff(numGroups))
 	b = append(b, 0x6A, 0x22, lBlk)
-	b = loadI32(b, abi.SearchBTStateOff)
+	b = ld32(b, abi.SearchBTStateOff)
 	b = append(b, 0x41, abi.SearchBTTripped, 0x46, 0x04, 0x40) // if tripped
 	b = append(b, 0x20, lBlk)
-	b = loadI32(b, abi.SearchBTMemoOff)
+	b = ld32(b, abi.SearchBTMemoOff)
 	b = append(b, 0x45, 0x04, 0x40) // if no memo yet
 	b = emitGiveSearchMemory(b, func(b []byte) []byte {
 		b = append(b, 0x20, pRep)
-		return loadI32(b, patRepLen)
+		return ld32(b, patRepLen)
 	}, notes.btMemoBytes, abi.SearchBTMemoOff, abi.SearchBTMemoCapOff, reallocIdx,
 		notes.heap, notes.heads, callListGlobal, lBlk, lN, lP, lChain, lSz64, lNeed)
 	return append(b, 0x0B, 0x0B)

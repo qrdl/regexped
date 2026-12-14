@@ -147,18 +147,14 @@ func jsNotesHelper(ts bool) string {
     // iterator asks up front (pre): the module uses them from the call after
     // the one that arms, which may be the next find inside the same call.
     if ((!pre && _u32(blk + %[3]d) === 0) || _u32(blk + %[4]d) !== 0) return null;
-    const n = (len + 1) * nb, at = _align(_bump);
+    const n = (len + 1) * nb;
+    let at = 0;
     try {
-        _grow(at + n);
+        at = _region(n, owner).at;
     } catch (e) {
         if (e instanceof RangeError) return new Error("regexped: " + name + ": no memory for this search's notes — the match result is unknown, not negative (see docs/wasm.md)");
         throw e;
     }
-    _bump = at + n;
-    // A region of the iterator's own, freed with it (_close): left unrecorded,
-    // another iterator finishing first set _bump back below it, and the next
-    // one opened wrote its input over these.
-    _regs.push({ at, top: _bump, free: false, owner });
     _mem.fill(0, at, at + n);
     const dw = new DataView(%[2]s);
     dw.setUint32(blk + %[4]d, at, true);
@@ -183,18 +179,14 @@ func jsBTMemoHelper(ts bool) string {
     // fallback then keeps for the rest of the search, so a (state, position)
     // one call ruled out stays ruled out in the next.
     if (_u32(blk + %[3]d) !== %[6]d || _u32(blk + %[4]d) !== 0) return null;
-    const n = (len + 1) * nb, at = _align(_bump);
+    const n = (len + 1) * nb;
+    let at = 0;
     try {
-        _grow(at + n);
+        at = _region(n, owner).at;
     } catch (e) {
         if (e instanceof RangeError) return new Error("regexped: " + name + ": no memory for this search's memo — the match result is unknown, not negative (see docs/wasm.md)");
         throw e;
     }
-    _bump = at + n;
-    // A region of the iterator's own, freed with it (_close): left unrecorded,
-    // another iterator finishing first set _bump back below it, and the next
-    // one opened wrote its input over these.
-    _regs.push({ at, top: _bump, free: false, owner });
     _mem.fill(0, at, at + n);
     const dw = new DataView(%[2]s);
     dw.setUint32(blk + %[4]d, at, true);
@@ -902,16 +894,14 @@ func jsSetWithBlocks(section, find string, blocks []compile.SearchSize, ts bool)
 	setup := fmt.Sprintf(`    // The split members' search blocks (docs/wasm.md, "The search block"),
     // one per member and per iterator, named by a second descriptor that
     // carries them: the module reads the ordinary one's four fields from it.
-    const _sd = _align(_bump), _sdEnd = _sd + %[1]d;
+    let _sd = 0;
     try {
-        _grow(_sdEnd);
+        _sd = _region(%[1]d, _inBase).at; // freed with the iterator (_close)
     } catch (e) {
         if (e instanceof RangeError) throw new Error("regexped: %[2]s: no memory for this scan's search blocks");
         throw e;
     }
-    _bump = _sdEnd;
-    _regs.push({ at: _sd, top: _bump, free: false, owner: _inBase }); // freed with the iterator (_close)
-    _mem.fill(0, _sd, _sdEnd);
+    _mem.fill(0, _sd, _sd + %[1]d);
     {
         // The ordinary descriptor's four fields, then this one's magic and
         // blocks over them: written by index, read by none.

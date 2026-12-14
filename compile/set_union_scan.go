@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/binary"
+	"slices"
 
 	"github.com/qrdl/regexped/internal/utils"
 )
@@ -114,9 +115,44 @@ type unionScanDFA struct {
 	// a neutral module is unaffected.
 	skipStates []unionSkipInfo
 
+	// localIDs, when non-nil, makes this a LOCAL automaton: its masks number
+	// the members 0..n-1 (bit k = localIDs[k], the global id), not by global
+	// id. Built only for a set whose global ids reach past maxUnionScanIDs
+	// while it has no more than 64 distinct ids — refused before, so no other
+	// set's module changes. Its bodies translate where they REPORT: scan_any
+	// loads the global id from the i32 table at globalIDOff, scan_all (always
+	// the memory `_all` ABI: its id space is over 64) sets each id's bit in
+	// the caller's bitmap. Every mask a body takes is in local bits
+	// (bodyMask). The find preflights never read one.
+	localIDs    []int
+	globalIDOff int32
+
 	dataBytes []byte
 	dataSegs  int
 	tableEnd  int32
+}
+
+// isLocal reports whether u numbers its members locally (localIDs).
+func (u *unionScanDFA) isLocal() bool { return u != nil && u.localIDs != nil }
+
+// bodyMask is the fullMask emitUnionScanBody takes for u: global unchanged
+// for an automaton numbering by global id; for a local one, the local bits of
+// the global ids universe names.
+func (u *unionScanDFA) bodyMask(global uint64, universe []int) uint64 {
+	if !u.isLocal() {
+		return global
+	}
+	in := make(map[int]bool, len(universe))
+	for _, id := range universe {
+		in[id] = true
+	}
+	var m uint64
+	for k, gid := range u.localIDs {
+		if in[gid] {
+			m |= 1 << uint(k)
+		}
+	}
+	return m
 }
 
 // unionSkipInfo is one state whose self-loop is wide enough, and whose exit
@@ -314,7 +350,9 @@ const unionTableBudget = 32 * 1024
 //     (prevWasWord / prevWasNewline) that the per-position path threads
 //     through midAcceptNW/W/NL. A context-free one-pass loop would silently
 //     get those patterns wrong, so such sets are excluded outright.
-//   - Ids at or above maxUnionScanIDs, which bounds the per-state accept row.
+//   - Ids at or above maxUnionScanIDs, which bounds the per-state accept row —
+//     unless the set has at most 64 members, which then get LOCAL ids
+//     (unionScanDFA.localIDs).
 //   - A pattern that cannot be re-parsed is skipped everywhere else too, and
 //     a union missing a pattern would under-report.
 //
@@ -342,6 +380,20 @@ func buildUnionScanDFA(spec SetSpec, tableBase int32, wantAcceptRows bool) *unio
 		}
 	}
 	idSpace := maxID + 1
+	// LOCAL ids for a set whose global ids are past the ceiling but which has
+	// no more than 64 of them (see unionScanDFA.localIDs): local index k is
+	// the k-th smallest distinct global id.
+	var localIDs []int
+	localOf := map[int]int{}
+	if idSpace > maxUnionScanIDs && len(spec.Patterns) <= wideBitmapThreshold {
+		localIDs = slices.Clone(spec.PatternIDs)
+		slices.Sort(localIDs)
+		localIDs = slices.Compact(localIDs)
+		for k, id := range localIDs {
+			localOf[id] = k
+		}
+		idSpace = len(localIDs)
+	}
 	if idSpace > maxUnionScanIDs || len(spec.Patterns) > maxUnionScanIDs {
 		return nil
 	}
@@ -422,11 +474,19 @@ func buildUnionScanDFA(spec SetSpec, tableBase int32, wantAcceptRows bool) *unio
 	u := &unionScanDFA{
 		numStates: mt.numStates, startState: mt.startState, midStartState: mt.midStartState,
 		maskWords: 1, midReprOff: -1, eofReprOff: -1, midWordsOff: -1, eofWordsOff: -1,
+		localIDs: localIDs, globalIDOff: -1,
+	}
+	// bitOf is the bit a pattern id takes in this automaton's masks.
+	bitOf := func(id int) int {
+		if localIDs != nil {
+			return localOf[id]
+		}
+		return id
 	}
 	if !wide {
 		for _, id := range spec.PatternIDs {
-			if id >= 0 && id < 64 {
-				u.idMask |= uint64(1) << uint(id)
+			if k := bitOf(id); k >= 0 && k < 64 {
+				u.idMask |= uint64(1) << uint(k)
 			}
 		}
 	}
@@ -547,12 +607,13 @@ func buildUnionScanDFA(spec SetSpec, tableBase int32, wantAcceptRows bool) *unio
 	}
 
 	// Remap each pattern's bit position to its GLOBAL id, so the accumulated
-	// mask is directly the set's answer and needs no translation at runtime.
+	// mask is directly the set's answer and needs no translation at runtime
+	// (a local automaton: to its local id, translated where a body reports).
 	remap := func(bits uint64) uint64 {
 		var out uint64
 		for k := 0; k < len(spec.Patterns) && k < 64; k++ {
 			if bits&(1<<uint(k)) != 0 {
-				out |= 1 << uint(spec.PatternIDs[k])
+				out |= 1 << uint(bitOf(spec.PatternIDs[k]))
 			}
 		}
 		return out
@@ -589,6 +650,17 @@ func buildUnionScanDFA(spec SetSpec, tableBase int32, wantAcceptRows bool) *unio
 		u.dataBytes = append(u.dataBytes, appendDataSegment(nil, u.acceptOff, accept)...)
 		u.dataBytes = append(u.dataBytes, appendDataSegment(nil, u.eofOff, eof)...)
 		u.dataSegs += 2
+		if localIDs != nil {
+			// local id → global id, i32 each; u.tableEnd is 8-aligned here.
+			g := make([]byte, 4*len(localIDs))
+			for k, id := range localIDs {
+				binary.LittleEndian.PutUint32(g[4*k:], uint32(id)) //nolint:gosec // an id
+			}
+			u.globalIDOff = u.tableEnd
+			u.tableEnd += int32(len(g)) //nolint:gosec // at most 64 entries
+			u.dataBytes = append(u.dataBytes, appendDataSegment(nil, u.globalIDOff, g)...)
+			u.dataSegs++
+		}
 		return u
 	}
 
@@ -790,7 +862,11 @@ func emitUnionScanBody(u *unionScanDFA, mode setCapKind, fullMask uint64, tableM
 		pInPtr = 0
 		pInLen = 1
 		pFrom  = 2
+		pOut   = 3 // a LOCAL automaton's scan_all only: the caller's bitmap
 	)
+	// A local automaton's scan_all takes the memory `_all` ABI (see
+	// unionScanDFA.localIDs): out_ptr, a count of the bits it set.
+	memAll := u.isLocal() && mode == capScanAll
 	// lPos is an absolute INPUT POINTER (pInPtr + position) and lEnd is
 	// pInPtr + len, so the per-byte load needs no address arithmetic at all —
 	// see emitUnionTransition. Nothing here reports a position, which is what
@@ -801,7 +877,11 @@ func emitUnionScanBody(u *unionScanDFA, mode setCapKind, fullMask uint64, tableM
 	// so the two cannot disagree. This body grew a conditional local group
 	// with the LNM self-loop skip, which is exactly the shape that made
 	// hand-numbering fail twice before.
-	a := newLocalAlloc(3)
+	nParams := uint32(3)
+	if memAll {
+		nParams = 4
+	}
+	a := newLocalAlloc(nParams)
 	lPos := a.I32()
 	lState := a.I32()
 	lEnd := a.I32()
@@ -813,6 +893,12 @@ func emitUnionScanBody(u *unionScanDFA, mode setCapKind, fullMask uint64, tableM
 	if skip {
 		lSkipMask, lArmed, lStale = a.I32(), a.I32(), a.I32()
 		lChunk = a.V128()
+	}
+	// The local scan_all's scatter: the count, a bit's byte address, its old
+	// byte.
+	var lCount, lAddr, lOld byte
+	if memAll {
+		lCount, lAddr, lOld = a.I32(), a.I32(), a.I32()
 	}
 	// Does this walk need its answer restricted to fullMask's universe? Only
 	// if it can set a bit fullMask does not name — i.e. only if the packer
@@ -846,9 +932,11 @@ func emitUnionScanBody(u *unionScanDFA, mode setCapKind, fullMask uint64, tableM
 	// reported every nullable and every `\z`-anchored pattern. `from == len`
 	// is a REAL position and must still be evaluated, hence gt_u and not ge_u.
 	b = append(b, 0x20, pFrom, 0x20, pInLen, 0x4B, 0x04, 0x40) // if from > len (u)
-	switch mode {
-	case capScanAny:
+	switch {
+	case mode == capScanAny:
 		b = append(b, 0x41, 0x7F) // i32.const -1
+	case memAll:
+		b = append(b, 0x41, 0x00) // count 0
 	default:
 		b = append(b, 0x42, 0x00) // i64.const 0
 	}
@@ -1015,16 +1103,45 @@ func emitUnionScanBody(u *unionScanDFA, mode setCapKind, fullMask uint64, tableM
 		b = append(b, 0x83, 0x21, lAcc) // acc &= fullMask
 	}
 
-	switch mode {
-	case capScanAny:
+	switch {
+	case mode == capScanAny:
 		// Lowest set bit's index IS a global pattern id: buildUnionScanDFA
 		// remaps every accept mask through spec.PatternIDs, so no translation
-		// is needed here. -1 when the accumulator is empty.
+		// is needed here — but for a LOCAL automaton, whose bit is the
+		// member's local id: its global id is loaded from the table. -1 when
+		// the accumulator is empty.
 		b = append(b, 0x20, lAcc, 0x42, 0x00, 0x51, 0x04, 0x7F) // if acc == 0 (result i32)
 		b = append(b, 0x41, 0x7F)                               // -1
 		b = append(b, 0x05)                                     // else
 		b = append(b, 0x20, lAcc, 0x7A, 0xA7)                   // i64.ctz; i32.wrap_i64
-		b = append(b, 0x0B)                                     // end if
+		if u.isLocal() {
+			b = append(b, 0x41, 0x02, 0x74)                              // * 4
+			b = appendTableLoad32(b, tableMemIdx, uint32(u.globalIDOff)) //nolint:gosec // a table offset
+		}
+		b = append(b, 0x0B) // end if
+	case memAll:
+		// Each local bit's global id, its bit set in the caller's bitmap (in
+		// memory 0), counting the bits that were 0 — the wide body's count.
+		b = append(b, 0x02, 0x40, 0x03, 0x40)       // block $out; loop $bit
+		b = append(b, 0x20, lAcc, 0x50, 0x0D, 0x01) // acc == 0 → br $out
+		// gid = globalIDs[ctz(acc)]; addr = out + gid>>3
+		b = append(b, 0x20, lAcc, 0x7A, 0xA7, 0x41, 0x02, 0x74)
+		b = appendTableLoad32(b, tableMemIdx, uint32(u.globalIDOff))   //nolint:gosec // a table offset
+		b = append(b, 0x22, lOld)                                      // tee (gid, for now)
+		b = append(b, 0x41, 0x03, 0x76, 0x20, pOut, 0x6A, 0x21, lAddr) // shr_u; + out
+		// bit = 1 << (gid & 7), kept in lOld
+		b = append(b, 0x41, 0x01, 0x20, lOld, 0x41, 0x07, 0x71, 0x74, 0x21, lOld)
+		// count += (byte & bit) == 0
+		b = append(b, 0x20, lCount)
+		b = append(b, 0x20, lAddr, 0x2D, 0x00, 0x00, 0x20, lOld, 0x71, 0x45) // load8_u & bit; eqz
+		b = append(b, 0x6A, 0x21, lCount)
+		// byte |= bit
+		b = append(b, 0x20, lAddr, 0x20, lAddr, 0x2D, 0x00, 0x00, 0x20, lOld, 0x72)
+		b = append(b, 0x3A, 0x00, 0x00) // i32.store8, memory 0
+		// acc &= acc - 1
+		b = append(b, 0x20, lAcc, 0x20, lAcc, 0x42, 0x01, 0x7D, 0x83, 0x21, lAcc)
+		b = append(b, 0x0C, 0x00, 0x0B, 0x0B) // br $bit; end loop; end block
+		b = append(b, 0x20, lCount)
 	default:
 		b = append(b, 0x20, lAcc)
 	}
@@ -1632,13 +1749,14 @@ func unionScanDiagOf(u *unionScanDFA, spec SetSpec, phase2 bool) *UnionScanDiag 
 			}
 		}
 		d.Refused = "construction"
-		if maxID+1 > maxUnionScanIDs || len(spec.Patterns) > maxUnionScanIDs {
-			d.Refused = "id_space"
+		if (maxID+1 > maxUnionScanIDs && len(spec.Patterns) > wideBitmapThreshold) || len(spec.Patterns) > maxUnionScanIDs {
+			d.Refused = "id_space" // local ids serve up to 64 members (unionScanDFA.localIDs)
 		}
 		return d
 	}
 	d.Used = true
 	d.Wide = u.isWide()
+	d.LocalIDs = u.isLocal()
 	d.States = u.numStates
 	d.MaskWords = u.maskWords
 	return d
@@ -1732,7 +1850,9 @@ func (cs *compiledSet) usesUnionScan(kind setCapKind) bool {
 		if cs.unionScan.isWide() {
 			return cs.wideAll() && cs.unionScan.midWordsOff >= 0
 		}
-		return !cs.wideAll()
+		// A LOCAL narrow automaton's scan_all body takes the memory form
+		// (unionScanDFA.localIDs); every other narrow one the accumulator.
+		return cs.wideAll() == cs.unionScan.isLocal()
 	}
 	return false
 }
@@ -1980,6 +2100,11 @@ func (cs *compiledSet) usesGatedFindPreflight() bool {
 	if cs.unionScan == nil && !cs.usesAbsencePrefilter() {
 		return false
 	}
+	// A LOCAL automaton's masks are not in global ids, which the alive walk
+	// reads them as (gatedPreflightShape refuses such an id space anyway).
+	if cs.unionScan.isLocal() {
+		return false
+	}
 	// A WIDE automaton emits no acceptOff/eofOff u64 pair, so
 	// what it must have instead is the per-state accept ROWS the wide alive walk
 	// reads. Requiring them by their offsets rather than
@@ -2070,8 +2195,8 @@ func (cs *compiledSet) gatedPreflightShape() bool {
 // set: without it the preflight is that reverted Candidate A — a pass that costs
 // the whole input and retires nothing.
 func (cs *compiledSet) usesOverlappingFindPreflight() bool {
-	if cs.unionScan.isWide() {
-		return false // same reason as usesGatedFindPreflight; see there
+	if cs.unionScan.isWide() || cs.unionScan.isLocal() {
+		return false // same reasons as usesGatedFindPreflight; see there
 	}
 	return cs.overlapPreflightShape() &&
 		(cs.unionScan != nil || cs.usesAbsencePrefilter())
@@ -2313,7 +2438,7 @@ func (cs *compiledSet) usesTwoPhaseScan(kind setCapKind) bool {
 		if cs.phase2Union.isWide() {
 			return cs.wideAll() && cs.phase2Union.midWordsOff >= 0
 		}
-		return !cs.wideAll()
+		return cs.wideAll() == cs.phase2Union.isLocal() // see usesUnionScan
 	}
 	return false
 }
@@ -2366,6 +2491,26 @@ func (cs *compiledSet) phase2Mask() uint64 {
 		}
 	}
 	return m
+}
+
+// allIDs is every id the set's buckets answer for: fullIDMask's universe.
+func (cs *compiledSet) allIDs() []int {
+	var out []int
+	for _, ids := range cs.patternIDs {
+		out = append(out, ids...)
+	}
+	return out
+}
+
+// phase2IDs is phase2Mask's universe: the fallback buckets' ids.
+func (cs *compiledSet) phase2IDs() []int {
+	var out []int
+	for bi, bkt := range cs.buckets {
+		if bkt.isFallback {
+			out = append(out, cs.patternIDs[bi]...)
+		}
+	}
+	return out
 }
 
 // emitTwoPhaseScanBody emits the exported capability as a wrapper over the two

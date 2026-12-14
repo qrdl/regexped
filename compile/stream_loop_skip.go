@@ -592,6 +592,7 @@ func (x *sfNext) loopSkip(l *loopSkip, sk skipLocals) {
 		w.i32(1)
 		w.op(0x74)
 		w.tLoad16(x.memIdx, l.tabOff)
+		x.rowScale()
 		w.set(x.kSt)
 	}
 	w.get(x.kP)

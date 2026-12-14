@@ -1384,7 +1384,7 @@ func btTailCallBodySearch(nParams int, search *btSearch) (body []byte, callOffs 
 	b = append(b, 0x04, 0x40) // if blk
 	b = search.blk(b)
 	b = append(b, 0x41, abi.SearchBTTripped)
-	b = search.store32(b, btSearchState)
+	b = st32(b, btSearchState)
 	b = emitBumpEpoch(b, search.epochP1)
 	b = append(b, 0x0B)
 	b = emitBTFallbackCall(b, nParams, &callOffs)

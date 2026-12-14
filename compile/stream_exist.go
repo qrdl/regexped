@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/binary"
+	"fmt"
 	"regexp/syntax"
 	"slices"
 )
@@ -49,6 +50,7 @@ func (s *exState) key() string {
 // existAuto is one member's existence automaton.
 type existAuto struct {
 	prog    *syntax.Prog
+	unicode bool
 	uE      bool
 	classOf [256]uint8
 	reps    []int
@@ -66,12 +68,10 @@ func (e *existAuto) at(state, c int) int { return state*len(e.reps) + int(e.clas
 func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	prog := rp.prog
 	dom := newDomProg(prog)
-	e := &existAuto{prog: prog}
+	e := &existAuto{prog: prog, unicode: rp.unicode()}
 	startID := dom.intern([]uint32{uint32(prog.Start)})
 	e.uE = rp.unicode() && dom.closure(startID, skOther, skOther).match
-	var tmp streamAuto
-	streamByteClasses(&tmp, []*syntax.Prog{prog}, e.uE)
-	e.classOf, e.reps = tmp.classOf, tmp.reps
+	e.classOf, e.reps = progByteClasses(prog, e.uE)
 
 	idx := map[string]int32{}
 	add := func(s *exState) (int32, error) {
@@ -91,40 +91,7 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	if e.start, err = add(&exState{ctx: skBound}); err != nil {
 		return nil, err
 	}
-	seen := make([]uint32, len(prog.Inst))
-	gen := uint32(0)
-	closure := func(list []uint32, ctx, next int8) (cons []uint32, hit bool) {
-		flag := syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next))
-		gen++
-		var visit func(pc uint32)
-		visit = func(pc uint32) {
-			if seen[pc] == gen || hit {
-				return
-			}
-			seen[pc] = gen
-			in := &prog.Inst[pc]
-			switch in.Op {
-			case syntax.InstAlt, syntax.InstAltMatch:
-				visit(in.Out)
-				visit(in.Arg)
-			case syntax.InstNop, syntax.InstCapture:
-				visit(in.Out)
-			case syntax.InstEmptyWidth:
-				if syntax.EmptyOp(in.Arg)&^flag == 0 {
-					visit(in.Out)
-				}
-			case syntax.InstMatch:
-				hit = true
-			case syntax.InstFail:
-			default:
-				cons = append(cons, pc)
-			}
-		}
-		for _, pc := range list {
-			visit(pc)
-		}
-		return cons, hit
-	}
+	walk := newProgWalk(prog)
 	step := func(s *exState, c int) (next *exState, found bool) {
 		kind := streamKind(c)
 		startPos, pendingPos := true, false
@@ -156,7 +123,7 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 				list = append(slices.Clone(s.pcs), uint32(prog.Start))
 			}
 		}
-		cons, hit := closure(list, s.ctx, kind)
+		cons, hit := walk.consuming(list, syntax.EmptyOpContext(streamKindRune(s.ctx), streamKindRune(kind)))
 		if hit {
 			return nil, true
 		}
@@ -212,33 +179,18 @@ func buildExistAuto(rp resolvedProg, limit int) (*existAuto, error) {
 	}
 	// dead: no found reachable.
 	n, nc := len(e.states), len(e.reps)
-	live := make([]bool, n)
+	live := slices.Clone(e.eof)
 	rev := make([][]int32, n)
-	var q []int32
 	for i := 0; i < n; i++ {
-		f := e.eof[i]
 		for cl := 0; cl < nc; cl++ {
 			if e.found[i*nc+cl] {
-				f = true
+				live[i] = true
 			} else {
 				rev[e.trans[i*nc+cl]] = append(rev[e.trans[i*nc+cl]], int32(i))
 			}
 		}
-		if f {
-			live[i] = true
-			q = append(q, int32(i))
-		}
 	}
-	for len(q) > 0 {
-		u := q[len(q)-1]
-		q = q[:len(q)-1]
-		for _, v := range rev[u] {
-			if !live[v] {
-				live[v] = true
-				q = append(q, v)
-			}
-		}
-	}
+	spread(rev, live)
 	e.dead = make([]bool, n)
 	for i := range live {
 		e.dead[i] = !live[i]
@@ -350,4 +302,86 @@ func buildExistProduct(autos []*existAuto, members []int, limit int) *existProdu
 		p.done[si] = done
 	}
 	return p
+}
+
+// minimizeExistProduct merges p's indistinguishable states: the same members
+// found on each class and at the end, the same doneness, the same idleness
+// (existIdleKey: the idle skip's groups are read from the tuples, so an idle
+// state merges only with states idle alike), transitions into the same
+// blocks. A merged state keeps its first state's tuple.
+func minimizeExistProduct(p *existProduct) *existProduct {
+	n, nc := len(p.tuples), len(p.reps)
+	idle := existIdleKinds(p.autos)
+	label := stateLabels(n, func(s int) string {
+		return fmt.Sprint(p.done[s], p.eof[s], existIdleKey(p, idle, s), p.found[s*nc:(s+1)*nc])
+	})
+	to, num := hopcroftClasses(n, nc, p.trans, label)
+	if num == n {
+		return p
+	}
+	q := *p
+	q.tuples, q.trans, q.found = make([][]int32, num), make([]int32, num*nc), make([][]int32, num*nc)
+	q.eof, q.done = make([][]int32, num), make([]bool, num)
+	q.start = to[p.start]
+	for s := n - 1; s >= 0; s-- { // the first state of a block written last
+		k := int(to[s])
+		q.tuples[k], q.eof[k], q.done[k] = p.tuples[s], p.eof[s], p.done[s]
+		for c := range nc {
+			q.trans[k*nc+c] = to[p.trans[s*nc+c]]
+			q.found[k*nc+c] = p.found[s*nc+c]
+		}
+	}
+	return &q
+}
+
+// existIdleKinds: per member, its idle states — no thread, not dead — and
+// the kind of byte before each.
+func existIdleKinds(autos []*existAuto) []map[int32]int8 {
+	kinds := make([]map[int32]int8, len(autos))
+	for i, a := range autos {
+		kinds[i] = map[int32]int8{}
+		for si, st := range a.states {
+			if len(st.pcs) == 0 && !st.pend && st.u8 == u8None && !a.dead[si] {
+				kinds[i][int32(si)] = st.ctx //nolint:gosec // under 2^16
+			}
+		}
+	}
+	return kinds
+}
+
+// existIdleKey is product state si's idle group and kind — every member not
+// found or dead at an idle state, all of one kind of byte before; the group
+// is which members are sinks — or "" when si is not idle.
+func existIdleKey(p *existProduct, kinds []map[int32]int8, si int) string {
+	if p.done[si] {
+		return ""
+	}
+	v := p.tuples[si]
+	k := int8(-1)
+	mask := make([]byte, len(v))
+	for i, x := range v {
+		if x == existSink {
+			mask[i] = 1
+			continue
+		}
+		mk, ok := kinds[i][x]
+		if !ok || (k >= 0 && mk != k) {
+			return ""
+		}
+		k = mk
+	}
+	if k < 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d %v", k, mask)
+}
+
+// innerLiteral is the member's inner literal (stream_innerlit.go), nil for
+// none or where its empty match can sit inside a character (uE): a scan
+// would resume inside one.
+func (e *existAuto) innerLiteral() *innerLit {
+	if e.uE || len(streamPrefix(e.prog)) >= 2 {
+		return nil
+	}
+	return streamInnerLiteral(e.prog, e.unicode)
 }

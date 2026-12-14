@@ -189,6 +189,28 @@ func TestExpandReferencesClosesOpenQuote(t *testing.T) {
 	}
 }
 
+// EndsInQuote reads the text by Go's rules: a quote closed, an escaped `\Q`,
+// and `\Q` inside a class do not leave one open.
+func TestEndsInQuote(t *testing.T) {
+	for s, want := range map[string]bool{
+		``:            false,
+		`ab`:          false,
+		`a\Qb`:        true,
+		`a\Q`:         true,
+		`\Qa\Eb`:      false,
+		`\Qa\Eb\Qc`:   true,
+		`\\Qa`:        false,
+		`[\Q]a`:       false,
+		`[a]\Qb`:      true,
+		`a\`:          false,
+		`\Qa)\E(?:x)`: false,
+	} {
+		if got := EndsInQuote(s); got != want {
+			t.Errorf("EndsInQuote(%q) = %v", s, got)
+		}
+	}
+}
+
 // Code that builds a config itself expands it with ExpandReferences.
 func TestExpandReferencesInCode(t *testing.T) {
 	cfg := BuildConfig{Patterns: []PatternEntry{

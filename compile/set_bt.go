@@ -43,7 +43,7 @@ import (
 // A pattern Backtracking cannot take either — its NFA exceeds
 // max_bt_instructions, or its suffix AST does not compile — fits no engine,
 // and the set does not compile (admitFallback). `.{0,870}` in Unicode mode
-// reached it before a member's DFA was built under max_dfa_states: 7,832
+// reached it before a member's DFA was built under max_dfa_states: 6,961
 // states over a fixed 2,048, then 21,752 instructions over 20,000.
 
 // admitBTFallback tries to build a Backtracking driver for a pattern no DFA
@@ -759,19 +759,19 @@ func (cs *compiledSet) emitBTBlocksPrologue(kind setCapKind) []byte {
 	var b []byte
 	if kind != capFind && kind != capFindBatch {
 		b = append(b, 0x41, 0x00)
-		return appendGlobalSet(b, cs.btBlocksG)
+		return gset(b, cs.btBlocksG)
 	}
 	b = cs.emitScratchBlocks(b, 3)
-	b = appendGlobalSet(b, cs.btBlocksG)
+	b = gset(b, cs.btBlocksG)
 	if off := cs.btBlocksBase() * abi.SearchBlockBytes; off > 0 {
 		// Past the blocks before the members', or 0 with none.
-		b = appendGlobalGet(b, cs.btBlocksG)
+		b = gget(b, cs.btBlocksG)
 		b = append(b, 0x41)
 		b = utils.AppendSLEB128(b, int32(off)) //nolint:gosec // a small offset
 		b = append(b, 0x6A, 0x41, 0x00)
-		b = appendGlobalGet(b, cs.btBlocksG)
+		b = gget(b, cs.btBlocksG)
 		b = append(b, 0x1B) // select
-		b = appendGlobalSet(b, cs.btBlocksG)
+		b = gset(b, cs.btBlocksG)
 	}
 	return b
 }

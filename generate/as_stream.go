@@ -26,30 +26,31 @@ import (
 
 // asStreamShared is the constants every AS stream shares.
 func asStreamShared() string {
-	return fmt.Sprintf(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
+	return streamErrorText("{COMPLETE}", fmt.Sprint(abi.StreamComplete)).Replace(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
  *  stream's match — id — a set's — or end — a match_func's), STEP_NEED_INPUT
  *  (keep: a find stream's keep count), STEP_DONE, or a negative error code. */
 export const STEP_DONE: i32 = 0;
 export const STEP_MATCH: i32 = 1;
 export const STEP_NEED_INPUT: i32 = 2;
 /** push: the stream is finished, nothing taken — NOT an error. */
-export const PUSH_COMPLETE: i32 = -1;
-export const RX_ERR_STREAM_FINISHED: i32 = %d;
-export const RX_ERR_BELOW_FLOOR: i32 = %d;
-export const RX_ERR_POSITION_OVERFLOW: i32 = %d;
-export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = %d;
-export const RX_ERR_REBASE_NOT_NOW: i32 = %d;
-export const RX_ERR_ATTEMPT_TOO_OLD: i32 = %d;
+export const PUSH_COMPLETE: i32 = {COMPLETE};
+export const RX_ERR_STREAM_FINISHED: i32 = {CODE:StreamFinished};
+export const RX_ERR_BELOW_FLOOR: i32 = {CODE:BelowFloor};
+export const RX_ERR_POSITION_OVERFLOW: i32 = {CODE:PositionOverflow};
+export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = {CODE:UnboundedBufferCap};
+export const RX_ERR_REBASE_NOT_NOW: i32 = {CODE:RebaseNotNow};
+export const RX_ERR_ATTEMPT_TOO_OLD: i32 = {CODE:AttemptTooOld};
 
-`, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow, abi.StreamUnboundedBufferCap,
-		abi.StreamRebaseNotNow, abi.StreamAttemptTooOld)
+`)
 }
 
-func asStreamCount(mc *memCount) (field, take, give string) {
+// asStreamCount is a stream's field for the bytes it holds on the max_memory
+// count and its close()'s lines giving them back.
+func asStreamCount(mc *memCount) (field, give string) {
 	if mc == nil {
-		return "", "true", ""
+		return "", ""
 	}
-	return "  private held: u64 = 0;\n", "_rxMemTake(<u64>%s) && ((this.held += <u64>%s) > 0)", "    _rxMemGive(this.held);\n    this.held = 0;\n"
+	return "  private held: u64 = 0;\n", "    _rxMemGive(this.held);\n    this.held = 0;\n"
 }
 
 // genASStream is a streaming export's stream.
@@ -96,7 +97,7 @@ func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set boo
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprint(min(sz.MaxInputBuffer.Bytes(), 0x7FFFFFFF))
 	}
-	field, _, give := asStreamCount(mc)
+	field, give := asStreamCount(mc)
 	a := (sz.StateBytes + 7) &^ 7
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{BB}", fmt.Sprint(sz.ResultsPerCall*entry*4), "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
@@ -272,7 +273,7 @@ export function {F}(): {T} | null {
 }
 
 func genASOneShotStream(im, field, f string, sz *compile.StreamSize, mc *memCount) string {
-	heldField, _, give := asStreamCount(mc)
+	heldField, give := asStreamCount(mc)
 	a := (sz.StateBytes + 7) &^ 7
 	keep := `    if (n > 0) {
       const words = <usize>{OUT} / 4;
@@ -311,11 +312,25 @@ func genASOneShotStream(im, field, f string, sz *compile.StreamSize, mc *memCoun
 		get = "  /** After STEP_MATCH: the match's end. Valid until the next step(). */\n  get end(): u32 { return <u32>this.sV; }\n"
 		what = "end"
 	}
+	tpl := strings.Replace(asOneShotTemplate, "{KEEP}", keep, 1)
+	if sz.Prefix {
+		tpl = prefixEdit(true, tpl,
+			"/** A stream of {F} ({FIELD}): push chunks, finish, step until STEP_DONE.",
+			"/** A stream of {F} ({FIELD}, match_prefix): push chunks, finish, step until\n *  STEP_DONE; the answer from the push that decides it, or from finish.",
+			"  private sV: i32 = 0;\n", "  private sV: i32 = 0;\n  private keepV: u32 = 0;\n",
+			"    if (st < 0) return st;\n    return chunk.byteLength;", "    if (st < 0) return st;\n    this.keepV = load<u32>(this.out);\n    return chunk.byteLength;",
+			"{GET}\n", "{GET}  /** After STEP_NEED_INPUT: the keep count, the last bytes pushed the answer\n   *  may end in — rebase's floor (rebase under it fails, changing nothing). */\n  get keep(): u32 { return this.keepV; }\n")
+	}
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{OUT}", fmt.Sprint(sz.OutBytes), "{HELD}", heldField, "{GIVE}", give, "{COUNTM}", asCountMethods(mc),
 		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.OutBytes)), "{COMPLETE}", fmt.Sprint(abi.StreamComplete),
 		"{REBASE}", rebase, "{EXT}", ext, "{GET}", get, "{WHAT}", what, "{FIELD}", field)
-	return r.Replace(strings.Replace(`@external("{IM}", "{F}_open")
+	return r.Replace(tpl)
+}
+
+// asOneShotTemplate is genASOneShotStream's source; {KEEP} is how answers
+// are kept.
+const asOneShotTemplate = `@external("{IM}", "{F}_open")
 declare function ffi_{F}_open(a: usize, aSize: i32): i32;
 @external("{IM}", "{F}_push")
 declare function ffi_{F}_push(a: usize, p: usize, len: usize, out: usize): i64;
@@ -390,8 +405,7 @@ export function {F}(): {T} | null {
   return s.open() == 0 ? s : null;
 }
 
-`, "{KEEP}", keep, 1))
-}
+`
 
 // asStreams is every streaming export of cfg, the shared part first; "" for
 // a config that does not stream.

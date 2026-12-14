@@ -556,8 +556,7 @@ func newTDFA(mp resolvedProg, limit int) (*tdfaTable, bool) {
 	filterTerminalPCs := func(pcs []uint32) []uint32 {
 		out := pcs[:0:len(pcs)]
 		for _, pc := range pcs {
-			switch prog.Inst[pc].Op {
-			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL, syntax.InstMatch:
+			if in := &prog.Inst[pc]; isConsuming(in) || in.Op == syntax.InstMatch {
 				out = append(out, pc)
 			}
 		}
@@ -1017,10 +1016,7 @@ func newTDFA(mp resolvedProg, limit int) (*tdfaTable, bool) {
 			nextThreads := make([]tdfaThread, 0, len(nextClosed))
 			for _, nextPC := range nextClosed {
 				// Skip epsilon-transparent NFA nodes; only include byte consumers and InstMatch.
-				switch prog.Inst[nextPC].Op {
-				case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL, syntax.InstMatch:
-					// keep
-				default:
+				if in := &prog.Inst[nextPC]; !isConsuming(in) && in.Op != syntax.InstMatch {
 					continue
 				}
 				var sourceRM []int

@@ -404,17 +404,17 @@ func emitBTScratchBase(b []byte, d *btDyn, dst uint32) []byte {
 		// per candidate — finding it again each time would take fresh pages
 		// per candidate. A stack is dead once its call returns, so the regions
 		// placed after it may start where it did.
-		b = appendGlobalGet(b, dr.scratchEpoch)
-		b = appendGlobalGet(b, dr.epoch)
+		b = gget(b, dr.scratchEpoch)
+		b = gget(b, dr.epoch)
 		b = append(b, 0x52)       // i64.ne
 		b = append(b, 0x04, 0x40) // if
 		b = emitBTScratchBaseFree(b, d, dst)
 		b = btLocalGet(b, dst)
-		b = appendGlobalSet(b, dr.scratchTop)
-		b = appendGlobalGet(b, dr.epoch)
-		b = appendGlobalSet(b, dr.scratchEpoch)
+		b = gset(b, dr.scratchTop)
+		b = gget(b, dr.epoch)
+		b = gset(b, dr.scratchEpoch)
 		b = append(b, 0x0B) // end if
-		b = appendGlobalGet(b, dr.scratchTop)
+		b = gget(b, dr.scratchTop)
 		b = append(b, 0x21)
 		return utils.AppendULEB128(b, dst)
 	}
@@ -772,24 +772,14 @@ func allocBTDriveMember(g *moduleGlobals, d btDrive) *btDriveMember {
 	}
 }
 
-func appendGlobalGet(b []byte, idx uint32) []byte {
-	b = append(b, 0x23)
-	return utils.AppendULEB128(b, idx)
-}
-
-func appendGlobalSet(b []byte, idx uint32) []byte {
-	b = append(b, 0x24)
-	return utils.AppendULEB128(b, idx)
-}
-
 // emitBTDrivePrologue is the code every exported set capability starts with
 // when the set has a Backtracking member with a fallback: a new host call.
 func emitBTDrivePrologue(d btDrive) []byte {
 	var b []byte
-	b = appendGlobalGet(b, d.epoch)
+	b = gget(b, d.epoch)
 	b = append(b, 0x42, 0x01) // i64.const 1
 	b = append(b, 0x7C)       // i64.add
-	return appendGlobalSet(b, d.epoch)
+	return gset(b, d.epoch)
 }
 
 // injectBTDrivePrologue returns a copy of one code entry with the drive
@@ -812,8 +802,8 @@ func injectBTDrivePrologue(entry []byte, d btDrive, extra []byte) []byte {
 // emitBTWorkInitMember sets the member's budget, once per host call:
 // (span + 1) · k · N, with span as emitBTWorkInit takes it.
 func emitBTWorkInitMember(b []byte, m *btDriveMember, k, n int, span func([]byte) []byte) []byte {
-	b = appendGlobalGet(b, m.budgetEpoch)
-	b = appendGlobalGet(b, m.drive.epoch)
+	b = gget(b, m.budgetEpoch)
+	b = gget(b, m.drive.epoch)
 	b = append(b, 0x52)       // i64.ne
 	b = append(b, 0x04, 0x40) // if
 	b = span(b)
@@ -823,27 +813,27 @@ func emitBTWorkInitMember(b []byte, m *btDriveMember, k, n int, span func([]byte
 	b = append(b, 0x42)       // i64.const k*N
 	b = utils.AppendSLEB128_64(b, int64(k)*int64(n))
 	b = append(b, 0x7E) // i64.mul
-	b = appendGlobalSet(b, m.budget)
+	b = gset(b, m.budget)
 	if m.blk >= 0 {
 		// The drive's budget, once its first call has set one up.
-		b = appendGlobalGet(b, m.blocksG)
+		b = gget(b, m.blocksG)
 		b = append(b, 0x04, 0x40) // if blocks
-		b = appendGlobalGet(b, m.blocksG)
+		b = gget(b, m.blocksG)
 		b = append(b, 0x28, 0x02)
 		b = utils.AppendULEB128(b, m.blkField(abi.SearchBTStateOff))
 		b = append(b, 0x04, 0x40) // if state != 0
-		b = appendGlobalGet(b, m.blocksG)
+		b = gget(b, m.blocksG)
 		b = append(b, 0x29, 0x03)
 		b = utils.AppendULEB128(b, m.blkField(abi.SearchBTBudgetOff))
-		b = appendGlobalSet(b, m.budget)
+		b = gset(b, m.budget)
 		b = append(b, 0x05) // else: a new drive
-		b = appendGlobalGet(b, m.blocksG)
+		b = gget(b, m.blocksG)
 		b = append(b, 0x41, abi.SearchBTLive, 0x36, 0x02)
 		b = utils.AppendULEB128(b, m.blkField(abi.SearchBTStateOff))
 		b = append(b, 0x0B, 0x0B)
 	}
-	b = appendGlobalGet(b, m.drive.epoch)
-	b = appendGlobalSet(b, m.budgetEpoch)
+	b = gget(b, m.drive.epoch)
+	b = gset(b, m.budgetEpoch)
 	return append(b, 0x0B) // end if
 }
 
@@ -858,10 +848,10 @@ func emitBTMemberSave(b []byte, m *btDriveMember) []byte {
 	if m == nil || m.blk < 0 {
 		return b
 	}
-	b = appendGlobalGet(b, m.blocksG)
+	b = gget(b, m.blocksG)
 	b = append(b, 0x04, 0x40)
-	b = appendGlobalGet(b, m.blocksG)
-	b = appendGlobalGet(b, m.budget)
+	b = gget(b, m.blocksG)
+	b = gget(b, m.budget)
 	b = append(b, 0x37, 0x03)
 	b = utils.AppendULEB128(b, m.blkField(abi.SearchBTBudgetOff))
 	return append(b, 0x0B)
@@ -870,12 +860,12 @@ func emitBTMemberSave(b []byte, m *btDriveMember) []byte {
 // emitBTWorkChargeMember is emitBTWorkCharge against the member's budget:
 // `if (--budget < 1) trip`. tmp is an i64 local.
 func emitBTWorkChargeMember(b []byte, m *btDriveMember, tmp uint32, trip func([]byte) []byte) []byte {
-	b = appendGlobalGet(b, m.budget)
+	b = gget(b, m.budget)
 	b = append(b, 0x42, 0x01) // i64.const 1
 	b = append(b, 0x7D)       // i64.sub
 	b = append(b, 0x22)       // local.tee tmp
 	b = utils.AppendULEB128(b, tmp)
-	b = appendGlobalSet(b, m.budget)
+	b = gset(b, m.budget)
 	b = btLocalGet(b, tmp)
 	b = append(b, 0x42, 0x01) // i64.const 1
 	b = append(b, 0x53)       // i64.lt_s
@@ -890,13 +880,13 @@ func emitBTWorkChargeMemberN(b []byte, m *btDriveMember, tmp uint32, n int, trip
 	if n == 1 {
 		return emitBTWorkChargeMember(b, m, tmp, trip)
 	}
-	b = appendGlobalGet(b, m.budget)
+	b = gget(b, m.budget)
 	b = append(b, 0x42) // i64.const n
 	b = utils.AppendSLEB128_64(b, int64(n))
 	b = append(b, 0x7D) // i64.sub
 	b = append(b, 0x22) // local.tee tmp
 	b = utils.AppendULEB128(b, tmp)
-	b = appendGlobalSet(b, m.budget)
+	b = gset(b, m.budget)
 	b = btLocalGet(b, tmp)
 	b = append(b, 0x42, 0x01) // i64.const 1
 	b = append(b, 0x53)       // i64.lt_s
@@ -912,11 +902,11 @@ func btArmTripMember(m *btDriveMember, dyn *btDyn, giveUp func([]byte) []byte) f
 	return func(b []byte, brDepth uint32) []byte {
 		b = btIfStackEmpty(b, dyn, func(b []byte) []byte {
 			b = append(b, 0x42, 0x00) // i64.const 0
-			b = appendGlobalSet(b, m.budget)
+			b = gset(b, m.budget)
 			return giveUp(b)
 		})
 		b = append(b, 0x42, 0x01) // i64.const 1
-		b = appendGlobalSet(b, m.budget)
+		b = gset(b, m.budget)
 		return btFail(b, brDepth)
 	}
 }
@@ -924,10 +914,10 @@ func btArmTripMember(m *btDriveMember, dyn *btDyn, giveUp func([]byte) []byte) f
 // emitBTMemberTripped pushes whether the member's ordinary body has tripped in
 // this host call.
 func emitBTMemberTripped(b []byte, m *btDriveMember) []byte {
-	b = appendGlobalGet(b, m.budgetEpoch)
-	b = appendGlobalGet(b, m.drive.epoch)
+	b = gget(b, m.budgetEpoch)
+	b = gget(b, m.drive.epoch)
 	b = append(b, 0x51) // i64.eq
-	b = appendGlobalGet(b, m.budget)
+	b = gget(b, m.budget)
 	b = append(b, 0x42, 0x01) // i64.const 1
 	b = append(b, 0x53)       // i64.lt_s
 	return append(b, 0x71)    // i32.and
@@ -945,29 +935,29 @@ func emitBTMemberTripped(b []byte, m *btDriveMember) []byte {
 // candidate's start (the window the body was called with).
 func emitBTMemberMatched(b []byte, m *btDriveMember, end byte, winGlobal int32) []byte {
 	candRow := func(b []byte) []byte {
-		b = appendGlobalGet(b, m.memoBase)
-		b = appendGlobalGet(b, uint32(winGlobal)) //nolint:gosec // a global index
-		b = appendGlobalGet(b, m.memoOrigin)
+		b = gget(b, m.memoBase)
+		b = gget(b, uint32(winGlobal)) //nolint:gosec // a global index
+		b = gget(b, m.memoOrigin)
 		b = append(b, 0x6B, 0x41) // i32.sub; i32.const rowBytes
 		b = utils.AppendSLEB128(b, m.rowBytes)
 		return append(b, 0x6C, 0x6A) // i32.mul; i32.add
 	}
 	b = append(b, 0x20, end)
-	b = append(b, 0x41, 0x00)                 // i32.const 0
-	b = append(b, 0x4E)                       // i32.ge_s
-	b = append(b, 0x04, 0x40)                 // if
-	b = appendGlobalGet(b, uint32(winGlobal)) //nolint:gosec // a global index
-	b = appendGlobalGet(b, m.memoOrigin)
+	b = append(b, 0x41, 0x00)      // i32.const 0
+	b = append(b, 0x4E)            // i32.ge_s
+	b = append(b, 0x04, 0x40)      // if
+	b = gget(b, uint32(winGlobal)) //nolint:gosec // a global index
+	b = gget(b, m.memoOrigin)
 	b = append(b, 0x49, 0x04, 0x40) // lt_u; if: a window below the region (none expected)
-	b = appendGlobalGet(b, m.memoBase)
-	b = appendGlobalSet(b, m.cleared)
+	b = gget(b, m.memoBase)
+	b = gset(b, m.cleared)
 	b = append(b, 0x05) // else: cleared = min(cleared, the candidate's row)
 	b = candRow(b)
-	b = appendGlobalGet(b, m.cleared)
+	b = gget(b, m.cleared)
 	b = candRow(b)
-	b = appendGlobalGet(b, m.cleared)
+	b = gget(b, m.cleared)
 	b = append(b, 0x49, 0x1B) // lt_u; select
-	b = appendGlobalSet(b, m.cleared)
+	b = gset(b, m.cleared)
 	b = append(b, 0x0B)    // end if
 	return append(b, 0x0B) // end if
 }
@@ -980,30 +970,30 @@ func emitBTMemberMatched(b []byte, m *btDriveMember, end byte, winGlobal int32) 
 // locals.
 func emitBTScratchInitMember(b []byte, d *btDyn, winStart, winEnd uint32, unknown func([]byte) []byte) []byte {
 	m := d.member
-	b = appendGlobalGet(b, m.memoEpoch)
-	b = appendGlobalGet(b, m.drive.epoch)
+	b = gget(b, m.memoEpoch)
+	b = gget(b, m.drive.epoch)
 	b = append(b, 0x52) // i64.ne
 	b = btLocalGet(b, winStart)
-	b = appendGlobalGet(b, m.memoOrigin)
+	b = gget(b, m.memoOrigin)
 	b = append(b, 0x49)       // i32.lt_u
 	b = append(b, 0x72)       // i32.or
 	b = append(b, 0x04, 0x40) // if: place the region
 	{
 		// The first placement in this host call finds the scratch base.
-		b = appendGlobalGet(b, m.drive.scratchEpoch)
-		b = appendGlobalGet(b, m.drive.epoch)
+		b = gget(b, m.drive.scratchEpoch)
+		b = gget(b, m.drive.epoch)
 		b = append(b, 0x52)       // i64.ne
 		b = append(b, 0x04, 0x40) // if
 		b = emitBTScratchBase(b, d, d.memoBase)
 		b = btLocalGet(b, d.memoBase)
-		b = appendGlobalSet(b, m.drive.scratchTop)
-		b = appendGlobalGet(b, m.drive.epoch)
-		b = appendGlobalSet(b, m.drive.scratchEpoch)
+		b = gset(b, m.drive.scratchTop)
+		b = gget(b, m.drive.epoch)
+		b = gset(b, m.drive.scratchEpoch)
 		b = append(b, 0x0B) // end if
 
 		// tmp64 = (scratchTop + 3) & ~3, in i64: a host global near 2^32
 		// must fail the ceiling test below, not wrap.
-		b = appendGlobalGet(b, m.drive.scratchTop)
+		b = gget(b, m.drive.scratchTop)
 		b = append(b, 0xAD)       // i64.extend_i32_u
 		b = append(b, 0x42, 0x03) // i64.const 3
 		b = append(b, 0x7C)       // i64.add
@@ -1044,35 +1034,35 @@ func emitBTScratchInitMember(b []byte, d *btDyn, winStart, winEnd uint32, unknow
 		b = append(b, 0xA7) // i32.wrap_i64
 		b = append(b, 0x22)
 		b = utils.AppendULEB128(b, d.memoEnd) // local.tee memoEnd
-		b = appendGlobalSet(b, m.memoEnd)
+		b = gset(b, m.memoEnd)
 		b = btLocalGet(b, d.memoEnd)
-		b = appendGlobalSet(b, m.drive.scratchTop)
+		b = gset(b, m.drive.scratchTop)
 		b = btLocalGet(b, d.memoBase)
-		b = appendGlobalSet(b, m.memoBase)
+		b = gset(b, m.memoBase)
 		b = btLocalGet(b, d.memoBase)
-		b = appendGlobalSet(b, m.cleared) // nothing of it is known zero
+		b = gset(b, m.cleared) // nothing of it is known zero
 		b = btLocalGet(b, winStart)
-		b = appendGlobalSet(b, m.memoOrigin)
-		b = appendGlobalGet(b, m.drive.epoch)
-		b = appendGlobalSet(b, m.memoEpoch)
+		b = gset(b, m.memoOrigin)
+		b = gget(b, m.drive.epoch)
+		b = gset(b, m.memoEpoch)
 	}
 	b = append(b, 0x0B) // end if
 
-	b = appendGlobalGet(b, m.memoBase)
+	b = gget(b, m.memoBase)
 	b = append(b, 0x21)
 	b = utils.AppendULEB128(b, d.memoBase)
-	b = appendGlobalGet(b, m.memoOrigin)
+	b = gget(b, m.memoOrigin)
 	b = append(b, 0x21)
 	b = utils.AppendULEB128(b, d.origin)
-	b = appendGlobalGet(b, m.memoEnd)
+	b = gget(b, m.memoEnd)
 	b = append(b, 0x21)
 	b = utils.AppendULEB128(b, d.memoEnd)
-	b = appendGlobalGet(b, m.cleared)
+	b = gget(b, m.cleared)
 	b = append(b, 0x21)
 	b = utils.AppendULEB128(b, d.cleared)
 
 	// The stack starts above every region placed so far in this host call.
-	b = appendGlobalGet(b, m.drive.scratchTop)
+	b = gget(b, m.drive.scratchTop)
 	b = append(b, 0x41, 0x03) // i32.const 3
 	b = append(b, 0x6A)       // i32.add
 	b = append(b, 0x41, 0x7C) // i32.const -4

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -86,11 +88,11 @@ func TestReportSchemaFields(t *testing.T) {
 		"SetDiag.buckets", "SetDiag.cache_bytes_per_byte", "SetDiag.capabilities", "SetDiag.conflicts",
 		"SetDiag.frontend", "SetDiag.frontend_demotion", "SetDiag.id_space_size", "SetDiag.in_call_counter",
 		"SetDiag.kept_cache", "SetDiag.max_lookback", "SetDiag.mode", "SetDiag.name",
-		"SetDiag.no_cache_split_backtracking", "SetDiag.no_cache_split_members", "SetDiag.overlapping",
+		"SetDiag.no_cache_split_backtracking", "SetDiag.no_cache_split_members", "SetDiag.no_cache_split_suffix", "SetDiag.overlapping",
 		"SetDiag.scan_union", "SetDiag.search_blocks", "SetDiag.search_blocks_bt_memo",
-		"SetDiag.sparse_split_members", "SetDiag.split_backtracking", "SetDiag.split_members",
+		"SetDiag.sparse_split_backtracking", "SetDiag.sparse_split_members", "SetDiag.sparse_split_suffix", "SetDiag.split_backtracking", "SetDiag.split_members", "SetDiag.split_suffix",
 		"SetDiag.union_scan", "SetDiag.whole_set_sweep",
-		"UnionScanDiag.mask_words", "UnionScanDiag.phase2", "UnionScanDiag.refused", "UnionScanDiag.states",
+		"UnionScanDiag.local_ids", "UnionScanDiag.mask_words", "UnionScanDiag.phase2", "UnionScanDiag.refused", "UnionScanDiag.states",
 		"UnionScanDiag.used", "UnionScanDiag.wide",
 		"WholeSetSweepDiag.cells", "WholeSetSweepDiag.states",
 	}
@@ -230,7 +232,7 @@ func TestReportSetRendering(t *testing.T) {
 		ACTable:       &ACTableDiag{Nodes: 9, Bytes: 900, Compressed: true, ByteClasses: 7},
 		UnionScan:     &UnionScanDiag{Used: true, States: 5, Wide: true},
 		AnchoredUnion: &AnchoredUnionDiag{Refused: "construction"},
-		KeptCache:     true, SparseSplitMembers: []int{2},
+		KeptCache:     true, SparseSplitMembers: []int{2, 3, 4}, SparseSplitBacktracking: []int{3}, SparseSplitSuffix: []int{4},
 	}, {
 		Name: "t", Frontend: "scalar", Capabilities: []string{"match_all", "scan_all"},
 		UnionScan:     &UnionScanDiag{Refused: "id_space"},
@@ -241,12 +243,81 @@ func TestReportSetRendering(t *testing.T) {
 	for _, want := range []string{
 		"max lookback: 3", "member skip 2 states / 1 sets", "Aho-Corasick: 9 nodes, 900 bytes, 7 byte classes",
 		"scan pair: union automaton, 5 states, wide accept", "match pair: per-bucket probes (union automaton refused: construction)",
-		"the kept members' own set reads the answer cache", "sparse counter's split copy serves: #2 (start-anywhere)",
+		"the kept members' own set reads the answer cache", "sparse counter's split copy serves: #2 (start-anywhere), #3 (Backtracking), #4 (suffix)",
 		"scan pair: per-position walk (union automaton refused: id_space)", "match pair: union automaton, 4 states\n",
 	} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q:\n%s", want, b.String())
 		}
+	}
+}
+
+// A no-cache companion's suffix member is reported as such: the companion's
+// SplitSuffix was dropped when its lists were copied to the set, and every
+// member it splits out read "(start-anywhere)".
+func TestReportNoCacheCompanionSuffix(t *testing.T) {
+	pats := []string{`a*b$`, `(?m:^)q\w+z`, `b`}
+	entries := make([]config.PatternEntry, len(pats))
+	names := make([]string, len(pats))
+	for i, p := range pats {
+		names[i] = fmt.Sprintf("p%d", i)
+		entries[i] = config.PatternEntry{Name: names[i], Regexp: p}
+	}
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+		Name: "s", Find: "f", Overlapping: true, Patterns: config.PatternSelector{Names: names},
+	}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Sets) != 1 || !slices.Equal(rep.Sets[0].NoCacheSplitSuffix, []int{0}) {
+		t.Fatalf("companion suffix members %v, want [0]", rep.Sets)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if want := "companion splits out #0 (suffix), #1 (start-anywhere)"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing %q:\n%s", want, b.String())
+	}
+}
+
+// The sparse counter's split copy's Backtracking and suffix members are
+// reported as such: its lists were dropped as the companion's were, and every
+// member the copy serves read "(start-anywhere)". A counted sparse bucket
+// (`foo\w+` beside `foo` and 32 `foo[0-9]{k}`) beside a Backtracking split
+// member and a suffix one.
+func TestReportSparseCopySearches(t *testing.T) {
+	pats := []string{`foo`, `foo\w+`}
+	for k := 1; k <= 32; k++ {
+		pats = append(pats, fmt.Sprintf(`foo[0-9]{%d}`, k))
+	}
+	pats = append(pats, `(?:a|b)*a(?:a|b){12}c`, `a*b$`) // #34, #35
+	entries := make([]config.PatternEntry, len(pats))
+	for i, p := range pats {
+		entries[i] = config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: p}
+	}
+	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+		Name: "s", Find: "f", Patterns: config.PatternSelector{All: true},
+	}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Sets) != 1 {
+		t.Fatalf("%d sets reported", len(rep.Sets))
+	}
+	d := rep.Sets[0]
+	if !slices.Equal(d.SparseSplitMembers, []int{1, 34, 35}) || !slices.Equal(d.SparseSplitBacktracking, []int{34}) || !slices.Equal(d.SparseSplitSuffix, []int{35}) {
+		t.Fatalf("sparse copy members %v, Backtracking %v, suffix %v; want [1 34 35], [34], [35]",
+			d.SparseSplitMembers, d.SparseSplitBacktracking, d.SparseSplitSuffix)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if want := "sparse counter's split copy serves: #1 (start-anywhere), #34 (Backtracking), #35 (suffix)"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing %q:\n%s", want, b.String())
 	}
 }
 
@@ -738,5 +809,114 @@ func TestReportAnswerCacheFit(t *testing.T) {
 	var b bytes.Buffer
 	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil || !strings.Contains(b.String(), "answer cache under max_memory: inputs of 0 B – ") {
 		t.Errorf("err %v, report:\n%s", err, b.String())
+	}
+}
+
+// TestReportMatchPrefix: a whole-input match_prefix match compiles as an
+// internal find, but the report shows the config's pattern once — its name,
+// its regexp as written, its code, a match export — and no per-search memory,
+// since the match runs the find with no search block. A pattern that also
+// exports something else keeps its own entry and the match gets a second.
+func TestReportMatchPrefix(t *testing.T) {
+	for _, bt := range []bool{false, true} {
+		cfg := config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+			{Name: "req", Regexp: `(?:a|aa)*b|a`, MatchFunc: "m", MatchPrefix: true},
+		}}
+		if bt {
+			cfg.MaxDFAStates = config.Limit(-1)
+		}
+		rep := reportOf(t, cfg)
+		if len(rep.Patterns) != 1 || rep.Module.PatternsTotal != 1 {
+			t.Fatalf("bt=%v: %d entries, patterns_total %d", bt, len(rep.Patterns), rep.Module.PatternsTotal)
+		}
+		p := rep.Patterns[0]
+		if p.Name != "req" || p.Regexp != `(?:a|aa)*b|a` || !slices.Equal(p.Exports, []string{"match"}) || p.CodeBytes == 0 {
+			t.Errorf("bt=%v: entry %q %q exports %v code %d", bt, p.Name, p.Regexp, p.Exports, p.CodeBytes)
+		}
+		for _, c := range p.Ceilings {
+			if !slices.Equal(c.Exports, []string{"match"}) || strings.Contains(c.What, "search") || strings.Contains(c.What, "notes") {
+				t.Errorf("bt=%v: ceiling %q for %v", bt, c.What, c.Exports)
+			}
+		}
+	}
+	cfg := config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+		{Regexp: `a*b|a`, MatchFunc: "m", MatchPrefix: true, FindFunc: "f"},
+	}}
+	rep := reportOf(t, cfg)
+	if len(rep.Patterns) != 2 || rep.Patterns[1].Name != `a*b|a (match_prefix)` || rep.Patterns[1].CodeBytes == 0 ||
+		!slices.Equal(rep.Patterns[0].Exports, []string{"find"}) || !slices.Equal(rep.Patterns[1].Exports, []string{"match"}) {
+		t.Errorf("with a find_func: %+v", rep.Patterns)
+	}
+
+	// Written with a reference: the entry reports the written text and the
+	// expanded one.
+	cfg = config.BuildConfig{ImportModule: "m", Patterns: []config.PatternEntry{
+		{Name: "d", Regexp: `[0-9]+`},
+		{Name: "v", Regexp: `v(?&d)`, MatchFunc: "m", MatchPrefix: true},
+	}}
+	if err := config.ExpandReferences(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	rep = reportOf(t, cfg)
+	if p := rep.Patterns[len(rep.Patterns)-1]; p.Regexp != `v(?&d)` || p.Expanded != `v(?:[0-9]+)` {
+		t.Errorf("with a reference: %q expanded %q", p.Regexp, p.Expanded)
+	}
+}
+
+// A whole-input match_prefix match_func: a `\Q` left open is closed before
+// the wrapping group (Go would read the `)` as a literal), a hint other than
+// batch-find reaches the internal find, a config with sets assembles it in
+// both memory layouts, and a find no engine takes is a compile error naming
+// the pattern as written — with and without sets.
+func TestMatchPrefixModule(t *testing.T) {
+	_, prefix := prefixMatchEntry(config.PatternEntry{Regexp: `ab\Qc.d`, MatchFunc: "m", MatchPrefix: true,
+		Hints: []string{"prefer-match", "batch-find"}})
+	if prefix == nil || prefix.Regexp != `\A(?:ab\Qc.d\E)` || !slices.Equal(prefix.Hints, []string{"prefer-match"}) {
+		t.Fatalf("prefix entry %+v", prefix)
+	}
+	pats := []config.PatternEntry{
+		{Name: "p", Regexp: `ab\Qc.d`, MatchFunc: "pm", MatchPrefix: true, Hints: []string{"prefer-match"}},
+		{Name: "q", Regexp: `[a-z]+X`, FindFunc: "qf"},
+	}
+	sets := []config.SetConfig{{Name: "s", Find: "s_find", Patterns: config.PatternSelector{Names: []string{"q"}}}}
+	for _, out := range []string{"", "merged.wasm"} {
+		w, err := CompileModule(config.BuildConfig{Output: out, Patterns: pats, Sets: sets}, &Reporter{})
+		if err != nil {
+			t.Fatalf("output %q: %v", out, err)
+		}
+		validateWASM(t, w)
+		if !moduleExports(w, "pm") || !moduleExports(w, "s_find") {
+			t.Errorf("output %q: exports missing", out)
+		}
+	}
+	never := config.PatternEntry{Name: "big", Regexp: `(?:a|b)*a(?:a|b){12}`, MatchFunc: "m", MatchPrefix: true}
+	for _, sets := range [][]config.SetConfig{nil, sets} {
+		cfg := config.BuildConfig{Patterns: []config.PatternEntry{never, pats[1]}, Sets: sets,
+			MaxDFAStates: config.Limit(16), MaxBTInstructions: config.LimitOff}
+		if _, err := CompileModule(cfg, &Reporter{}); err == nil || !strings.Contains(err.Error(), `pattern "(?:a|b)*a(?:a|b){12}"`) {
+			t.Errorf("sets %d: %v", len(sets), err)
+		}
+	}
+}
+
+// A set whose members' ids are all past the union automaton's 256 (a set's
+// own regexps number after every top-level pattern) numbers them locally,
+// and the full report says so.
+func TestReportUnionLocalIDs(t *testing.T) {
+	cfg := config.BuildConfig{ImportModule: "m"}
+	for i := range 300 {
+		cfg.Patterns = append(cfg.Patterns, config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: fmt.Sprintf("x%d", i)})
+	}
+	cfg.Sets = []config.SetConfig{{Name: "s", ScanAny: "sa", Regexps: []string{`[a-z]+X`, `[0-9]+Y`}}}
+	rep := &Reporter{}
+	if _, err := CompileModule(cfg, rep); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := rep.Write(&b, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "local ids") {
+		t.Errorf("the report lacks local ids:\n%s", b.String())
 	}
 }

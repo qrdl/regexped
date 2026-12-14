@@ -1508,7 +1508,7 @@ regexps
 -;6-10;-;-;6-10
 -;0-62;-;-;0-62
 # ============================================================
-# A member over the old fixed limits. In Unicode mode `.{0,870}` needs 7,832
+# A member over the old fixed limits. In Unicode mode `.{0,870}` needs 6,961
 # DFA states and 21,752 Backtracking instructions: a set built its DFA under a
 # fixed 2,048 states, found its Backtracking program over 20,000
 # instructions, and compiled WITHOUT it. A set member's DFA is built under

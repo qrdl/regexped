@@ -872,6 +872,68 @@ func testFindFromStartsAtOrAfterFrom(t *testing.T, mode searchblock.Mode) {
 	}
 }
 
+// TestFoldPrefixFindInputAnywhere: the case-insensitive prefix scan's SIMD
+// candidates are verified at ptr + position, so a find over input that does
+// not start at address 0 — a merged Rust/Go/C build's, a component's, a JS
+// stub's region past the first — finds what it finds at 0. Its verify read
+// the bytes at the position alone and missed every match there (fixed
+// 2026-12-10); every other find test places the input at 0. Each pattern at
+// every from, over input long enough for SIMD chunks and the scalar tail.
+func TestFoldPrefixFindInputAnywhere(t *testing.T) {
+	cases := []struct{ pat, input string }{
+		{`(?i)class\.[a-z]*`, "x.Class.forName y class.z .CLASS. clas.s classclass. and more text to pass sixteen cLaSs.end"},
+		{`(?i)select`, "selec SELECT xSeLeCt sElEcT " + strings.Repeat("s", 17) + "select selecT"},
+		{`(?i)\bunion\s+select\b`, "union select UNION   SELECT xunion select union selected Union\tSelect " + strings.Repeat("u", 20) + " uNiOn SeLeCt"},
+	}
+	engine, wd := sharedEngine()
+	for _, c := range cases {
+		t.Run(c.pat, func(t *testing.T) {
+			// Tables above the 128 KB input window, so every address below
+			// leaves them alone.
+			w, _, err := compileFindOpts("findpaths\x00"+c.pat, c.pat, pathsTableBase, withMode(compile.CompileOptions{}))
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			mod, err := wasmtime.NewModule(engine, w)
+			if err != nil {
+				t.Fatalf("module: %v", err)
+			}
+			defer mod.Close()
+			ends := endsAt(t, c.pat, c.input)
+			for _, at := range []int32{0, 1, 3, 4096 + 7, 65536} {
+				store := wasmtime.NewStore(engine)
+				store.SetEpochDeadline(1)
+				inst, err := wasmtime.NewInstance(store, mod, []wasmtime.AsExtern{})
+				if err != nil {
+					t.Fatalf("instantiate: %v", err)
+				}
+				copy(inst.GetExport(store, "memory").Memory().UnsafeData(store)[at:], c.input)
+				fn := inst.GetFunc(store, "find")
+				for from := 0; from <= len(c.input); from++ {
+					wd.Arm(store)
+					r, err := fn.Call(store, at, int32(len(c.input)), int32(from)) //nolint:gosec // a test input
+					wd.Disarm()
+					if err != nil {
+						t.Fatalf("input at %d, from=%d: %v", at, from, err)
+					}
+					got := [2]int{-1, -1}
+					if v := r.(int64); v >= 0 {
+						got = [2]int{int(v >> 32), int(uint32(v))} //nolint:gosec // a packed span
+					}
+					want, ok := goFirstFrom(ends, from)
+					if !ok {
+						want = [2]int{-1, -1}
+					}
+					if got != want {
+						t.Errorf("input at %d, from=%d: got %v, want %v", at, from, got, want)
+					}
+				}
+				store.Close()
+			}
+		})
+	}
+}
+
 // TestLitAltACEveryFrom drives the literal alternation's Aho-Corasick find
 // (lit_alt_ac.go) at every start, over the shapes the corpus above is too
 // small for: more literals than the Teddy skip takes, an automaton large
@@ -4531,6 +4593,7 @@ type streamFuelModule struct {
 	inst *wasmtime.Instance
 	mem  *wasmtime.Memory
 	cur  int32
+	fns  map[string]*wasmtime.Func // exports looked up once
 }
 
 func (m *streamFuelModule) Mem() []byte { return m.mem.UnsafeData(m.st) }
@@ -4540,7 +4603,15 @@ func (m *streamFuelModule) Call(fn string, args ...int32) (int64, error) {
 	for i, a := range args {
 		in[i] = a
 	}
-	r, err := m.inst.GetFunc(m.st, fn).Call(m.st, in...)
+	f := m.fns[fn]
+	if f == nil {
+		if m.fns == nil {
+			m.fns = map[string]*wasmtime.Func{}
+		}
+		f = m.inst.GetFunc(m.st, fn)
+		m.fns[fn] = f
+	}
+	r, err := f.Call(m.st, in...)
 	if err != nil {
 		return 0, err
 	}

@@ -134,7 +134,7 @@ const (
 type streamAuto struct {
 	prog     *syntax.Prog
 	unicode  bool
-	anchored bool // a PREFIX match: one attempt, from position 0 (no export yet, TODO 146)
+	anchored bool // a PREFIX match: one attempt, from position 0 (match_prefix, stream_prefix.go)
 	// uE: the program can match empty inside a character, so the state
 	// carries the UTF-8 decoder and pending starts (see above).
 	uE bool
@@ -178,8 +178,7 @@ type sfBuilder struct {
 	d     *streamAuto
 	dom   *domProg
 	idx   map[string]int32
-	seen  []uint32
-	gen   uint32
+	walk  *progWalk
 	limit int
 	// startHits[ctx][next]: the start's closure reaches Match between a byte
 	// of kind ctx and one of kind next.
@@ -191,7 +190,7 @@ type sfBuilder struct {
 func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, error) {
 	prog := rp.prog
 	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored}
-	b := &sfBuilder{d: d, dom: newDomProg(prog), idx: map[string]int32{}, seen: make([]uint32, len(prog.Inst)), limit: limit}
+	b := &sfBuilder{d: d, dom: newDomProg(prog), idx: map[string]int32{}, walk: newProgWalk(prog), limit: limit}
 	for ctx := int8(0); ctx < 4; ctx++ {
 		for next := int8(0); next < 4; next++ {
 			b.startHits[ctx][next] = b.dom.closure(b.dom.intern([]uint32{uint32(prog.Start)}), ctx, next).match
@@ -201,7 +200,7 @@ func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, er
 	// character, so only the start's empty match between two OTHER bytes
 	// needs the decoder.
 	d.uE = d.unicode && !anchored && b.startHits[skOther][skOther]
-	streamByteClasses(d, []*syntax.Prog{prog}, d.uE)
+	d.classOf, d.reps = progByteClasses(prog, d.uE)
 
 	if anchored {
 		s := &sfState{ctx: skBound, searching: true}
@@ -294,33 +293,19 @@ func (d *streamAuto) markDead() {
 	n, nc := len(d.states), d.nclass()
 	live := make([]bool, n)
 	rev := make([][]int32, n)
-	var q []int32
 	for i := 0; i < n; i++ {
-		rec := d.eof[i].kind != sfEOFNone || d.states[i].matched || d.states[i].pend
+		live[i] = d.eof[i].kind != sfEOFNone || d.states[i].matched || d.states[i].pend
 		for cl := 0; cl < nc; cl++ {
 			to := d.trans[i*nc+cl]
 			if d.actions[d.act[i*nc+cl]].rec != sfNoRec {
-				rec = true
+				live[i] = true
 			}
 			if int(to) != d.final {
 				rev[to] = append(rev[to], int32(i))
 			}
 		}
-		if rec {
-			live[i] = true
-			q = append(q, int32(i))
-		}
 	}
-	for len(q) > 0 {
-		u := q[len(q)-1]
-		q = q[:len(q)-1]
-		for _, v := range rev[u] {
-			if !live[v] {
-				live[v] = true
-				q = append(q, v)
-			}
-		}
-	}
+	spread(rev, live)
 	d.dead = make([]bool, n)
 	for i := range live {
 		d.dead[i] = !live[i]
@@ -356,42 +341,17 @@ type sfClosure struct {
 // closure computes the closure of list, the previous byte of kind ctx, the
 // next of kind next.
 func (b *sfBuilder) closure(list []sfThr, ctx, next int8) sfClosure {
-	prog := b.d.prog
-	flag := syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next))
-	b.gen++
-	g := b.gen
+	b.walk.begin(syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next)))
 	var r sfClosure
-	var visit func(pc uint32, src int32) bool
-	visit = func(pc uint32, src int32) bool {
-		if b.seen[pc] == g {
-			return false
-		}
-		b.seen[pc] = g
-		in := &prog.Inst[pc]
-		switch in.Op {
-		case syntax.InstAlt, syntax.InstAltMatch:
-			if visit(in.Out, src) {
-				return true
-			}
-			return visit(in.Arg, src)
-		case syntax.InstNop, syntax.InstCapture:
-			return visit(in.Out, src)
-		case syntax.InstEmptyWidth:
-			if syntax.EmptyOp(in.Arg)&^flag == 0 {
-				return visit(in.Out, src)
-			}
-			return false
-		case syntax.InstMatch:
-			r.hit, r.hitSrc = true, src
-			return true
-		case syntax.InstFail:
-			return false
-		}
-		r.cons = append(r.cons, sfThr{pc, src})
-		return false
-	}
 	for _, t := range list {
-		if visit(t.pc, t.src) {
+		if !b.walk.from(t.pc, func(pc uint32, match bool) bool {
+			if match {
+				r.hit, r.hitSrc = true, t.src
+				return false
+			}
+			r.cons = append(r.cons, sfThr{pc, t.src})
+			return true
+		}) {
 			break
 		}
 	}
@@ -559,39 +519,27 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 	return sfStep{next: ns, act: act}
 }
 
-// streamByteClasses fills d's byte classes: bytes every consuming instruction
-// of progs, the context kind and — with the decoder — the UTF-8 decoder treat
-// alike.
-func streamByteClasses(d *streamAuto, progs []*syntax.Prog, decoder bool) {
-	sig := map[string]int{}
-	var buf []byte
-	for c := 0; c < 256; c++ {
-		buf = append(buf[:0], byte(streamKind(c)))
+// progByteClasses is prog's byte classes: bytes every consuming instruction,
+// the context kind and — with the decoder — the UTF-8 decoder treat alike.
+func progByteClasses(prog *syntax.Prog, decoder bool) (classOf [256]uint8, reps []int) {
+	return byteClassesBy(func(buf []byte, c int) []byte {
+		buf = append(buf, byte(streamKind(c)))
 		if decoder {
 			buf = append(buf, u8Category(c))
 		}
-		for _, prog := range progs {
-			for pc := range prog.Inst {
-				in := &prog.Inst[pc]
-				if !isConsuming(in) {
-					continue
-				}
-				if in.MatchRune(rune(c)) {
-					buf = append(buf, '1')
-				} else {
-					buf = append(buf, '0')
-				}
+		for pc := range prog.Inst {
+			in := &prog.Inst[pc]
+			if !isConsuming(in) {
+				continue
+			}
+			if in.MatchRune(rune(c)) {
+				buf = append(buf, '1')
+			} else {
+				buf = append(buf, '0')
 			}
 		}
-		k := string(buf)
-		id, ok := sig[k]
-		if !ok {
-			id = len(d.reps)
-			sig[k] = id
-			d.reps = append(d.reps, c)
-		}
-		d.classOf[c] = uint8(id)
-	}
+		return buf
+	})
 }
 
 // The UTF-8 decoder the Unicode start rule needs: which bytes still complete

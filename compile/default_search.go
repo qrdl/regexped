@@ -151,7 +151,11 @@ func assignDefaults(m *defaultModule, patterns []*compiledPattern, sets []*compi
 		return
 	}
 	for _, p := range patterns {
-		if p.hasFindFunc() && p.findFromMode.native() {
+		// A match_prefix match is ONE call per text, not a drive: a default
+		// kept across calls took the previous text's state for this one
+		// (same address and length) and answered wrong. Its export runs the
+		// find with no block (appendPrefixMatchCodeEntry).
+		if p.hasFindFunc() && p.findFromMode.native() && !p.prefixMatch {
 			p.defFind = m.forPattern(p, false)
 		}
 		if p.hasGroupsFromWrapper() && (!p.anchored || p.captureFromMode != ffAnchoredZeroOnly) {
@@ -180,17 +184,6 @@ type defLocals struct {
 	m, k, b2 uint32
 	st       uint32
 }
-
-func lget(b []byte, l uint32) []byte   { return utils.AppendULEB128(append(b, 0x20), l) }
-func lset(b []byte, l uint32) []byte   { return utils.AppendULEB128(append(b, 0x21), l) }
-func ltee(b []byte, l uint32) []byte   { return utils.AppendULEB128(append(b, 0x22), l) }
-func gget(b []byte, g uint32) []byte   { return utils.AppendULEB128(append(b, 0x23), g) }
-func gset(b []byte, g uint32) []byte   { return utils.AppendULEB128(append(b, 0x24), g) }
-func i32c(b []byte, v int32) []byte    { return utils.AppendSLEB128(append(b, 0x41), v) }
-func i64c(b []byte, v int64) []byte    { return utils.AppendSLEB128_64(append(b, 0x42), v) }
-func ld32(b []byte, off uint32) []byte { return utils.AppendULEB128(append(b, 0x28, 0x02), off) }
-func st32(b []byte, off uint32) []byte { return utils.AppendULEB128(append(b, 0x36, 0x02), off) }
-func st64(b []byte, off uint32) []byte { return utils.AppendULEB128(append(b, 0x37, 0x03), off) }
 
 // emitGrow grows memory 0 by the bytes in the i64 local n, rounded up to
 // pages, and leaves the first new byte's address in the i32 local out — 0 when

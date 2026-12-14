@@ -43,17 +43,26 @@ func loopSkipEmit(t *testing.T, pattern string) (*streamFindEmit, []byte) {
 // the probe 16 bytes at a time while need bytes are left, then one probe for
 // the exit set alone over the last 16 bytes.
 func loopSkipWalk(f *streamFindEmit, data, in []byte, skip bool) [][2]int {
-	n, nc := len(f.auto.states), f.auto.nclass()
-	info := func(s int32) uint32 { return binary.LittleEndian.Uint32(data[256+4*int(s):]) }
+	// The row-offset table (streamFindEmit.rowR), read in state numbers.
+	if f.rowR == 0 {
+		panic("loopSkipWalk reads the row-offset table")
+	}
+	r := int(f.rowR)
+	info := func(s int32) uint32 { return binary.LittleEndian.Uint32(data[int(f.infoOff-f.cmapOff)+r*int(s):]) }
 	trans := func(s int32, c byte) uint32 {
-		return binary.LittleEndian.Uint32(data[256+4*n+4*(int(s)*nc+int(data[c])):])
+		v := binary.LittleEndian.Uint32(data[int(f.transOff-f.cmapOff)+r*int(s)+int(data[c]):])
+		act := v >> roActShift
+		if act == roIdle {
+			act = 0
+		}
+		return (v&(1<<roRowBits-1))/uint32(r) | act<<16 //nolint:gosec // a row size
 	}
 	after := func(l *loopSkip, c byte) int32 {
 		return int32(binary.LittleEndian.Uint16(data[int(l.tabOff)+2*int(c):]))
 	}
 	var out [][2]int
 	regs := make([]uint32, f.auto.maxRegs+1)
-	st, p, end := f.start, uint32(0), uint32(len(in)) //nolint:gosec // short
+	st, p, end := f.start/f.rowR, uint32(0), uint32(len(in)) //nolint:gosec // short
 	var ms, me, rp uint32
 	var rs int32
 	for steps := 0; ; steps++ {
@@ -233,7 +242,7 @@ func TestStreamFindLoopSkip(t *testing.T) {
 func productLoopEmit(t *testing.T, patterns []string) (*sfProductEmit, []byte) {
 	t.Helper()
 	st := config.StreamingConfig{On: true}
-	autos := make([]*streamAuto, len(patterns))
+	autos := make([]*lockAuto, len(patterns))
 	members := make([]int, len(patterns))
 	ids := make([]uint32, len(patterns))
 	limit := 0
@@ -253,10 +262,11 @@ func productLoopEmit(t *testing.T, patterns []string) (*sfProductEmit, []byte) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !d.lockstepOK() {
+		l := d.lockstep(limit)
+		if l == nil {
 			t.Fatalf("%s cannot be stepped in a product", pattern)
 		}
-		autos[i], members[i], ids[i] = d, i, uint32(i) //nolint:gosec // a few
+		autos[i], members[i], ids[i] = l, i, uint32(i) //nolint:gosec // a few
 	}
 	p := buildStreamProduct(autos, members, limit)
 	if p == nil {
@@ -285,11 +295,12 @@ func productLoopWalk(e *sfProductEmit, data, in []byte, skip bool) [][3]int {
 	regs := make([]uint32, e.p.maxRegs)
 	emit := func(a spAction, p uint32) {
 		for _, em := range a.emit {
-			start := p
+			end := p - uint32(em[2]) //nolint:gosec // a few bytes
+			start := end
 			if em[1] != sfFreshReg {
 				start = regs[em[1]]
 			}
-			out = append(out, [3]int{int(e.ids[em[0]]), int(start), int(p)})
+			out = append(out, [3]int{int(e.ids[em[0]]), int(start), int(end)})
 		}
 	}
 	st, p, end := uint32(0), uint32(0), uint32(len(in)) //nolint:gosec // short
@@ -425,11 +436,10 @@ func loopCheckFailures(t *testing.T, trans []uint32, muts func(v uint32) []uint3
 // the emitted table caught by the test it breaks.
 func TestStreamLoopSkipCheckers(t *testing.T) {
 	f, data := loopSkipEmit(t, `<[^>]* e=[^>]*>`+`|(?m)^[^\n]* ERROR [^\n]*`)
-	n, nc := len(f.auto.states), f.auto.nclass()
-	trans := make([]uint32, n*nc)
-	for i := range trans {
-		trans[i] = binary.LittleEndian.Uint32(data[256+4*n+4*i:])
+	if f.rowR == 0 {
+		t.Fatal("the pattern's find no longer keeps row offsets: this test reads the row-offset table")
 	}
+	trans := emittedTrans(f, data)
 	seen := loopCheckFailures(t, trans, func(v uint32) []uint32 {
 		out := []uint32{v ^ 1}
 		for k := range f.codes {
@@ -461,4 +471,21 @@ func TestStreamLoopSkipCheckers(t *testing.T) {
 			t.Errorf("product: no mutation reported %q (%v)", want, seen)
 		}
 	}
+}
+
+// emittedTrans reads a pattern find's entries back from its emitted
+// row-offset table (streamFindEmit.rowR) as next state | action << 16.
+func emittedTrans(f *streamFindEmit, data []byte) []uint32 {
+	n, nc, cols := len(f.auto.states), f.auto.nclass(), int(f.rowR)/4
+	out := make([]uint32, n*nc)
+	base := int(f.transOff - f.cmapOff)
+	for i := range out {
+		v := binary.LittleEndian.Uint32(data[base+4*((i/nc)*cols+i%nc):])
+		act := v >> roActShift
+		if act == roIdle {
+			act = 0
+		}
+		out[i] = (v&(1<<roRowBits-1))/uint32(f.rowR) | act<<16 //nolint:gosec // a row size
+	}
+	return out
 }

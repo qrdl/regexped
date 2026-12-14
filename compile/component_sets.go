@@ -137,7 +137,7 @@ func buildSetAnyAdapterBody(reallocIdx, innerIdx, nParams int) []byte {
 
 	b = storeDisc(b, lRet, 4, 1) // some(id)
 	b = append(b, 0x20, lRet, 0x20, lR)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
@@ -158,9 +158,9 @@ func buildSetAllNarrowAdapterBody(reallocIdx, innerIdx, nParams int) []byte {
 	alloc := newLocalAlloc(uint32(nParams)) //nolint:gosec // 2 or 3
 	lM := alloc.I64()                       // the bitmask, consumed as it is scanned
 	lRet := alloc.I32()
-	lOut := alloc.I32() // the id array
-	lN := alloc.I32()   // how many ids
-	lI := alloc.I32()   // write cursor
+	lOut := alloc.I32()  // the id array
+	lN := alloc.I32()    // how many ids
+	lNext := alloc.I32() // where the next id goes
 
 	var b []byte
 	b = alloc.EmitDecls(b)
@@ -183,66 +183,66 @@ func buildSetAllNarrowAdapterBody(reallocIdx, innerIdx, nParams int) []byte {
 	b = append(b, 0xA7) // i32.wrap_i64
 	b = append(b, 0x21, lN)
 
-	// out = realloc(4, n*4). A zero-length list still gets a pointer: the
-	// allocator's minimum block is a block, and a null data pointer for an
-	// empty list is not worth a special case.
-	b = append(b, 0x41, 0x00)
-	b = append(b, 0x41, 0x00)
-	b = append(b, 0x41, 0x04)
-	b = append(b, 0x20, lN)
-	b = append(b, 0x41, 0x02)
-	b = append(b, 0x74) // i32.shl — n*4
-	b = append(b, 0x10)
-	b = utils.AppendULEB128(b, uint32(reallocIdx))
-	b = append(b, 0x21, lOut)
-
-	b = appendIDScanFromMask(b, lM, lOut, lI)
+	b = emitListAlloc(b, reallocIdx, uint32(lN), uint32(lOut))
+	b = lset(lget(b, uint32(lOut)), uint32(lNext))
+	b = emitWordIDs(b, uint32(lM), uint32(lNext), nil)
 
 	b = append(b, 0x20, lRet, 0x20, lOut)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x20, lN)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
 }
 
-// appendIDScanFromMask writes the set bit indices of the i64 in lMask to
-// lOut as i32s, ascending, using lI as the write cursor. It CONSUMES lMask.
-//
-//	while m != 0 { out[i++] = ctz(m); m &= m - 1 }
-func appendIDScanFromMask(b []byte, lMask, lOut, lI byte) []byte {
-	b = append(b, 0x41, 0x00, 0x21, lI) // i = 0
-	b = append(b, 0x02, 0x40)           // block
-	b = append(b, 0x03, 0x40)           // loop
-	b = append(b, 0x20, lMask)
-	b = append(b, 0x50)       // i64.eqz
-	b = append(b, 0x0D, 0x01) // br_if 1 — no bits left
-	// out[i] = ctz(m)
-	b = append(b, 0x20, lOut)
-	b = append(b, 0x20, lI)
-	b = append(b, 0x41, 0x02)
-	b = append(b, 0x74) // i32.shl
-	b = append(b, 0x6A) // i32.add
-	b = append(b, 0x20, lMask)
-	b = append(b, 0x7A) // i64.ctz
-	b = append(b, 0xA7) // i32.wrap_i64
-	b = storeI32(b, 0)
-	// m &= m - 1 — clears the lowest set bit, so the loop runs once per HIT
-	b = append(b, 0x20, lMask)
-	b = append(b, 0x20, lMask)
-	b = append(b, 0x42, 0x01) // i64.const 1
-	b = append(b, 0x7D)       // i64.sub
-	b = append(b, 0x83)       // i64.and
-	b = append(b, 0x21, lMask)
-	b = append(b, 0x20, lI)
-	b = append(b, 0x41, 0x01)
-	b = append(b, 0x6A) // i32.add
-	b = append(b, 0x21, lI)
-	b = append(b, 0x0C, 0x00) // br 0
-	b = append(b, 0x0B)       // end loop
-	b = append(b, 0x0B)       // end block
-	return b
+// emitListAlloc leaves in lList a cabi_realloc block for the lN ids of a list.
+// A zero-length list still gets a pointer: the allocator's minimum block is a
+// block, and a null data pointer for an empty list is not worth a special case.
+func emitListAlloc(b []byte, reallocIdx int, lN, lList uint32) []byte {
+	b = i32c(i32c(i32c(b, 0), 0), 4)
+	b = append(i32c(lget(b, lN), 2), 0x74) // i32.shl: n × 4
+	b = utils.AppendULEB128(append(b, 0x10), uint32(reallocIdx))
+	return lset(b, lList)
+}
+
+// emitWordIDs writes the id of every set bit of the i64 in lWord, ascending, to
+// the addresses from lNext on, as i32s: base (nil for 0) pushes the id of bit
+// 0. Both locals are consumed: lWord ends 0, lNext past the last id. One turn
+// per HIT, not one per bit.
+func emitWordIDs(b []byte, lWord, lNext uint32, base func([]byte) []byte) []byte {
+	b = append(b, 0x02, 0x40, 0x03, 0x40)               // block; loop
+	b = append(lget(b, lWord), 0x50, 0x0D, 0x01)        // no bits left: out
+	b = append(lget(lget(b, lNext), lWord), 0x7A, 0xA7) // ctz, as i32
+	if base != nil {
+		b = append(base(b), 0x6A)
+	}
+	b = st32(b, 0)
+	b = lset(append(i32c(lget(b, lNext), 4), 0x6A), lNext)
+	b = append(i64c(lget(lget(b, lWord), lWord), 1), 0x7D, 0x83) // w & (w − 1)
+	b = lset(b, lWord)
+	return append(b, 0x0C, 0x00, 0x0B, 0x0B)
+}
+
+// emitBitmapIDs leaves in lList the list of the lN ids whose bits a bitmap of
+// words i64 words holds, ascending. The bitmap is at off past the address addr
+// pushes. lN = 0 reads no word. lNext and lW are i32 scratch, lWord i64.
+func emitBitmapIDs(b []byte, reallocIdx int, lN, lList, lNext, lW, lWord uint32, words int32,
+	addr func([]byte) []byte, off int32) []byte {
+	b = emitListAlloc(b, reallocIdx, lN, lList)
+	b = lset(lget(b, lList), lNext)
+	b = lset(i32c(b, 0), lW)
+	b = append(b, 0x02, 0x40)                              // block
+	b = append(lget(b, lN), 0x45, 0x0D, 0x00)              // none: out
+	b = append(b, 0x03, 0x40)                              // loop: words
+	b = append(i32c(lget(b, lW), words), 0x4E, 0x0D, 0x01) // past the last: out
+	b = append(i32c(lget(addr(b), lW), 3), 0x74, 0x6A)
+	b = lset(ld64(b, off), lWord)
+	b = emitWordIDs(b, lWord, lNext, func(b []byte) []byte {
+		return append(i32c(lget(b, lW), 6), 0x74)
+	})
+	b = lset(append(i32c(lget(b, lW), 1), 0x6A), lW)
+	return append(b, 0x0C, 0x00, 0x0B, 0x0B)
 }
 
 // buildSetAllWideAdapterBody emits the adapter for the WIDE `_all` form — more
@@ -257,17 +257,17 @@ func appendIDScanFromMask(b []byte, lMask, lOut, lI byte) []byte {
 // earlier call. idSpace is one past the largest id the set can report — NOT the
 // pattern count, which differs whenever the set selects a named subset.
 func buildSetAllWideAdapterBody(reallocIdx, innerIdx, nParams, idSpace int) []byte {
-	words := (idSpace + 31) / 32
-	bmBytes := words * 4
+	words := (idSpace + 63) / 64
+	bmBytes := words * 8
 
 	alloc := newLocalAlloc(uint32(nParams)) //nolint:gosec // 2 or 3
 	lRet := alloc.I32()
 	lBM := alloc.I32()
 	lN := alloc.I32()
 	lOut := alloc.I32()
-	lI := alloc.I32() // write cursor into out
-	lW := alloc.I32() // word index
-	lV := alloc.I32() // the word being scanned
+	lNext := alloc.I32() // where the next id goes
+	lW := alloc.I32()    // word index
+	lV := alloc.I64()    // the word being scanned
 
 	var b []byte
 	b = alloc.EmitDecls(b)
@@ -275,7 +275,7 @@ func buildSetAllWideAdapterBody(reallocIdx, innerIdx, nParams, idSpace int) []by
 	b = callRealloc(b, reallocIdx, 4, areaSetAll)
 	b = append(b, 0x21, lRet)
 
-	b = callRealloc(b, reallocIdx, 4, int32(bmBytes))
+	b = callRealloc(b, reallocIdx, 8, int32(bmBytes))
 	b = append(b, 0x21, lBM)
 	// memory.fill(bm, 0, bmBytes) — memory 0, which a component always owns.
 	b = append(b, 0x20, lBM)
@@ -304,79 +304,13 @@ func buildSetAllWideAdapterBody(reallocIdx, innerIdx, nParams, idSpace int) []by
 
 	b = storeDisc(b, lRet, 0, 0) // ok
 
-	// out = realloc(4, n*4)
-	b = append(b, 0x41, 0x00)
-	b = append(b, 0x41, 0x00)
-	b = append(b, 0x41, 0x04)
-	b = append(b, 0x20, lN)
-	b = append(b, 0x41, 0x02)
-	b = append(b, 0x74)
-	b = append(b, 0x10)
-	b = utils.AppendULEB128(b, uint32(reallocIdx))
-	b = append(b, 0x21, lOut)
-
-	// Walk the bitmap word by word, ctz within each word.
-	b = append(b, 0x41, 0x00, 0x21, lI)
-	b = append(b, 0x41, 0x00, 0x21, lW)
-	b = append(b, 0x02, 0x40) // block: words
-	b = append(b, 0x03, 0x40) // loop: words
-	b = append(b, 0x20, lW)
-	b = append(b, 0x41)
-	b = utils.AppendSLEB128(b, int32(words))
-	b = append(b, 0x4F)       // i32.ge_u
-	b = append(b, 0x0D, 0x01) // br_if 1 — done
-	// v = bm[w]
-	b = append(b, 0x20, lBM)
-	b = append(b, 0x20, lW)
-	b = append(b, 0x41, 0x02)
-	b = append(b, 0x74)
-	b = append(b, 0x6A)
-	b = loadI32(b, 0)
-	b = append(b, 0x21, lV)
-	b = append(b, 0x02, 0x40) // block: bits
-	b = append(b, 0x03, 0x40) // loop: bits
-	b = append(b, 0x20, lV)
-	b = append(b, 0x45)       // i32.eqz
-	b = append(b, 0x0D, 0x01) // br_if 1 — word exhausted
-	// out[i] = w*32 + ctz(v)
-	b = append(b, 0x20, lOut)
-	b = append(b, 0x20, lI)
-	b = append(b, 0x41, 0x02)
-	b = append(b, 0x74)
-	b = append(b, 0x6A)
-	b = append(b, 0x20, lW)
-	b = append(b, 0x41, 0x05)
-	b = append(b, 0x74) // w << 5
-	b = append(b, 0x20, lV)
-	b = append(b, 0x68) // i32.ctz
-	b = append(b, 0x6A) // i32.add
-	b = storeI32(b, 0)
-	// v &= v - 1 ; i++
-	b = append(b, 0x20, lV)
-	b = append(b, 0x20, lV)
-	b = append(b, 0x41, 0x01)
-	b = append(b, 0x6B) // i32.sub
-	b = append(b, 0x71) // i32.and
-	b = append(b, 0x21, lV)
-	b = append(b, 0x20, lI)
-	b = append(b, 0x41, 0x01)
-	b = append(b, 0x6A)
-	b = append(b, 0x21, lI)
-	b = append(b, 0x0C, 0x00) // br 0 — next bit
-	b = append(b, 0x0B)       // end loop: bits
-	b = append(b, 0x0B)       // end block: bits
-	b = append(b, 0x20, lW)
-	b = append(b, 0x41, 0x01)
-	b = append(b, 0x6A)
-	b = append(b, 0x21, lW)
-	b = append(b, 0x0C, 0x00) // br 0 — next word
-	b = append(b, 0x0B)       // end loop: words
-	b = append(b, 0x0B)       // end block: words
+	b = emitBitmapIDs(b, reallocIdx, uint32(lN), uint32(lOut), uint32(lNext), uint32(lW), uint32(lV),
+		int32(words), func(b []byte) []byte { return append(b, 0x20, lBM) }, 0)
 
 	b = append(b, 0x20, lRet, 0x20, lOut)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x20, lN)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
@@ -522,15 +456,15 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 	b = append(b, 0x0B)
 
 	b = append(b, 0x20, lRep, 0x20, lCopy)
-	b = storeI32(b, repInput)
+	b = st32(b, repInput)
 	b = append(b, 0x20, lRep, 0x20, pLen)
-	b = storeI32(b, repLen)
+	b = st32(b, repLen)
 	b = append(b, 0x20, lRep, 0x20, pStart)
-	b = storeI32(b, repPos)
+	b = st32(b, repPos)
 	b = append(b, 0x20, lRep, 0x20, lGate)
-	b = storeI32(b, repGate)
+	b = st32(b, repGate)
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, repDone)
+	b = st32(b, repDone)
 
 	// THE ANSWER CACHE, reserved here and freed by the dtor.
 	//
@@ -566,13 +500,13 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 	// had — which faulted on the first `next`, an out-of-bounds read through a
 	// cache pointer nothing had written.
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, repCache)
+	b = st32(b, repCache)
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, repCacheLen)
+	b = st32(b, repCacheLen)
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, repCacheFull)
+	b = st32(b, repCacheFull)
 	b = append(b, 0x20, lRep, 0x41, 0x00)
-	b = storeI32(b, repCacheOnly)
+	b = st32(b, repCacheOnly)
 
 	if cells > 0 || c.sweepCells > 0 {
 		if c.sweepCells > 0 {
@@ -598,7 +532,7 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 		b = append(b, 0x58)       // i64.le_u -> within budget
 		b = append(b, 0x04, 0x40) // if
 		b = append(b, 0x20, lRep, 0x20, lBytes, 0xA7)
-		b = storeI32(b, repCacheOnly)
+		b = st32(b, repCacheOnly)
 		if c.sweepCells > 0 {
 			// The region: the cache's part 8-aligned, then the sweep's when it
 			// is within the budget too — each part on its own, the rule every
@@ -619,14 +553,14 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 		// (max_memory) declines the cache rather than trapping — when the
 		// module asks for it, and most drives never do.
 		b = append(b, 0x20, lRep, 0x20, lBytes, 0xA7)
-		b = storeI32(b, repCacheFull)
+		b = st32(b, repCacheFull)
 		b = callRealloc(b, reallocIdx, 4, int32(ckptHdrBytes))
 		b = append(b, 0x21, lCache)
 		b = append(b, 0x20, lRep, 0x20, lCache)
-		b = storeI32(b, repCache)
+		b = st32(b, repCache)
 		b = append(b, 0x20, lRep, 0x41)
 		b = utils.AppendSLEB128(b, int32(ckptHdrBytes))
-		b = storeI32(b, repCacheLen)
+		b = st32(b, repCacheLen)
 		// Zero the header and stamp the stride. The allocator hands back reused
 		// memory, so a drive inheriting a stale `ready` would serve another
 		// scan's blocks.
@@ -634,10 +568,10 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 		b = utils.AppendSLEB128(b, int32(ckptHdrBytes))
 		b = append(b, 0xFC, 0x0B, 0x00) // memory.fill
 		b = append(b, 0x20, lCache, 0x20, lK, 0xA7)
-		b = storeI32(b, ckptHdrStride)
+		b = st32(b, ckptHdrStride)
 		b = append(b, 0x20, lCache, 0x41)
 		b = utils.AppendSLEB128(b, int32(abi.OverlapCacheLazy))
-		b = storeI32(b, ckptHdrLazy)
+		b = st32(b, ckptHdrLazy)
 		b = append(b, 0x0B)
 	}
 
@@ -653,22 +587,22 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 		b = utils.AppendSLEB128(b, n)
 		b = append(b, 0xFC, 0x0B, 0x00) // memory.fill
 		b = append(b, 0x20, lRep, 0x20, lCopy)
-		b = storeI32(b, repBlocks)
+		b = st32(b, repBlocks)
 		b = append(b, 0x20, lRep, 0x41)
 		b = utils.AppendSLEB128(b, int32(c.blocks)) //nolint:gosec // a small count
-		b = storeI32(b, repScratch+abi.FindScratchBlocksCountOff)
+		b = st32(b, repScratch+abi.FindScratchBlocksCountOff)
 	}
 	b = append(b, 0x20, lRep, 0x41)
 	b = utils.AppendSLEB128(b, magic)
-	b = storeI32(b, repScratch+abi.FindScratchMagicOff)
+	b = st32(b, repScratch+abi.FindScratchMagicOff)
 	b = append(b, 0x20, lRep, 0x20, lGate)
-	b = storeI32(b, repScratch+abi.FindScratchGateOff)
+	b = st32(b, repScratch+abi.FindScratchGateOff)
 	b = append(b, 0x20, lRep, 0x20, lRep)
-	b = loadI32(b, repCache)
-	b = storeI32(b, repScratch+abi.FindScratchCacheOff)
+	b = ld32(b, repCache)
+	b = st32(b, repScratch+abi.FindScratchCacheOff)
 	b = append(b, 0x20, lRep, 0x20, lRep)
-	b = loadI32(b, repCacheLen)
-	b = storeI32(b, repScratch+abi.FindScratchCacheLenOff)
+	b = ld32(b, repCacheLen)
+	b = st32(b, repScratch+abi.FindScratchCacheLenOff)
 
 	// Detach: the chain goes back to what it held on entry, so the blocks above
 	// belong to the handle and not to this call.
@@ -708,15 +642,7 @@ func buildSetScannerCtorBody(c setScannerCtor) []byte {
 // see emitPatReleaseFinished for why.
 func emitSetReleaseFinished(b []byte, pRep byte, freeIdx int, blocks []SearchSize, lTmp byte) []byte {
 	release := func(b []byte, base func([]byte) []byte, at int) []byte {
-		b = base(b)
-		b = loadI32(b, at)
-		b = append(b, 0x22, lTmp, 0x04, 0x40) // if it is still held
-		b = append(b, 0x20, lTmp, 0x10)
-		b = utils.AppendULEB128(b, uint32(freeIdx))
-		b = base(b)
-		b = append(b, 0x41, 0x00)
-		b = storeI32(b, at)
-		return append(b, 0x0B)
+		return emitReleaseHeld(b, base, at, freeIdx, uint32(lTmp))
 	}
 	rep := func(b []byte) []byte { return append(b, 0x20, pRep) }
 	for _, off := range []int{repInput, repGate, repCache} {
@@ -724,7 +650,7 @@ func emitSetReleaseFinished(b []byte, pRep byte, freeIdx int, blocks []SearchSiz
 	}
 	blockArray := func(b []byte) []byte {
 		b = append(b, 0x20, pRep)
-		return loadI32(b, repBlocks)
+		return ld32(b, repBlocks)
 	}
 	for k, sz := range blocks {
 		if sz.NotesBytes > 0 {
@@ -762,7 +688,7 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	// malformed cache, 4 out of order), and the error-code discriminants are 0,
 	// 1 and 2, so the byte to write back is state - 2.
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repDone)
+	b = ld32(b, repDone)
 	b = append(b, 0x22, lN)
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, lN, 0x41, 0x02, 0x4E) // state >= 2 -> an error to repeat
@@ -774,9 +700,9 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 
@@ -788,11 +714,11 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	}
 	// find(input, len, pos, gate, out, PATTERN_COUNT)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repInput)
+	b = ld32(b, repInput)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repLen)
+	b = ld32(b, repLen)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repPos)
+	b = ld32(b, repPos)
 	// The descriptor's ADDRESS, not the gate pointer: the export dereferences.
 	b = append(b, 0x20, pRep)
 	b = append(b, 0x41)
@@ -836,7 +762,7 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	b = append(b, 0x6A)             // i32.add: 0, 1 or 2
 	b = append(b, 0x21, lN)
 	b = append(b, 0x20, pRep, 0x20, lN, 0x41, 0x02, 0x6A)
-	b = storeI32(b, repDone)
+	b = st32(b, repDone)
 	b = emitSetReleaseFinished(b, pRep, freeIdx, blocks, lTmp)
 	b = storeDisc(b, lRet, 0, 1)
 	b = append(b, 0x20, lRet)
@@ -850,39 +776,39 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 	b = append(b, 0x45) // i32.eqz
 	b = append(b, 0x04, 0x40)
 	b = append(b, 0x20, pRep, 0x41, 0x01)
-	b = storeI32(b, repDone)
+	b = st32(b, repDone)
 	b = emitSetReleaseFinished(b, pRep, freeIdx, blocks, lTmp)
 	b = append(b, 0x20, lRet, 0x20, lOut)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x41, 0x00)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet, 0x0F)
 	b = append(b, 0x0B)
 
 	// pos = out[0].start + 1
 	b = append(b, 0x20, pRep)
 	b = append(b, 0x20, lOut)
-	b = loadI32(b, 4)
+	b = ld32(b, 4)
 	b = append(b, 0x41, 0x01)
 	b = append(b, 0x6A)
-	b = storeI32(b, repPos)
+	b = st32(b, repPos)
 	// give allocates (len + 1) × nb zeroed bytes for block k's field at
 	// ptrOff (size at capOff) when cond — which reads the block from lBlk —
 	// holds and the field is still empty.
 	give := func(b []byte, k int, cond func([]byte) []byte, ptrOff, capOff, nb int) []byte {
 		b = append(b, 0x20, pRep)
-		b = loadI32(b, repBlocks)
+		b = ld32(b, repBlocks)
 		b = append(b, 0x41)
 		b = utils.AppendSLEB128(b, int32(k*abi.SearchBlockBytes)) //nolint:gosec // a small offset
 		b = append(b, 0x6A, 0x21, lBlk)
 		b = cond(b)
 		b = append(b, 0x04, 0x40) // if it needs one
 		b = append(b, 0x20, lBlk)
-		b = loadI32(b, ptrOff)
+		b = ld32(b, ptrOff)
 		b = append(b, 0x45, 0x04, 0x40) // if none yet
 		b = emitGiveSearchMemory(b, func(b []byte) []byte {
 			b = append(b, 0x20, pRep)
-			return loadI32(b, repLen)
+			return ld32(b, repLen)
 		}, int32(nb), ptrOff, capOff, reallocIdx, heapGlobal, classHeadsBase, callListGlobal, //nolint:gosec // a small size
 			lBlk, lSz, lP, lChain, lSz64, lNeed)
 		return append(b, 0x0B, 0x0B)
@@ -891,22 +817,22 @@ func buildSetScannerNextBodyBlocks(reallocIdx, freeIdx, findIdx, patternCount in
 		if sz.NotesBytes > 0 {
 			b = give(b, k, func(b []byte) []byte {
 				b = append(b, 0x20, lBlk)
-				return loadI32(b, abi.SearchArmedOff)
+				return ld32(b, abi.SearchArmedOff)
 			}, abi.SearchNotesOff, abi.SearchNotesCapOff, sz.NotesBytes)
 		}
 		if sz.BTMemoBytes > 0 {
 			b = give(b, k, func(b []byte) []byte {
 				b = append(b, 0x20, lBlk)
-				b = loadI32(b, abi.SearchBTStateOff)
+				b = ld32(b, abi.SearchBTStateOff)
 				return append(b, 0x41, abi.SearchBTTripped, 0x46)
 			}, abi.SearchBTMemoOff, abi.SearchBTMemoCapOff, sz.BTMemoBytes)
 		}
 	}
 
 	b = append(b, 0x20, lRet, 0x20, lOut)
-	b = storeI32(b, 4)
+	b = st32(b, 4)
 	b = append(b, 0x20, lRet, 0x20, lN)
-	b = storeI32(b, 8)
+	b = st32(b, 8)
 	b = append(b, 0x20, lRet)
 	b = append(b, 0x0B)
 	return b
@@ -927,14 +853,14 @@ func emitSetScannerGrantCache(b []byte, pRep, lN byte, reallocIdx, freeIdx int, 
 	b = utils.AppendSLEB128(b, int32(abi.OverlapCacheWanted))
 	b = append(b, 0x46, 0x04, 0x40) // i32.eq; if
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCacheFull)
+	b = ld32(b, repCacheFull)
 	b = append(b, 0x22, lSz, 0xAD, 0x21, lSz64) // tee; i64.extend_i32_u
 	b = emitTryReserve(b, heapGlobal, classHeadsBase, lSz64, lNeed)
 	b = append(b, 0x45, 0x04, 0x40) // i32.eqz; if the whole cannot be served
 	// The cache's part alone, when it is smaller: a program sweep's part
 	// follows it.
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCacheOnly)
+	b = ld32(b, repCacheOnly)
 	b = append(b, 0x22, lP, 0x20, lSz, 0x49, 0x04, 0x40) // tee; i32.lt_u; if
 	b = append(b, 0x20, lP, 0x22, lSz, 0xAD, 0x21, lSz64)
 	b = emitTryReserve(b, heapGlobal, classHeadsBase, lSz64, lNeed)
@@ -942,38 +868,32 @@ func emitSetScannerGrantCache(b []byte, pRep, lN byte, reallocIdx, freeIdx int, 
 	b = append(b, 0x05, 0x41, 0x00, 0x21, lSz, 0x0B)             // else: none
 	b = append(b, 0x0B)
 	b = append(b, 0x20, lSz, 0x04, 0x40) // if a region can be served
-	b = append(b, 0x23)
-	b = utils.AppendULEB128(b, callListGlobal)
-	b = append(b, 0x21, lChain)
-	b = callReallocDyn(b, reallocIdx, 4, lSz)
-	b = append(b, 0x21, lP)
-	b = append(b, 0x20, lChain, 0x24) // detach: the scanner owns it
-	b = utils.AppendULEB128(b, callListGlobal)
+	b = emitDetachedAlloc(b, reallocIdx, 4, callListGlobal, uint32(lSz), uint32(lP), uint32(lChain))
 	// memory.copy(region, header, 48), then the copy's lazy word cleared.
 	b = append(b, 0x20, lP, 0x20, pRep)
-	b = loadI32(b, repCache)
+	b = ld32(b, repCache)
 	b = append(b, 0x41)
 	b = utils.AppendSLEB128(b, int32(ckptHdrBytes))
 	b = append(b, 0xFC, 0x0A, 0x00, 0x00)
 	b = append(b, 0x20, lP, 0x41, 0x00)
-	b = storeI32(b, ckptHdrLazy)
+	b = st32(b, ckptHdrLazy)
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCache)
+	b = ld32(b, repCache)
 	b = append(b, 0x10)
 	b = utils.AppendULEB128(b, uint32(freeIdx))
 	for _, off := range []int{repCache, repScratch + abi.FindScratchCacheOff} {
 		b = append(b, 0x20, pRep, 0x20, lP)
-		b = storeI32(b, off)
+		b = st32(b, off)
 	}
 	for _, off := range []int{repCacheLen, repScratch + abi.FindScratchCacheLenOff} {
 		b = append(b, 0x20, pRep, 0x20, lSz)
-		b = storeI32(b, off)
+		b = st32(b, off)
 	}
 	b = append(b, 0x05) // else: none — the lazy word cleared in place
 	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCache)
+	b = ld32(b, repCache)
 	b = append(b, 0x41, 0x00)
-	b = storeI32(b, ckptHdrLazy)
+	b = st32(b, ckptHdrLazy)
 	b = append(b, 0x0B)
 	b = append(b, 0x0C, 0x01) // br to the loop
 	return append(b, 0x0B)
@@ -994,29 +914,27 @@ func buildSetScannerDtorBodyBlocks(freeIdx int, blocks []SearchSize) []byte {
 	const pRep = 0x00
 	var b []byte
 	b = newLocalAlloc(1).EmitDecls(b) // no locals
-	free := func(b []byte, at int) []byte {
-		b = append(b, 0x20, pRep)
-		b = loadI32(b, repBlocks)
-		b = loadI32(b, at)
-		b = append(b, 0x04, 0x40) // if the block was given one
-		b = append(b, 0x20, pRep)
-		b = loadI32(b, repBlocks)
-		b = loadI32(b, at)
-		b = append(b, 0x10)
-		b = utils.AppendULEB128(b, uint32(freeIdx))
+	rep := func(b []byte) []byte { return append(b, 0x20, pRep) }
+	blockArray := func(b []byte) []byte { return ld32(rep(b), repBlocks) }
+	// cm_free reads the block's class out of the word BELOW the pointer, so
+	// handing it null reads address -8 and traps: every pointer that can be
+	// null is tested.
+	free := func(b []byte, base func([]byte) []byte, at int) []byte {
+		b = append(ld32(base(b), at), 0x04, 0x40) // if it is held
+		b = utils.AppendULEB128(append(ld32(base(b), at), 0x10), uint32(freeIdx))
 		return append(b, 0x0B)
 	}
 	for k, sz := range blocks {
 		if sz.NotesBytes > 0 {
-			b = free(b, k*abi.SearchBlockBytes+abi.SearchNotesOff)
+			b = free(b, blockArray, k*abi.SearchBlockBytes+abi.SearchNotesOff)
 		}
 		if sz.BTMemoBytes > 0 {
-			b = free(b, k*abi.SearchBlockBytes+abi.SearchBTMemoOff)
+			b = free(b, blockArray, k*abi.SearchBlockBytes+abi.SearchBTMemoOff)
 		}
 	}
 	if len(blocks) > 0 {
 		b = append(b, 0x20, pRep)
-		b = loadI32(b, repBlocks)
+		b = ld32(b, repBlocks)
 		b = append(b, 0x10)
 		b = utils.AppendULEB128(b, uint32(freeIdx))
 	}
@@ -1025,28 +943,9 @@ func buildSetScannerDtorBodyBlocks(freeIdx int, blocks []SearchSize) []byte {
 	// finished scanner released all three (emitSetReleaseFinished), and the cache
 	// is null from the start for a set with no sweep or a region over budget. So
 	// every one of them needs a guard.
-	//
-	// cm_free reads the block's class out of the word BELOW the pointer, so
-	// handing it null reads address -8 and traps. It faulted on the first drive
-	// of every non-overlapping component set.
-	for _, off := range []int{repInput, repGate} {
-		b = append(b, 0x20, pRep)
-		b = loadI32(b, off)
-		b = append(b, 0x04, 0x40)
-		b = append(b, 0x20, pRep)
-		b = loadI32(b, off)
-		b = append(b, 0x10)
-		b = utils.AppendULEB128(b, uint32(freeIdx))
-		b = append(b, 0x0B)
+	for _, off := range []int{repInput, repGate, repCache} {
+		b = free(b, rep, off)
 	}
-	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCache)
-	b = append(b, 0x04, 0x40) // if the cache pointer is non-null
-	b = append(b, 0x20, pRep)
-	b = loadI32(b, repCache)
-	b = append(b, 0x10)
-	b = utils.AppendULEB128(b, uint32(freeIdx))
-	b = append(b, 0x0B)
 	b = append(b, 0x20, pRep)
 	b = append(b, 0x10)
 	b = utils.AppendULEB128(b, uint32(freeIdx))

@@ -539,7 +539,7 @@ func emitTDFAUTF8Skip(b []byte, info tdfaUTF8SkipInfo, mainDepth uint32, localPo
 	b = append(b, 0x0B)
 	// chunk = v128.load(ptr + pos)
 	b = append(b, 0x20, 0x00, 0x20, pos, 0x6A, 0xFD, 0x00, 0x00, 0x00, 0x21, chunk)
-	b = emitBulkSkipExitMask(b, info.exitBytes, chunk)
+	b = emitShuftiMask(b, info.exitBytes, chunk, false)
 	b = append(b, 0x21, mask)
 	// An all-ASCII chunk: stop at the first exit byte, or take all 16.
 	b = append(b, 0x20, chunk, 0xFD, 0x64, 0x45, 0x04, 0x40)

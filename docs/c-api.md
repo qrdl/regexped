@@ -509,7 +509,9 @@ int  error_lines_set_notes(rx_error_lines_stream_t *s, unsigned char *buf, size_
 
 `_step` returns `RX_STEP_MATCH` (the match in `*m`; a set's `find` fills an
 `rx_set_match_t`, and `scan_*` / `match_*` streams an `int *id`),
-`RX_STEP_NEED_INPUT` (a find stream's keep count in `m->start`), `RX_STEP_DONE`,
+`RX_STEP_NEED_INPUT` (a find stream's keep count in `m->start`, and a
+`match_prefix` stream's — rebase's floor, its answer coming from the push that
+decides it: [streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)), `RX_STEP_DONE`,
 or a negative error. `_push` returns the bytes taken — fewer than `len` when
 the input buffer is at `max_input_buffer`: step, then push the rest —
 `RX_PUSH_COMPLETE` (test it BEFORE the error test: it is negative and not an

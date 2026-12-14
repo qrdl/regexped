@@ -1,8 +1,15 @@
 package compile
 
 import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/qrdl/regexped/config"
 )
@@ -139,7 +146,7 @@ func TestStreamCompileErrors(t *testing.T) {
 	}
 	// A notes record over 255 bytes.
 	d := sp.find
-	d.rows = make([]int32, 8*maxNotesRecordBytes+1)
+	d.rows = make([]int32, 8*maxNotesBytesPerPos+1)
 	if _, err := checkReadPast(d, `pattern "p"`, "", streamOn("unbounded_buffer", "64KB")); err == nil ||
 		!strings.Contains(err.Error(), "256 bytes of notes per kept byte") || !strings.Contains(err.Error(), "simplify the pattern") {
 		t.Errorf("notes record: %v", err)
@@ -198,11 +205,30 @@ func TestStreamSetErrors(t *testing.T) {
 // TestStreamProductLimits: products refuse past their limit, and the greedy
 // partition starts a new group when one does not fit.
 func TestStreamProductLimits(t *testing.T) {
-	a := sfBuildTest(t, `foo`, false, 4096, false)
-	b := sfBuildTest(t, `bar\b`, false, 4096, false)
-	if buildStreamProduct([]*streamAuto{a, b}, []int{0, 1}, 0) != nil || buildStreamProduct([]*streamAuto{a, b}, []int{0, 1}, 3) != nil {
+	d := sfBuildTest(t, `abcd|ab`, false, 4096, false)
+	a := sfBuildTest(t, `foo`, false, 4096, false).lockstep(4096)
+	b := d.lockstep(4096)
+	if buildStreamProduct([]*lockAuto{a, b}, []int{0, 1}, 0) != nil || buildStreamProduct([]*lockAuto{a, b}, []int{0, 1}, 3) != nil {
 		t.Error("product built past its limit")
 	}
+	if n := len(b.nregs); d.lockstep(0) != nil || d.lockstep(n-1) != nil || d.lockstep(n) == nil {
+		t.Errorf("a lockstep automaton of %d states: built past its limit, or refused at it", n)
+	}
+	n := 0
+	for _, act := range buildStreamProduct([]*lockAuto{a, b}, []int{0, 1}, 4096).actions {
+		n += act.ops()
+	}
+	func() {
+		defer func(v int) { streamProductMaxOps = v }(streamProductMaxOps)
+		streamProductMaxOps = n
+		if buildStreamProduct([]*lockAuto{a, b}, []int{0, 1}, 4096) == nil {
+			t.Errorf("a product of %d operations refused at its limit", n)
+		}
+		streamProductMaxOps = n - 1
+		if buildStreamProduct([]*lockAuto{a, b}, []int{0, 1}, 4096) != nil {
+			t.Errorf("a product of %d operations built past its limit", n)
+		}
+	}()
 	ea, _ := buildExistAutoTest(t, `foo`)
 	if buildExistProduct([]*existAuto{ea}, []int{0}, 0) != nil || buildExistProduct([]*existAuto{ea, ea}, []int{0, 1}, 2) != nil {
 		t.Error("existence product built past its limit")
@@ -217,6 +243,131 @@ func TestStreamProductLimits(t *testing.T) {
 		}
 	}()
 	partitionGreedy([]int{0}, func([]int) (int, bool) { return 0, false })
+}
+
+// TestStreamSetProductOps: the operations limit splits a set whose one product
+// was over WebAssembly's function size cap, and a member over the limit alone
+// runs side by side.
+func TestStreamSetProductOps(t *testing.T) {
+	yml := "import_module: t\npatterns: []\nsets:\n  - name: s\n    find: sf\n    unicode: false\n" +
+		"    streaming: {unbounded_buffer: 64KiB}\n    regexps:\n"
+	for _, p := range []string{`\w+@\w|\w`, `\d[^\n]\w`, `[^@][^\n]\d.`, `0x[0-9a-f]{1,4}h|0`,
+		`-?\d{1,3}(?:\.\d{1,3})?`, `(?:\w\W){1,2}\d|\w`, `[^;]=\w{1,3};|[^;]`, `[^x]\w\d`,
+		`[^\n]\s\d\d`, `[a-f]{2,4}x|[a-f]`, `[A-Z][a-z]\d|[A-Z]`} {
+		yml += "      - '" + p + "'\n"
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func() *streamSet {
+		t.Helper()
+		ss, err := buildStreamSet(cfg, cfg.Sets[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(ss.findSide)
+		for _, p := range ss.findProducts {
+			n += len(p.members)
+			if ops := productOps(p); ops > streamProductMaxOps {
+				t.Errorf("a product of %d operations, over %d", ops, streamProductMaxOps)
+			}
+		}
+		if n != 11 {
+			t.Errorf("%d members placed, want 11", n)
+		}
+		return ss
+	}
+	side := len(build().findSide)
+	if n := len(build().findProducts); n < 2 {
+		t.Errorf("%d products, want the set split", n)
+	}
+	if _, _, err := CompileFile(cfg, ""); err != nil {
+		t.Errorf("the split set does not compile: %v", err)
+	}
+	defer func(v int) { streamProductMaxOps = v }(streamProductMaxOps)
+	streamProductMaxOps = 20
+	if n := len(build().findSide); n <= side {
+		t.Errorf("%d members side by side under a limit of 20 operations, %d under the default", n, side)
+	}
+}
+
+// productOps is p's operations as the budget counts them: every distinct
+// action, its transitions' and its states' end-of-input emits.
+func productOps(p *streamProduct) int {
+	seen := map[string]bool{}
+	ops := 0
+	add := func(a spAction) {
+		if k := a.key(); !a.empty() && !seen[k] {
+			seen[k] = true
+			ops += a.ops()
+		}
+	}
+	for _, a := range p.actions {
+		add(a)
+	}
+	for _, e := range p.eof {
+		add(spAction{emit: e})
+	}
+	return ops
+}
+
+// TestStreamSetProductOpsEOF: a product's end-of-input emits count against
+// the operations limit. Fourteen members that each match at the end of the
+// input, under max_states 65,536, built ONE product whose next function was
+// 15,529,780 bytes — twice WebAssembly's cap — because only the transitions'
+// actions were counted; counted, the set splits and compiles. Past the limit
+// (raised here), the compile is refused naming the set's stream function and
+// the streaming setting, not a Backtracking body.
+func TestStreamSetProductOpsEOF(t *testing.T) {
+	yml := "import_module: t\npatterns: []\nsets:\n  - name: s\n    find: sf\n" +
+		"    streaming: {max_states: 65536}\n    regexps:\n"
+	for x := 'a'; x <= 'n'; x++ {
+		yml += "      - '[a-n]*" + string(x) + "[a-n]*\\z'\n"
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := buildStreamSet(cfg, cfg.Sets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(ss.findSide)
+	for _, p := range ss.findProducts {
+		n += len(p.members)
+		if ops := productOps(p); ops > streamProductMaxOps {
+			t.Errorf("a product of %d operations, over %d", ops, streamProductMaxOps)
+		}
+	}
+	if n != 14 || len(ss.findProducts) < 2 {
+		t.Errorf("%d members placed in %d products, want 14 split over 2 or more", n, len(ss.findProducts))
+	}
+	if _, _, err := CompileFile(cfg, ""); err != nil {
+		t.Fatalf("the split set does not compile: %v", err)
+	}
+	defer func(v int) { streamProductMaxOps = v }(streamProductMaxOps)
+	streamProductMaxOps = 1 << 30
+	_, _, err = CompileFile(cfg, "")
+	if !errors.Is(err, ErrFunctionTooLarge) {
+		t.Fatalf("one product past the cap: err = %v, want ErrFunctionTooLarge", err)
+	}
+	for _, w := range []string{`stream function generated for set "s"`, "streaming: {max_states: N}"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("error lacks %q: %v", w, err)
+		}
+	}
+	if strings.Contains(err.Error(), "max_bt_instructions") {
+		t.Errorf("error blames a Backtracking body: %v", err)
+	}
 }
 
 func buildExistAutoTest(t *testing.T, p string) (*existAuto, resolvedProg) {
@@ -245,22 +396,86 @@ func buildAnchoredAutoTest(t *testing.T, p string) *anchoredAuto {
 	return a
 }
 
-// TestStreamLockstep: which find automata a product can step.
+// TestStreamLockstep: which find automata a product can step, and how many
+// searches a state of one carries.
 func TestStreamLockstep(t *testing.T) {
 	for _, c := range []struct {
 		p       string
 		uni, an bool
-		want    bool
+		layers  int // 0: no lockstep automaton
 	}{
-		{`foo`, false, false, true},
-		{`abcd|ab`, false, false, false}, // read-past 2
-		{`a\w*z|a`, false, false, false}, // unbounded
-		{`foo`, false, true, false},      // anchored
-		{`x*`, true, false, false},       // pending starts
+		{`foo`, false, false, 1},
+		{`x*`, false, false, 1},      // records on every byte
+		{`abcd|ab`, false, false, 2}, // read-past 2
+		{`abababab|a|b`, false, false, 7},
+		{`\p{Cyrillic}+`, true, false, 2}, // read-past 2: the next character's bytes
+		{`a\w*z|a`, false, false, 0},      // unbounded
+		{`foo`, false, true, 0},           // anchored
+		{`x*`, true, false, 0},            // pending starts
 	} {
-		d := sfBuildTest(t, c.p, c.uni, 16384, c.an)
-		if got := d.lockstepOK(); got != c.want {
-			t.Errorf("%q (unicode %v, anchored %v): lockstep %v, want %v", c.p, c.uni, c.an, got, c.want)
+		l := sfBuildTest(t, c.p, c.uni, 16384, c.an).lockstep(16384)
+		got := 0
+		if l != nil {
+			got = l.layers
+		}
+		if got != c.layers {
+			t.Errorf("%q (unicode %v, anchored %v): %d layers, want %d", c.p, c.uni, c.an, got, c.layers)
+		}
+	}
+}
+
+// TestStreamLockstepMatchesGo: products of members that read several bytes
+// past a match before it is decided — matches inside the bytes read past one,
+// longer matches that drop them, assertions there, the input's end at every
+// point — report what Go reports.
+func TestStreamLockstepMatchesGo(t *testing.T) {
+	for _, c := range []struct {
+		patterns []string
+		alphabet string
+		uni      bool
+	}{
+		{[]string{`abcd|ab`, `bc|c`, `abababab|a|b`}, "abcd", false},
+		{[]string{`a(?:bcde)?`, `b(?:cdef|cd)?`, `[a-f]{3}|[a-f]`}, "abcdef", false},
+		{[]string{`(?:ab){1,3}c|ab|b`, `(?:aba|b){1,2}b|a`}, "abc", false},
+		{[]string{`ab \bcd|ab\b|a`, `(?:a\B|b)b|b`}, "ab cd", false},
+		{[]string{`(?m)a\nb$|a$|\n`, `(?m)^ab\n^a|^a`}, "ab\n", false},
+		{[]string{`(?:abc|)`, `(?:a|b)?(?:ab)?`, `(?:aab|a*?)b?`}, "abc", false},
+		{[]string{`\p{Cyrillic}+`, `я|яз`, `[а-я]{2}ok|[а-я]`, `[^a-z]я|.`}, "яжokz中", true},
+		{[]string{`\pL{3}|\pL`, `😀ж|😀|ж`}, "aж中😀 ", true},
+	} {
+		locks, members := make([]*lockAuto, len(c.patterns)), make([]int, len(c.patterns))
+		res := make([]*regexp.Regexp, len(c.patterns))
+		past := 0
+		for i, p := range c.patterns {
+			d := sfBuildTest(t, p, c.uni, 16384, false)
+			past = max(past, d.readPast())
+			if locks[i] = d.lockstep(16384); locks[i] == nil {
+				t.Fatalf("%q: no lockstep automaton", p)
+			}
+			members[i], res[i] = i, regexp.MustCompile(p)
+		}
+		if past < 2 {
+			t.Errorf("%q: no member reads past a match", c.patterns)
+		}
+		p := buildStreamProduct(locks, members, 1<<20)
+		ss := &streamSet{findProducts: []*streamProduct{minimizeStreamProduct(p)}}
+		r := rand.New(rand.NewSource(1))
+		letters := []rune(c.alphabet)
+		for trial := 0; trial < 4000; trial++ {
+			var in []byte
+			for n := r.Intn(14); n > 0; n-- {
+				in = utf8.AppendRune(in, letters[r.Intn(len(letters))])
+			}
+			got := setFindAll(ss, len(c.patterns), in, []int{r.Intn(len(in) + 1)}, false)
+			for i, re := range res {
+				var want [][2]int
+				for _, m := range re.FindAllIndex(in, -1) {
+					want = append(want, [2]int{m[0], m[1]})
+				}
+				if fmt.Sprint(got[i]) != fmt.Sprint(want) {
+					t.Fatalf("%q of %q over %q: %v, Go %v", c.patterns[i], c.patterns, in, got[i], want)
+				}
+			}
 		}
 	}
 }
@@ -294,6 +509,57 @@ func TestStreamDecoder(t *testing.T) {
 	}
 	if len(cats) != 13 {
 		t.Errorf("%d byte categories, want 13", len(cats))
+	}
+
+	// The decoder, utf8LeadLen and utf8Sequences say the same thing about
+	// every lead byte and every byte after it.
+	for lead := 0; lead < 256; lead++ {
+		var seq [][2]byte
+		for _, s := range utf8Sequences {
+			if lead >= int(s[0][0]) && lead <= int(s[0][1]) {
+				seq = s
+			}
+		}
+		if n := utf8LeadLen(byte(lead)); n != max(len(seq), 1) {
+			t.Errorf("utf8LeadLen(%#x) = %d, want %d", lead, n, max(len(seq), 1))
+		}
+		u := u8Lead(lead)
+		if seq == nil {
+			if u != u8None {
+				t.Errorf("u8Lead(%#x) = %d, want none", lead, u)
+			}
+			continue
+		}
+		for i, r := range seq[1:] {
+			after := u
+			for c := 0; c < 256; c++ {
+				n, brk, done := u8Step(u, c)
+				in, last := c >= int(r[0]) && c <= int(r[1]), i == len(seq)-2
+				if brk == in || done != (in && last) {
+					t.Errorf("after %#x, byte %d = %#x: brk %v done %v, the sequence's range %v", lead, i+1, c, brk, done, r)
+				}
+				if in {
+					after = n
+				}
+			}
+			u = after
+		}
+	}
+	// Bytes of one category are alike in every state.
+	first := map[byte]int{}
+	for c := 0; c < 256; c++ {
+		f, ok := first[u8Category(c)]
+		if !ok {
+			first[u8Category(c)] = c
+			continue
+		}
+		for u := u8None; u < u8States; u++ {
+			n, b, d := u8Step(u, c)
+			fn, fb, fd := u8Step(u, f)
+			if n != fn || b != fb || d != fd {
+				t.Errorf("bytes %#x and %#x share a category and differ in state %d", f, c, u)
+			}
+		}
 	}
 	for k, want := range map[int8]rune{skBound: -1, skWord: 'a', skNL: '\n', skOther: ' '} {
 		if streamKindRune(k) != want || k != skBound && streamKind(int(want)) != k {

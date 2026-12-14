@@ -30,16 +30,15 @@ func streamTypeName(funcName string) string {
 	return strings.TrimSuffix(iterTypeName(funcName), "Iter") + "Stream"
 }
 
-// rustStreamErrors are the error variants a streaming config's Error gains,
-// with their Display text (derived names: the abi constants').
-var rustStreamErrors = []struct{ name, doc, msg string }{
-	{"StreamFinished", "push or finish after finish.", "regexped: the stream is finished: push or finish after finish"},
-	{"BelowFloor", "rebase(y) with y below the keep count; nothing changed.", "regexped: rebase below the stream's floor (the keep count); nothing changed"},
-	{"PositionOverflow", "a push would take a position past 2^32 - 1; nothing taken: rebase first.", "regexped: a stream position would pass 2^32 - 1; rebase first"},
-	{"UnboundedBufferCap", "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.", "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
-	{"RebaseNotNow", "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.", "regexped: rebase is allowed only on a new stream or after NeedInput, before a push takes a byte"},
-	{"AttemptTooOld", "an attempt has been alive for more than 2^31 bytes. The stream is dead.", "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
-	{"Stream(i32)", "a stream status this stub does not know: the module was built from another config.", ""},
+// rustStreamErrorDocs document the error variants a streaming config's Error
+// gains.
+var rustStreamErrorDocs = map[string]string{
+	"StreamFinished":     "push or finish after finish.",
+	"BelowFloor":         "rebase(y) with y below the keep count; nothing changed.",
+	"PositionOverflow":   "a push would take a position past 2^32 - 1; nothing taken: rebase first.",
+	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
+	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
+	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;
@@ -48,13 +47,12 @@ var rustStreamErrors = []struct{ name, doc, msg string }{
 func rustStreamErrorPreamble(statusMap bool) string {
 	p := rustErrorPreamble()
 	var vars, arms strings.Builder
-	for _, e := range rustStreamErrors {
-		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", e.doc, e.name)
-		if e.msg != "" {
-			fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, e.msg)
-		}
+	for _, e := range streamErrors {
+		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", rustStreamErrorDocs[e.name], e.name)
+		fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, strings.Replace(e.msg, "need-input", "NeedInput", 1))
 	}
-	arms.WriteString("            Error::Stream(code) => write!(f, \"regexped: unknown stream status {code}: the module and the stub were generated from different configs\"),\n")
+	vars.WriteString("    /// A stream: a stream status this stub does not know: the module was built from another config.\n    Stream(i32),\n")
+	arms.WriteString("            Error::Stream(code) => write!(f, \"" + streamStatusMsg + " {code}" + streamStatusMsgEnd + "\"),\n")
 	p = strings.Replace(p, "    OutOfOrder,\n}\n", "    OutOfOrder,\n"+vars.String()+"}\n", 1)
 	p = strings.Replace(p, "            #[allow(unreachable_patterns)]\n", arms.String()+"            #[allow(unreachable_patterns)]\n", 1)
 	shared := rustStreamShared()
@@ -66,7 +64,7 @@ func rustStreamErrorPreamble(statusMap bool) string {
 
 // rustStreamShared are the types every stream shares.
 func rustStreamShared() string {
-	return fmt.Sprintf(`/// What a stream's step yields.
+	return streamErrorText().Replace(`/// What a stream's step yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step<M> {
     /// A match: (start, end) for a find stream, the input's end for a match stream.
@@ -93,17 +91,17 @@ pub enum Pushed {
 /// The Error of a stream status.
 fn rx_stream_error(code: i32) -> Error {
     match code {
-        %d => Error::StreamFinished,
-        %d => Error::BelowFloor,
-        %d => Error::PositionOverflow,
-        %d => Error::UnboundedBufferCap,
-        %d => Error::RebaseNotNow,
-        %d => Error::AttemptTooOld,
+        {CODE:StreamFinished} => Error::StreamFinished,
+        {CODE:BelowFloor} => Error::BelowFloor,
+        {CODE:PositionOverflow} => Error::PositionOverflow,
+        {CODE:UnboundedBufferCap} => Error::UnboundedBufferCap,
+        {CODE:RebaseNotNow} => Error::RebaseNotNow,
+        {CODE:AttemptTooOld} => Error::AttemptTooOld,
         c => Error::Stream(c),
     }
 }
 
-`, abi.StreamFinished, abi.StreamBelowFloor, abi.StreamPositionOverflow, abi.StreamUnboundedBufferCap, abi.StreamRebaseNotNow, abi.StreamAttemptTooOld)
+`)
 }
 
 // rustStreamCount is the stream's take / give on the max_memory count, or
@@ -312,6 +310,36 @@ impl Drop for {T} {
 `)
 }
 
+// rustPrefixEdits make the Rust match_func stream a match_prefix one.
+var rustPrefixEdits = []string{
+	"/// A stream of {F}: the whole input pushed in chunks, its answer — the end of\n/// the input, when the whole input matches — after finish.",
+	"/// A stream of {F} (match_prefix): the input pushed in chunks, its answer —\n/// the end of the match that starts at the first byte — from the push that\n/// decides it, or from finish.",
+	"    held: u64,\n}", "    held: u64,\n    keep: u32,\n}",
+	"held: 0 };", "held: 0, keep: 0 };",
+	"            _ => Ok(Pushed::Taken(chunk.len())),\n",
+	"            _ => {\n                self.keep = self.out[0];\n                Ok(Pushed::Taken(chunk.len()))\n            }\n",
+	"    /// Err(Error::PositionOverflow) when y does not fit 32 bits.",
+	"    /// Err(Error::PositionOverflow) when y does not fit 32 bits;\n    /// Err(Error::BelowFloor) when y is under the keep count (nothing changed).",
+	"    /// The answer once it is known, then Done; NeedInput(0) before.",
+	"    /// The answer once it is known, then Done; NeedInput(keep) before: the\n    /// last bytes pushed the answer may end in, rebase's floor.",
+	"        Ok(Step::NeedInput(0))", "        Ok(Step::NeedInput(self.keep as usize))",
+}
+
+// prefixEdit is a match_prefix stream's template (on): tpl with each old
+// text of pairs, found exactly once, replaced by the text after it.
+func prefixEdit(on bool, tpl string, pairs ...string) string {
+	if !on {
+		return tpl
+	}
+	for i := 0; i < len(pairs); i += 2 {
+		if strings.Count(tpl, pairs[i]) != 1 {
+			panic("prefixEdit: not found once: " + pairs[i])
+		}
+		tpl = strings.Replace(tpl, pairs[i], pairs[i+1], 1)
+	}
+	return tpl
+}
+
 func genRustMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) string {
 	t := streamTypeName(f)
 	words := (sz.StateBytes + 7) / 8
@@ -319,7 +347,7 @@ func genRustMatchStream(im, f string, sz *compile.StreamSize, mc *memCount) stri
 		"{ASIZE}", fmt.Sprint(sz.StateBytes), "{OUTW}", fmt.Sprint((sz.OutBytes+3)/4),
 		"{FIXED}", fmt.Sprint(words*8+sz.OutBytes), "{COUNT}", rustStreamCount(mc),
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
-	return r.Replace(`#[link(wasm_import_module = "{IM}")]
+	return r.Replace(prefixEdit(sz.Prefix, `#[link(wasm_import_module = "{IM}")]
 unsafe extern "C" {
     #[link_name = "{F}_open"]
     fn ffi_{F}_open(a: *mut u8, a_size: i32) -> i32;
@@ -430,7 +458,7 @@ impl Drop for {T} {
     }
 }
 
-`)
+`, rustPrefixEdits...))
 }
 
 func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool) string {

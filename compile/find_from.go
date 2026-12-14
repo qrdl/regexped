@@ -244,9 +244,9 @@ type utf8StartLocals struct {
 func emitUTF8Start(b []byte, l utf8StartLocals, onMove func([]byte) []byte) []byte {
 	u := utf8Emit{l}
 	b = append(b, 0x02, 0x40) // block $done
-	b = u.get(u.get(b, l.pos), l.len)
+	b = lget(lget(b, l.pos), l.len)
 	b = append(b, 0x4F, 0x0D, 0x00) // pos >= len → a start position
-	b = u.get(u.get(b, l.ptr), l.pos)
+	b = lget(lget(b, l.ptr), l.pos)
 	b = append(b, 0x6A, 0x2D, 0x00, 0x00)
 	b = u.isCont(b)
 	b = append(b, 0x45, 0x0D, 0x00) // not a continuation byte → a start position
@@ -271,12 +271,12 @@ func emitUTF8NextStart(b []byte, l utf8StartLocals) []byte {
 	u := utf8Emit{l}
 	b = append(b, 0x02, 0x40) // block $next
 	b = append(b, 0x02, 0x40) // block $plus1
-	b = u.get(u.get(b, l.pos), l.len)
+	b = lget(lget(b, l.pos), l.len)
 	b = append(b, 0x4F, 0x0D, 0x00) // pos >= len → $plus1
-	b = u.get(u.get(b, l.ptr), l.pos)
+	b = lget(lget(b, l.ptr), l.pos)
 	b = append(b, 0x6A, 0x2D, 0x00, 0x00)
 	b = u.set(b, 0x22, l.c)
-	b = u.i32c(b, 0xC0)
+	b = i32c(b, 0xC0)
 	b = append(b, 0x49, 0x0D, 0x00) // ASCII or a continuation byte → $plus1
 	// c leads. Every 2-byte lead (C2..DF) and every 3-byte one but E0 and
 	// ED takes any continuation byte second, so for those — every alphabet
@@ -284,37 +284,37 @@ func emitUTF8NextStart(b []byte, l utf8StartLocals) []byte {
 	// instructions, where the full check, with its lead-dependent range for
 	// the second byte, is 100.
 	b = append(b, 0x02, 0x40) // block $full
-	b = u.i32c(u.get(b, l.c), 0xE0)
+	b = i32c(lget(b, l.c), 0xE0)
 	b = append(b, 0x49, 0x04, 0x40) // if c < 0xE0: two bytes, or C0/C1
-	b = u.i32c(u.get(b, l.c), 0xC2)
+	b = i32c(lget(b, l.c), 0xC2)
 	b = append(b, 0x49, 0x0D, 0x02) // C0, C1 → $plus1
-	b = u.i32c(u.get(b, l.pos), 2)
+	b = i32c(lget(b, l.pos), 2)
 	b = append(b, 0x6A)
-	b = u.get(b, l.len)
+	b = lget(b, l.len)
 	b = append(b, 0x4B, 0x0D, 0x02) // cut off → $plus1
 	b = u.isCont(u.at(b, 1, true))
 	b = append(b, 0x45, 0x0D, 0x02) // no continuation → $plus1
-	b = u.i32c(u.get(b, l.pos), 2)
+	b = i32c(lget(b, l.pos), 2)
 	b = append(b, 0x6A)
 	b = u.set(b, 0x21, l.pos)
 	b = append(b, 0x0C, 0x03, 0x0B) // br $next; end if
-	b = u.i32c(u.get(b, l.c), 0xF0)
+	b = i32c(lget(b, l.c), 0xF0)
 	b = append(b, 0x49)
-	b = u.i32c(u.get(b, l.c), 0xE0)
+	b = i32c(lget(b, l.c), 0xE0)
 	b = append(b, 0x47)
-	b = u.i32c(u.get(b, l.c), 0xED)
+	b = i32c(lget(b, l.c), 0xED)
 	b = append(b, 0x47, 0x71, 0x71, 0x45, 0x0D, 0x00) // not E1..EC, EE, EF → $full
-	b = u.i32c(u.get(b, l.pos), 3)
+	b = i32c(lget(b, l.pos), 3)
 	b = append(b, 0x6A)
-	b = u.get(b, l.len)
+	b = lget(b, l.len)
 	b = append(b, 0x4B, 0x0D, 0x01) // cut off → $plus1
-	b = u.get(u.get(b, l.ptr), l.pos)
+	b = lget(lget(b, l.ptr), l.pos)
 	b = append(b, 0x6A, 0x2F, 0x00, 0x01) // i32.load16_u offset=1: bytes 1 and 2
-	b = u.i32c(b, 0xC0C0)
+	b = i32c(b, 0xC0C0)
 	b = append(b, 0x71)
-	b = u.i32c(b, 0x8080)
+	b = i32c(b, 0x8080)
 	b = append(b, 0x47, 0x0D, 0x01) // not both continuations → $plus1
-	b = u.i32c(u.get(b, l.pos), 3)
+	b = i32c(lget(b, l.pos), 3)
 	b = append(b, 0x6A)
 	b = u.set(b, 0x21, l.pos)
 	b = append(b, 0x0C, 0x02) // br $next
@@ -322,7 +322,7 @@ func emitUTF8NextStart(b []byte, l utf8StartLocals) []byte {
 	b = u.seqEnd(b, 0, true)
 	b = append(b, 0x0C, 0x01) // br $next
 	b = append(b, 0x0B)       // end $plus1
-	b = u.get(b, l.pos)
+	b = lget(b, l.pos)
 	b = append(b, 0x41, 0x01, 0x6A)
 	b = u.set(b, 0x21, l.pos)
 	return append(b, 0x0B) // end $next
@@ -332,19 +332,17 @@ func emitUTF8NextStart(b []byte, l utf8StartLocals) []byte {
 // one set of locals.
 type utf8Emit struct{ l utf8StartLocals }
 
-func (u utf8Emit) get(b []byte, x uint32) []byte { return utils.AppendULEB128(append(b, 0x20), x) }
 func (u utf8Emit) set(b []byte, op byte, x uint32) []byte {
 	return utils.AppendULEB128(append(b, op), x)
 }
-func (u utf8Emit) i32c(b []byte, v int32) []byte { return utils.AppendSLEB128(append(b, 0x41), v) }
 
 // at loads the input byte at pos - k + off (memory 0, the input's); fwd: k is
 // known to be 0 and is not read.
 func (u utf8Emit) at(b []byte, off byte, fwd bool) []byte {
-	b = u.get(u.get(b, u.l.ptr), u.l.pos)
+	b = lget(lget(b, u.l.ptr), u.l.pos)
 	b = append(b, 0x6A)
 	if !fwd {
-		b = u.get(b, u.l.k)
+		b = lget(b, u.l.k)
 		b = append(b, 0x6B)
 	}
 	return append(b, 0x2D, 0x00, off)
@@ -352,13 +350,13 @@ func (u utf8Emit) at(b []byte, off byte, fwd bool) []byte {
 
 // isCont tests the byte on the stack: (top & 0xC0) == 0x80.
 func (u utf8Emit) isCont(b []byte) []byte {
-	b = u.i32c(b, 0xC0)
+	b = i32c(b, 0xC0)
 	b = append(b, 0x71)
-	b = u.i32c(b, 0x80)
+	b = i32c(b, 0x80)
 	return append(b, 0x46)
 }
 
-func (u utf8Emit) eqC(b []byte, v int32) []byte { return append(u.i32c(u.get(b, u.l.c), v), 0x46) }
+func (u utf8Emit) eqC(b []byte, v int32) []byte { return append(i32c(lget(b, u.l.c), v), 0x46) }
 
 // lookback finds the lead of the character pos may lie inside — the first
 // non-continuation byte up to 3 back — leaving it in c and its distance in k;
@@ -369,15 +367,15 @@ func (u utf8Emit) lookback(b []byte, d byte) []byte { return u.lookbackFrom(b, d
 // known to be continuation bytes.
 func (u utf8Emit) lookbackFrom(b []byte, d byte, k0 int32) []byte {
 	l := u.l
-	b = u.set(u.i32c(b, k0), 0x21, l.k)
+	b = u.set(i32c(b, k0), 0x21, l.k)
 	b = append(b, 0x02, 0x40, 0x03, 0x40) // block $found, loop $back
-	b = u.get(u.get(b, l.k), l.pos)
+	b = lget(lget(b, l.k), l.pos)
 	b = append(b, 0x4B, 0x0D, d+2) // k > pos: no lead → stray → done
 	b = u.at(b, 0, false)
 	b = u.set(b, 0x22, l.c)
 	b = u.isCont(b)
 	b = append(b, 0x45, 0x0D, 0x01) // a lead candidate → $found
-	b = u.get(b, l.k)
+	b = lget(b, l.k)
 	b = append(b, 0x41, 0x01, 0x6A)
 	b = u.set(b, 0x22, l.k)
 	b = append(b, 0x41, 0x03, 0x4D, 0x0D, 0x00) // k <= 3 → $back
@@ -392,58 +390,58 @@ func (u utf8Emit) seqEnd(b []byte, d byte, fwd bool) []byte {
 	l := u.l
 	// c is the byte at pos - k. A valid lead is 0xC2..0xF4; its sequence is
 	// n = 2, 3 or 4 bytes, and must reach past pos and end within the input.
-	b = u.i32c(u.get(b, l.c), 0xC2)
+	b = i32c(lget(b, l.c), 0xC2)
 	b = append(b, 0x49, 0x0D, d) // c < 0xC2 → done
-	b = u.i32c(u.get(b, l.c), 0xF5)
+	b = i32c(lget(b, l.c), 0xF5)
 	b = append(b, 0x4F, 0x0D, d) // c >= 0xF5 → done
-	b = u.i32c(u.get(u.i32c(b, 2), l.c), 0xE0)
+	b = i32c(lget(i32c(b, 2), l.c), 0xE0)
 	b = append(b, 0x4F, 0x6A)
-	b = u.i32c(u.get(b, l.c), 0xF0)
+	b = i32c(lget(b, l.c), 0xF0)
 	b = append(b, 0x4F, 0x6A)
 	b = u.set(b, 0x21, l.n)
 	if !fwd {
-		b = u.get(u.get(b, l.n), l.k)
+		b = lget(lget(b, l.n), l.k)
 		b = append(b, 0x4D, 0x0D, d) // n <= k: the sequence ends before pos → done
 	}
-	b = u.get(b, l.pos)
+	b = lget(b, l.pos)
 	if !fwd {
-		b = u.get(b, l.k)
+		b = lget(b, l.k)
 		b = append(b, 0x6B)
 	}
-	b = u.get(b, l.n)
+	b = lget(b, l.n)
 	b = append(b, 0x6A)
-	b = u.get(b, l.len)
+	b = lget(b, l.len)
 	b = append(b, 0x4B, 0x0D, d) // cut off by the end of the input → done
 
 	// The second byte's range depends on the lead (no overlong encoding, no
 	// surrogate, nothing past U+10FFFF): (byte - lo) u> (hi - lo) → done.
 	b = u.at(b, 1, fwd)
-	b = u.i32c(b, 0xA0)
-	b = u.i32c(b, 0x90)
-	b = u.i32c(b, 0x80)
+	b = i32c(b, 0xA0)
+	b = i32c(b, 0x90)
+	b = i32c(b, 0x80)
 	b = append(u.eqC(b, 0xF0), 0x1B)
 	b = append(u.eqC(b, 0xE0), 0x1B, 0x6B) // byte - lo
-	b = u.i32c(b, 0x1F)
-	b = u.i32c(b, 0x2F)
-	b = u.i32c(b, 0x0F)
-	b = u.i32c(b, 0x3F)
+	b = i32c(b, 0x1F)
+	b = i32c(b, 0x2F)
+	b = i32c(b, 0x0F)
+	b = i32c(b, 0x3F)
 	b = append(u.eqC(b, 0xF4), 0x1B)
 	b = append(u.eqC(b, 0xF0), 0x1B)
 	b = u.eqC(u.eqC(b, 0xE0), 0xED)
 	b = append(b, 0x72, 0x1B)    // or, select → hi - lo
 	b = append(b, 0x4B, 0x0D, d) // out of range → done
 	for j := byte(2); j <= 3; j++ {
-		b = u.i32c(u.get(b, l.n), int32(j))
+		b = i32c(lget(b, l.n), int32(j))
 		b = append(b, 0x4B, 0x04, 0x40) // if n > j
 		b = u.isCont(u.at(b, j, fwd))
 		b = append(b, 0x45, 0x0D, d+1, 0x0B) // not a continuation → done; end if
 	}
-	b = u.get(b, l.pos)
+	b = lget(b, l.pos)
 	if !fwd {
-		b = u.get(b, l.k)
+		b = lget(b, l.k)
 		b = append(b, 0x6B)
 	}
-	b = u.get(b, l.n)
+	b = lget(b, l.n)
 	b = append(b, 0x6A)
 	return u.set(b, 0x21, l.pos) // pos = the sequence's end
 }

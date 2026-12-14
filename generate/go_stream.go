@@ -26,14 +26,11 @@ import (
 // errors.
 func goStreamShared(cfg config.BuildConfig) string {
 	ns := func(n string) string { return namespaced(cfg, n) }
-	return strings.NewReplacer("{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
+	return streamErrorText("{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
 		"{STEPNEED}", ns("StepNeedInput"), "{STEPDONE}", ns("StepDone"), "{SPAN}", ns("StreamSpan"),
 		"{EFIN}", ns("ErrStreamFinished"), "{EFLOOR}", ns("ErrBelowFloor"), "{EPOS}", ns("ErrPositionOverflow"),
 		"{ECAP}", ns("ErrUnboundedBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
-		"{ESTATUS}", ns("ErrStreamStatus"),
-		"{CFIN}", fmt.Sprint(abi.StreamFinished), "{CFLOOR}", fmt.Sprint(abi.StreamBelowFloor),
-		"{CPOS}", fmt.Sprint(abi.StreamPositionOverflow), "{CCAP}", fmt.Sprint(abi.StreamUnboundedBufferCap),
-		"{CNOW}", fmt.Sprint(abi.StreamRebaseNotNow), "{COLD}", fmt.Sprint(abi.StreamAttemptTooOld)).Replace(`// {STEPKIND} is what a stream's Step yields.
+		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd).Replace(`// {STEPKIND} is what a stream's Step yields.
 type {STEPKIND} int
 
 const (
@@ -61,34 +58,34 @@ type {SPAN} struct{ Start, End uint }
 // The stream errors.
 var (
 	// {EFIN}: Push or Finish after Finish.
-	{EFIN} = errors.New("regexped: the stream is finished: push or finish after finish")
+	{EFIN} = errors.New("{MSG:StreamFinished}")
 	// {EFLOOR}: Rebase(y) with y below the keep count; nothing changed.
-	{EFLOOR} = errors.New("regexped: rebase below the stream's floor (the keep count); nothing changed")
+	{EFLOOR} = errors.New("{MSG:BelowFloor}")
 	// {EPOS}: a position would pass 2^32 - 1; nothing taken: Rebase first.
-	{EPOS} = errors.New("regexped: a stream position would pass 2^32 - 1; rebase first")
+	{EPOS} = errors.New("{MSG:PositionOverflow}")
 	// {ECAP}: the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.
-	{ECAP} = errors.New("regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead")
+	{ECAP} = errors.New("{MSG:UnboundedBufferCap}")
 	// {ENOW}: Rebase other than on a new stream or after a need-input step with no byte taken since.
-	{ENOW} = errors.New("regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte")
+	{ENOW} = errors.New("{MSG:RebaseNotNow}")
 	// {EOLD}: a match attempt has been alive for more than 2 GiB. The stream is dead.
-	{EOLD} = errors.New("regexped: a match attempt has been alive for more than 2 GiB; the stream is dead")
+	{EOLD} = errors.New("{MSG:AttemptTooOld}")
 	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
-	{ESTATUS} = errors.New("regexped: unknown stream status: the module and the stub were generated from different configs")
+	{ESTATUS} = errors.New("{STATUS}")
 )
 
 func rxStreamError(code int32) error {
 	switch code {
-	case {CFIN}:
+	case {CODE:StreamFinished}:
 		return {EFIN}
-	case {CFLOOR}:
+	case {CODE:BelowFloor}:
 		return {EFLOOR}
-	case {CPOS}:
+	case {CODE:PositionOverflow}:
 		return {EPOS}
-	case {CCAP}:
+	case {CODE:UnboundedBufferCap}:
 		return {ECAP}
-	case {CNOW}:
+	case {CODE:RebaseNotNow}:
 		return {ENOW}
-	case {COLD}:
+	case {CODE:AttemptTooOld}:
 		return {EOLD}
 	}
 	return {ESTATUS}
@@ -143,10 +140,23 @@ func genGoStream(cfg config.BuildConfig, field, f string, sz *compile.StreamSize
 	return genGoIDStream(cfg, field, f, sz, mc), nil
 }
 
+// goPrefixEdits make the Go match_func stream a match_prefix one.
+var goPrefixEdits = []string{
+	"// {T} is a stream of {F}: the whole input pushed in chunks; its answer — the\n// end of the input, when the whole input matches — from the Step after\n// Finish. Close is mandatory.",
+	"// {T} is a stream of {F} (match_prefix): the input pushed in chunks; its\n// answer — the end of the match that starts at the first byte — from the\n// Step after the Push that decides it, or after Finish. Close is mandatory.",
+	"\theld     uint64\n}", "\theld     uint64\n\tkeep     uint32\n}",
+	"\treturn uint(len(chunk)), false, nil\n}", "\ts.keep = s.out[0]\n\treturn uint(len(chunk)), false, nil\n}",
+	"// Rebase makes the next byte pushed position y.",
+	"// Rebase makes the next byte pushed position y. Under the keep count (the\n// floor) it fails and changes nothing.",
+	"// Step is the answer once it is known, then {STEPDONE}; {STEPNEED} before.",
+	"// Step is the answer once it is known, then {STEPDONE}; {STEPNEED} (Keep\n// set: the last bytes pushed the answer may end in, Rebase's floor) before.",
+	"\treturn {STEP}[uint]{Kind: {STEPNEED}}, nil", "\treturn {STEP}[uint]{Kind: {STEPNEED}, Keep: uint(s.keep)}, nil",
+}
+
 func genGoMatchStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, mc *memCount) string {
 	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{OUTW}", fmt.Sprint((sz.OutBytes+3)/4),
 		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.OutBytes))
-	return r.Replace(`//go:wasmimport {IM} {F}_open
+	return r.Replace(prefixEdit(sz.Prefix, `//go:wasmimport {IM} {F}_open
 //go:noescape
 func ffi_{F}_open(a unsafe.Pointer, aSize int32) int32
 
@@ -246,7 +256,7 @@ func (s *{T}) Close() {
 	s.giveAll()
 }
 
-`)
+`, goPrefixEdits...))
 }
 
 func genGoFindStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, mc *memCount, set bool) string {

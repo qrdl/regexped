@@ -302,7 +302,7 @@ s.close()                     // MANDATORY — or `using s = error_lines()`
 ```
 
 A set's `find` step adds `id`; `match_func`'s gives `end`; `scan_*` and
-`match_*` give `id`. `push` returns how much it took — fewer than the chunk
+`match_*` give `id`. A `match_func` with [`match_prefix: true`](cli.md#match_prefix--a-match-from-the-first-byte) streams the same way, but its answer — the match's end — comes from the push that decides it, and its NEED INPUT carries a keep count too: rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)). `push` returns how much it took — fewer than the chunk
 when the input buffer is at `max_input_buffer`: step, then push the rest — or
 `PUSH_COMPLETE` once nothing more can be reported. Errors are THROWN, with a
 message naming the cause (see [streaming.md](streaming.md), "Errors"); after a

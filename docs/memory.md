@@ -62,8 +62,8 @@ too, on the component's own heap, and is freed when the resource is dropped
 (or, for a finished scan, when it ends). `max_memory` caps the component's
 memory; an input that does not fit traps the allocator. A WASM program that
 wants to avoid the copy can merge a MODULE into its core module before it
-becomes a component — see component.md, "Module or component: the input
-copy".
+becomes a component — see
+[component.md](component.md#avoiding-the-copy), "Avoiding the copy".
 
 ## Streams
 
