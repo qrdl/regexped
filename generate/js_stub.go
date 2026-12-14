@@ -619,6 +619,11 @@ func genJSStubFile(cfg config.BuildConfig) (string, error) {
 // jsRegionsHere marks where a stub's region helpers go.
 const jsRegionsHere = "\x00regions\x00"
 
+// jsCallsRegion finds a call of _region itself: an export the user named
+// my_region also ends in "_region(", and a substring test emitted the helper
+// for it — reading _regs, which a match-only stub does not declare.
+var jsCallsRegion = regexp.MustCompile(`(?:^|[^A-Za-z0-9_$])_region\(`)
+
 // jsWithRegions puts the region helpers into src: _giveTop for a stub that
 // keeps regions, _region for one whose code calls it.
 func jsWithRegions(src string, cfg config.BuildConfig, ts bool) string {
@@ -632,7 +637,7 @@ function _giveTop()/*: void */ {
 
 `
 	}
-	if strings.Contains(src, "_region(") {
+	if jsCallsRegion.MatchString(src) {
 		fns += `// Reserves a region on top of the stack; nothing is reserved when the grow
 // throws. owner: the iterator's region _close frees this one with, 0 for none.
 // Memory used without reserving it is written over by the next iterator.

@@ -249,18 +249,32 @@ func (in *instance) setScratchBase() error {
 	return exp.Global().Set(in.store, wasmtime.ValI32(int32(top))) //nolint:gosec // an address in a wasm32 memory
 }
 
-// blocks lays out the per-search blocks an export takes (nil: none) with room
-// for the notes and memos of one drive over textLen bytes, as a stub
-// allocates them.
+// blocks places the per-search blocks an export takes (nil: none). Notes and
+// memos are allocated when a search asks for them, as a stub allocates them,
+// so a search that never arms or trips needs no memory for them: under
+// max_memory, room for every one of them up front refused drives a stub
+// runs. Each allocation raises the scratch base above it.
 func (in *instance) blocks(size compile.SearchSize, textLen int) (*searchblock.Blocks, error) {
 	b := searchblock.Layout(in.cur, searchblock.Of(size), textLen, searchblock.Fresh)
 	if b == nil {
 		return nil, nil
 	}
-	if err := in.growTo(b.End()); err != nil {
+	end := int64(b.At) + int64(b.Len())*abi.SearchBlockBytes
+	if err := in.growTo(end); err != nil {
 		return nil, err
 	}
-	in.cur = b.End()
+	in.cur = end
+	b.Reset = nil
+	b.Alloc = func(n int64) (int32, error) {
+		if n > 1<<32 {
+			return 0, fmt.Errorf("a search asks for %d bytes", n)
+		}
+		p, err := in.alloc(int(n))
+		if err != nil {
+			return 0, err
+		}
+		return p, in.setScratchBase()
+	}
 	return b, nil
 }
 
@@ -276,6 +290,12 @@ type export struct {
 // wholeDrive drives the plain export over input: the fuel its calls burned
 // and what it answered.
 func (m *module) wholeDrive(e export, input []byte) (uint64, answer, error) {
+	// The exports take an i32 length and answer i32 positions, and a drive
+	// compares them as signed: an input of 2 GiB or more would read as
+	// negative.
+	if len(input) >= 1<<31 {
+		return 0, answer{}, fmt.Errorf("the input is %d bytes: the whole-input drive takes under 2 GiB", len(input))
+	}
 	in, err := m.instantiate()
 	if err != nil {
 		return 0, answer{}, err
@@ -286,7 +306,7 @@ func (m *module) wholeDrive(e export, input []byte) (uint64, answer, error) {
 		return 0, answer{}, err
 	}
 	copy(in.Mem()[ptr:], input)
-	n := int32(len(input)) //nolint:gosec // an input under 4 GiB
+	n := int32(len(input)) //nolint:gosec // under 2 GiB: checked by wholeDrive
 	switch e.kind {
 	case patFind:
 		return in.wholePatternFind(m, e, ptr, n)

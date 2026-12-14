@@ -394,16 +394,27 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 	// compH is the component harness for chunking ci: the random cuts (2 and
 	// 3, without and with rebase) of a case built as a component; a fresh
 	// instance for each, as a resource holds its input.
+	// The component's module is compiled once for the case, at its first
+	// harness, and each store closed when the fuzz input ends.
+	var compMod *wasmtime.Module
 	compH := func(ci int) *streamHarness {
 		if c.core == nil || ci < 2 {
 			return nil
 		}
-		store, inst, mem := instantiateCore(t, c.core)
+		if compMod == nil {
+			compMod = compileCore(t, c.core)
+			t.Cleanup(compMod.Close)
+		}
+		store, inst, mem := instantiateCoreModule(t, compMod)
+		t.Cleanup(store.Close)
 		return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: c.names}
 	}
 	// compCapped: a component find may stop at the unbounded_buffer cap only
-	// past that many bytes.
-	compCapped := func(capped bool, n int) bool { return capped && setting.ubuf > 0 && n > setting.ubuf }
+	// with notes, and only after it accepted more bytes than the cap — the
+	// module drive's rule (streamFuzzDrive.find).
+	compCapped := func(fn string, capped bool, taken uint32) bool {
+		return capped && res.Streams[fn].NotesMax > 0 && setting.ubuf > 0 && int(taken) > setting.ubuf
+	}
 	for k := range inputs {
 		var text string
 		if long {
@@ -463,7 +474,7 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 					fail("match_func (match_prefix)", got, pend)
 				}
 				if h := compH(ci); h != nil {
-					if got, capped, err := h.findDriveRebase("f", false, chunks, rebase); err != nil && !compCapped(capped, len(b)) {
+					if got, capped, taken, err := h.findDriveRebase("f", false, chunks, rebase); err != nil && !compCapped("f", capped, taken) {
 						fail("component find_func", err, want)
 					} else if !streamFindAgrees(got, want, capped) {
 						fail("component find_func", got, want)
@@ -498,7 +509,7 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 			}
 			h := compH(ci)
 			if h != nil {
-				if got, capped, err := h.findDriveRebase("sf", true, chunks, rebase); err != nil && !compCapped(capped, len(b)) {
+				if got, capped, taken, err := h.findDriveRebase("sf", true, chunks, rebase); err != nil && !compCapped("sf", capped, taken) {
 					fail("component set find", err, sortTriples(want))
 				} else if !streamFindAgrees(sortTriples(got), sortTriples(want), capped) {
 					fail("component set find", sortTriples(got), sortTriples(want))

@@ -72,11 +72,25 @@ func newSetHarness(t *testing.T, cfgYAML string) *setHarness {
 // and allocator calls, not pattern drives, so there is nothing to time out.
 func instantiateCore(t *testing.T, core []byte) (*wasmtime.Store, *wasmtime.Instance, *wasmtime.Memory) {
 	t.Helper()
+	return instantiateCoreModule(t, compileCore(t, core))
+}
+
+// compileCore compiles a component's core module, for instantiateCoreModule
+// to instantiate as often as a test needs.
+func compileCore(t *testing.T, core []byte) *wasmtime.Module {
+	t.Helper()
 	engine, _ := sharedEngine()
 	mod, err := wasmtime.NewModule(engine, core)
 	if err != nil {
 		t.Fatalf("module: %v", err)
 	}
+	return mod
+}
+
+// instantiateCoreModule is instantiateCore over a compiled module.
+func instantiateCoreModule(t *testing.T, mod *wasmtime.Module) (*wasmtime.Store, *wasmtime.Instance, *wasmtime.Memory) {
+	t.Helper()
+	engine, _ := sharedEngine()
 	store := wasmtime.NewStore(engine)
 	store.SetEpochDeadline(1 << 40)
 	var externs []wasmtime.AsExtern
