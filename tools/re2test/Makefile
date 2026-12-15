@@ -273,7 +273,9 @@ test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch 
 # column, the high-byte twin's, or Go's FindAll, which --all-matches adds for
 # the rows that have none (re2-exhaustive.txt has four columns: every row). The
 # run prints how many rows had the column and how many the interpreter alone
-# judged.
+# judged. A pattern with a capture group gets a groups_func stream too, judged
+# the same way, the every-match column being Go's FindAllSubmatchIndex (over the
+# high-byte twin where the input has high bytes).
 stream: $(TESTDATA)
 	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(TESTDATA)
 

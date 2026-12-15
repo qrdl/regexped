@@ -130,7 +130,8 @@ without them.
 
 `make -C tools/re2test stream` (and `stream-unicode`, `stream-custom`,
 `setcaps-stream`, `setcaps-unicode-stream`, all in `make test`) compiles every
-pattern's `match_func` and `find_func` again as STREAMING entries — every set
+pattern's `match_func` and `find_func` — and, for a pattern with a capture
+group, its `groups_func` — again as STREAMING entries — every set
 chunk as one streaming set with all five capabilities — and drives them chunk
 by chunk: the whole input, every cut into two chunks, 1-byte chunks, empty
 chunks, the stream's memory moved and the caller's buffer overwritten between
@@ -140,13 +141,17 @@ first byte. A `match_func` stream is checked against the whole-input match. A
 automaton (matches, keep counts, notes), and against every match of the row by
 an oracle that shares nothing with that automaton — the corpus's own column,
 the high-byte twin's, or Go's `FindAll` (`--all-matches`, which these targets
-pass). A set stream is checked against the live Go oracle of the set targets.
+pass). A `groups_func` stream is checked the same way, every group of every
+match included, the second oracle being Go's `FindAllSubmatchIndex` — or,
+where Go cannot state the groups (input that is not valid UTF-8, in Unicode
+mode), the row's every-match column, for each match's extent. A set
+stream is checked against the live Go oracle of the set targets.
 
 | Target | Rows | Failures |
 |---|---|---|
-| `stream` | 5,205,664 per leg (`match_func`, `find_func`) | 0 |
-| `stream-unicode` | 5,205,327 per leg, and 5,636,520 over the Unicode variants | 0 |
-| `stream-custom` | 4,526 and 43,386 per leg | 0 |
+| `stream` | 5,205,664 per leg (`match_func`, `find_func`); `groups_func` 334,152 | 0 |
+| `stream-unicode` | 5,205,327 per leg, and 5,636,520 over the Unicode variants; `groups_func` 334,152 and 2,004,912 | 0 |
+| `stream-custom` | 4,526 and 43,386 per leg; `groups_func` 1,226 and 10,115 | 0 |
 | `setcaps-stream` | 9,287 | 0 |
 | `setcaps-unicode-stream` | 9,133 | 0 |
 

@@ -32,6 +32,8 @@ func asStreamShared() string {
 export const STEP_DONE: i32 = 0;
 export const STEP_MATCH: i32 = 1;
 export const STEP_NEED_INPUT: i32 = 2;
+/** A groups stream's groupStart / groupEnd for a group that took no part. */
+export const GROUP_UNSET: u32 = 0xFFFFFFFF;
 /** push: the stream is finished, nothing taken — NOT an error. */
 export const PUSH_COMPLETE: i32 = {COMPLETE};
 export const RX_ERR_STREAM_FINISHED: i32 = {CODE:StreamFinished};
@@ -93,11 +95,34 @@ func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set boo
 		idGet = "  /** After STEP_MATCH: the member's id. */\n  get id(): i32 { return this.sId; }\n"
 		idWord = ", id"
 	}
+	if sz.Groups > 0 {
+		// A groups_func stream: start / end are group 0's; groupStart(g) /
+		// groupEnd(g) read group g from B, nothing allocated per step.
+		entry = 2 * sz.Groups
+		first = fmt.Sprintf("this.sK = k; this.sStart = load<u32>(this.b + k * %[1]d); this.sEnd = load<u32>(this.b + k * %[1]d + 4);", entry*4)
+		idGet = fmt.Sprintf(`  /** After STEP_MATCH: group g's first byte and the byte after it
+   *  (0 = the whole match); GROUP_UNSET for a group that took no part, or g
+   *  out of range. Valid until the next step(). */
+  groupStart(g: i32): u32 {
+    if (<u32>g >= %[1]d) return GROUP_UNSET;
+    return load<u32>(this.b + this.sK * %[2]d + <usize>g * 8);
+  }
+  groupEnd(g: i32): u32 {
+    if (<u32>g >= %[1]d) return GROUP_UNSET;
+    return load<u32>(this.b + this.sK * %[2]d + <usize>g * 8 + 4);
+  }
+`, sz.Groups, entry*4)
+		idWord = ", groupStart / groupEnd"
+	}
 	limit := "0x7FFFFFFF"
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprint(min(sz.MaxInputBuffer.Bytes(), 0x7FFFFFFF))
 	}
 	field, give := asStreamCount(mc)
+	sk := ""
+	if sz.Groups > 0 {
+		sk = "  private sK: usize = 0;\n"
+	}
 	a := (sz.StateBytes + 7) &^ 7
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{BB}", fmt.Sprint(sz.ResultsPerCall*entry*4), "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
@@ -105,7 +130,7 @@ func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set boo
 		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.ResultsPerCall*entry*4)),
 		"{TAKEI}", asTake(mc, "want - this.icap"), "{TAKEN}", asTake(mc, "want - this.ncap"),
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
-		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{FIRST}", first, "{IDGET}", idGet, "{IDWORD}", idWord)
+		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{FIRST}", first, "{IDGET}", idGet, "{IDWORD}", idWord, "{SK}", sk)
 	return r.Replace(`@external("{IM}", "{F}_open")
 declare function ffi_{F}_open(a: usize, aSize: i32): i32;
 @external("{IM}", "{F}_discardable")
@@ -137,7 +162,7 @@ export class {T} {
   private sStart: u32 = 0;
   private sEnd: u32 = 0;
   private sKeep: u32 = 0;
-{HELD}
+{SK}{HELD}
 {COUNTM}  /** @internal */
   open(): i32 {
     if (!({TAKEFIXED})) return RX_ERR_OUT_OF_MEMORY;
@@ -419,7 +444,16 @@ func asStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, mc *
 		if !re.Streaming.On {
 			continue
 		}
-		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+		consts := ""
+		if re.GroupsFunc != "" {
+			numGroups, namedGroups, err := extractGroupInfo(re.Regexp)
+			if err != nil {
+				return "", err
+			}
+			consts = fmt.Sprintf("export const %s_GROUPS: i32 = %d;\n\n", toUpperIdent(re.GroupsFunc), numGroups) +
+				genASGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups)
+		}
+		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 			if x[1] == "" {
 				continue
 			}
@@ -429,6 +463,7 @@ func asStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, mc *
 			}
 			b.WriteString(src)
 		}
+		b.WriteString(consts)
 	}
 	for _, s := range cfg.Sets {
 		if !s.Streaming.On {

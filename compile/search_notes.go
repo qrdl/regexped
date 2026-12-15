@@ -933,6 +933,10 @@ func fillSearchSizes(patterns []*compiledPattern, into map[string]SearchSize) {
 			ss := p.stream.find.size()
 			into[p.stream.find.export] = SearchSize{Stream: &ss}
 		}
+		if p.stream != nil && p.stream.groups != nil {
+			ss := p.stream.groups.size()
+			into[p.stream.groups.export] = SearchSize{Stream: &ss}
+		}
 		if p.stream != nil && p.stream.set != nil {
 			for _, e := range p.stream.set.oneShots {
 				ss := e.size()

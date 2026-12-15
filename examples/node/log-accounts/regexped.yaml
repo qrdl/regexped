@@ -14,7 +14,7 @@ patterns:
     find_func: activated_lines
     streaming: {max_input_buffer: 64KiB}
 
-  # The time and the account of one such line: a whole-input groups search,
-  # run on each line the stream found (groups_func does not stream).
+  # The time and the account of one such line: a whole-input groups search
+  # (an entry without `streaming:`), run on each line the stream found.
   - regexp:      '^(?<time>\S+ \S+) INFO Account (?<account>\w+) activated$'
     groups_func: parse_activation

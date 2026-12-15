@@ -59,11 +59,17 @@ const (
 	sfFreshReg int32 = -1 // the match starts here, at the current position
 )
 
-// sfThr is one thread: its pc and the register holding its start.
+// sfThr is one thread: its pc, the register holding its start, and — in a
+// GROUPS automaton (streamAuto.nslots > 0) — its capture slots 2…: each a
+// register, sfFreshReg (set at the current position) or capUnset.
 type sfThr struct {
-	pc  uint32
-	src int32
+	pc   uint32
+	src  int32
+	caps []int32
 }
+
+// capUnset is a capture slot no instruction has set.
+const capUnset int32 = -3
 
 // sfState is one automaton state.
 type sfState struct {
@@ -93,6 +99,9 @@ func (s *sfState) key() string {
 	for _, t := range s.thr {
 		b = binary.LittleEndian.AppendUint32(b, t.pc)
 		b = binary.LittleEndian.AppendUint32(b, uint32(t.src))
+		for _, c := range t.caps {
+			b = binary.LittleEndian.AppendUint32(b, uint32(c))
+		}
 	}
 	return string(b)
 }
@@ -108,10 +117,16 @@ type sfAction struct {
 	// recEmpty: the record is the empty match at register rec's position (a
 	// pending start that turned out to be one): its end is its start.
 	recEmpty bool
-	copies   [][2]int32 // new register ← old register; dst < src
-	fresh    int32      // new register ← the current position; -1 none
-	final    bool       // the attempt is decided: report unless rej, restart
-	rej      bool
+	// copies: new register ← old register, in order. dst < src, except in
+	// a groups automaton, whose moves are a parallel move sequenced through
+	// one temporary register (seqMoves).
+	copies [][2]int32
+	fresh  int32 // new register ← the current position; -1 none
+	// recCaps: a groups automaton's recorded match's capture slots 2… —
+	// old registers, sfFreshReg (the current position) or capUnset.
+	recCaps []int32
+	final   bool // the attempt is decided: report unless rej, restart
+	rej     bool
 }
 
 func (a sfAction) key() string { return fmt.Sprint(a) }
@@ -119,6 +134,7 @@ func (a sfAction) key() string { return fmt.Sprint(a) }
 // sfEOF is what a state does at the end of the input.
 type sfEOF struct {
 	kind     int8 // sfEOFNone, sfEOFRecorded (report the match recorded earlier), sfEOFHit (record, then report)
+	recCaps  []int32
 	rec      int32
 	recEmpty bool
 	rej      bool
@@ -159,6 +175,9 @@ type streamAuto struct {
 	// dead: from this state no match can be recorded any more (it holds
 	// none): the stream is COMPLETE there.
 	dead []bool
+	// nslots: a GROUPS automaton's capture slots 2… (2 per group), which
+	// every thread and every record carries; 0 for a find automaton.
+	nslots int
 }
 
 func (d *streamAuto) nclass() int { return len(d.reps) }
@@ -183,13 +202,38 @@ type sfBuilder struct {
 	// startHits[ctx][next]: the start's closure reaches Match between a byte
 	// of kind ctx and one of kind next.
 	startHits [4][4]bool
+	// pendCaps: a groups automaton's (uE) pending start's empty match's
+	// slots, sfFreshReg standing for the pending position.
+	pendCaps []int32
 }
 
 // buildStreamFind builds the streaming find automaton of rp — anchored, a
 // PREFIX match: one attempt, from position 0 — within limit states.
 func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, error) {
+	return buildStreamAuto(rp, limit, anchored, 0)
+}
+
+// buildStreamGroups builds the streaming GROUPS automaton of rp: its find
+// automaton whose threads and records also carry the capture slots of groups
+// 1 … groups − 1 (groups: the declared count, group 0 included), within
+// limit states.
+//
+// A capture slot is a position, so it lives in a register like a start: the
+// closure walk sets a slot at a Capture instruction (Go's Pike VM rule —
+// the first arrival at a pc wins), the registers are renamed in first-use
+// order, and a record carries the hit thread's slots. Dominance pruning is
+// unchanged: a pruned thread never wins, so its slots never matter. A
+// pending start's empty match (Unicode mode, uE) has FIXED slots: the start's
+// closure between two bytes of kind other, taken once here.
+func buildStreamGroups(rp resolvedProg, limit, groups int) (*streamAuto, error) {
+	return buildStreamAuto(rp, limit, false, 2*(groups-1))
+}
+
+// buildStreamAuto is buildStreamFind, with nslots capture slots (a groups
+// automaton) when not 0.
+func buildStreamAuto(rp resolvedProg, limit int, anchored bool, nslots int) (*streamAuto, error) {
 	prog := rp.prog
-	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored}
+	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored, nslots: nslots}
 	b := &sfBuilder{d: d, dom: newDomProg(prog), idx: map[string]int32{}, walk: newProgWalk(prog), limit: limit}
 	for ctx := int8(0); ctx < 4; ctx++ {
 		for next := int8(0); next < 4; next++ {
@@ -201,6 +245,20 @@ func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, er
 	// needs the decoder.
 	d.uE = d.unicode && !anchored && b.startHits[skOther][skOther]
 	d.classOf, d.reps = progByteClasses(prog, d.uE)
+	if d.uE && d.nslots > 0 {
+		// A pending start's empty match lies between two bytes of kind other
+		// (only a continuation byte is pending): its slots are the start's
+		// closure there, a slot set holding the pending register. d.uE says
+		// that closure reaches a match, so the walk always finds one.
+		b.walk.begin(syntax.EmptyOpContext(streamKindRune(skOther), streamKindRune(skOther)))
+		b.capFrom(uint32(prog.Start), d.unsetCaps(), func(_ uint32, match bool, caps []int32) bool {
+			if match {
+				b.pendCaps = caps
+				return false
+			}
+			return true
+		})
+	}
 
 	if anchored {
 		s := &sfState{ctx: skBound, searching: true}
@@ -333,9 +391,10 @@ func (b *sfBuilder) add(s *sfState) (int32, error) {
 // consuming threads in priority order, and the source of the first Match
 // reached (cutting every lower-priority thread), if any.
 type sfClosure struct {
-	cons   []sfThr
-	hit    bool
-	hitSrc int32
+	cons    []sfThr
+	hit     bool
+	hitSrc  int32
+	hitCaps []int32
 }
 
 // closure computes the closure of list, the previous byte of kind ctx, the
@@ -343,19 +402,111 @@ type sfClosure struct {
 func (b *sfBuilder) closure(list []sfThr, ctx, next int8) sfClosure {
 	b.walk.begin(syntax.EmptyOpContext(streamKindRune(ctx), streamKindRune(next)))
 	var r sfClosure
+	if b.d.nslots > 0 {
+		for _, t := range list {
+			if !b.capFrom(t.pc, t.caps, func(pc uint32, match bool, caps []int32) bool {
+				if match {
+					r.hit, r.hitSrc, r.hitCaps = true, t.src, caps
+					return false
+				}
+				r.cons = append(r.cons, sfThr{pc, t.src, caps})
+				return true
+			}) {
+				break
+			}
+		}
+		return r
+	}
 	for _, t := range list {
 		if !b.walk.from(t.pc, func(pc uint32, match bool) bool {
 			if match {
 				r.hit, r.hitSrc = true, t.src
 				return false
 			}
-			r.cons = append(r.cons, sfThr{pc, t.src})
+			r.cons = append(r.cons, sfThr{pc: pc, src: t.src})
 			return true
 		}) {
 			break
 		}
 	}
 	return r
+}
+
+// unsetCaps is a new thread's capture slots, none set; nil for a find
+// automaton.
+func (d *streamAuto) unsetCaps() []int32 {
+	if d.nslots == 0 {
+		return nil
+	}
+	c := make([]int32, d.nslots)
+	for k := range c {
+		c[k] = capUnset
+	}
+	return c
+}
+
+// capFrom is progWalk.from carrying capture slots: a Capture instruction
+// sets its slot to the current position (sfFreshReg) on the paths below it.
+func (b *sfBuilder) capFrom(pc uint32, caps []int32, leaf func(pc uint32, match bool, caps []int32) bool) bool {
+	w := b.walk
+	if w.seen[pc] == w.gen {
+		return true
+	}
+	w.seen[pc] = w.gen
+	in := &w.prog.Inst[pc]
+	switch in.Op {
+	case syntax.InstAlt, syntax.InstAltMatch:
+		return b.capFrom(in.Out, caps, leaf) && b.capFrom(in.Arg, caps, leaf)
+	case syntax.InstCapture:
+		if k := int(in.Arg) - 2; k >= 0 && k < len(caps) && caps[k] != sfFreshReg {
+			c := append([]int32(nil), caps...)
+			c[k] = sfFreshReg
+			caps = c
+		}
+		return b.capFrom(in.Out, caps, leaf)
+	case syntax.InstNop:
+		return b.capFrom(in.Out, caps, leaf)
+	case syntax.InstEmptyWidth:
+		return syntax.EmptyOp(in.Arg)&^w.ops != 0 || b.capFrom(in.Out, caps, leaf)
+	case syntax.InstFail:
+		return true
+	}
+	return leaf(pc, in.Op == syntax.InstMatch, caps)
+}
+
+// seqMoves orders the parallel moves dst ← src (old registers) as a
+// sequence, breaking cycles through register tmp.
+func seqMoves(moves [][2]int32, tmp int32) [][2]int32 {
+	var out [][2]int32
+	pend := append([][2]int32(nil), moves...)
+	for len(pend) > 0 {
+		done := false
+		for i, mv := range pend {
+			free := true
+			for j, o := range pend {
+				if j != i && o[1] == mv[0] {
+					free = false
+					break
+				}
+			}
+			if free {
+				out = append(out, mv)
+				pend = append(pend[:i:i], pend[i+1:]...)
+				done = true
+				break
+			}
+		}
+		if !done {
+			d0 := pend[0][0]
+			out = append(out, [2]int32{tmp, d0})
+			for j := range pend {
+				if pend[j][1] == d0 {
+					pend[j][1] = tmp
+				}
+			}
+		}
+	}
+	return out
 }
 
 // sfStep is one transition (or, at the end of the input, the EOF entry).
@@ -404,7 +555,7 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 			}
 		}
 		if !dominated {
-			list = append(append(make([]sfThr, 0, len(s.thr)+1), s.thr...), sfThr{uint32(prog.Start), sfFreshReg})
+			list = append(append(make([]sfThr, 0, len(s.thr)+1), s.thr...), sfThr{uint32(prog.Start), sfFreshReg, d.unsetCaps()})
 			fresh = true
 		}
 	}
@@ -426,10 +577,20 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 	switch {
 	case cl.hit:
 		act.rec = cl.hitSrc
+		act.recCaps = cl.hitCaps
 		rej = s.guard && cl.hitSrc == sfFreshReg
 		pendAlive, newPend = false, false
 	case retro:
 		act.rec, act.recEmpty = int32(s.nregs-1), true
+		if b.pendCaps != nil {
+			act.recCaps = make([]int32, len(b.pendCaps))
+			for k, v := range b.pendCaps {
+				if v == sfFreshReg {
+					v = int32(s.nregs - 1)
+				}
+				act.recCaps[k] = v
+			}
+		}
 		rej = false
 	}
 	matched := s.matched || cl.hit || retro
@@ -438,7 +599,7 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 		e := sfEOF{kind: sfEOFNone}
 		switch {
 		case act.rec != sfNoRec:
-			e = sfEOF{kind: sfEOFHit, rec: act.rec, recEmpty: act.recEmpty, rej: rej}
+			e = sfEOF{kind: sfEOFHit, rec: act.rec, recEmpty: act.recEmpty, rej: rej, recCaps: act.recCaps}
 		case s.matched:
 			e = sfEOF{kind: sfEOFRecorded, rej: s.rejected}
 		}
@@ -452,7 +613,7 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 		in := &prog.Inst[t.pc]
 		if in.MatchRune(rune(c)) && !used[in.Out] {
 			used[in.Out] = true
-			nt = append(nt, sfThr{in.Out, t.src})
+			nt = append(nt, sfThr{in.Out, t.src, t.caps})
 		}
 	}
 	if len(nt) > 1 {
@@ -476,33 +637,57 @@ func (b *sfBuilder) step(s *sfState, c int, clos map[int8]sfClosure) sfStep {
 	// then the pending start.
 	m := map[int32]int32{}
 	var order []int32
-	for k := range nt {
-		src := nt[k].src
+	ref := func(src int32) int32 {
+		if src == capUnset {
+			return capUnset
+		}
 		j, ok := m[src]
 		if !ok {
 			j = int32(len(order))
 			m[src] = j
 			order = append(order, src)
 		}
-		nt[k].src = j
+		return j
 	}
+	for k := range nt {
+		nt[k].src = ref(nt[k].src)
+		if nt[k].caps != nil {
+			c := make([]int32, len(nt[k].caps))
+			for i, v := range nt[k].caps {
+				c[i] = ref(v)
+			}
+			nt[k].caps = c
+		}
+	}
+	var moves [][2]int32
 	for j, o := range order {
 		switch {
 		case o == sfFreshReg:
 			act.fresh = int32(j)
 		case o != int32(j):
-			act.copies = append(act.copies, [2]int32{int32(j), o})
+			moves = append(moves, [2]int32{int32(j), o})
 		}
 	}
 	nregs := len(order)
 	if pendAlive {
 		if old := int32(s.nregs - 1); old != int32(nregs) {
-			act.copies = append(act.copies, [2]int32{int32(nregs), old})
+			moves = append(moves, [2]int32{int32(nregs), old})
 		}
 		nregs++
 	} else if newPend {
 		act.fresh = int32(nregs)
 		nregs++
+	}
+	if d.nslots > 0 {
+		tmp := int32(max(nregs, s.nregs))
+		act.copies = seqMoves(moves, tmp)
+		for _, mv := range act.copies {
+			if mv[0] == tmp && int(tmp)+1 > d.maxRegs {
+				d.maxRegs = int(tmp) + 1
+			}
+		}
+	} else {
+		act.copies = moves
 	}
 	pendNext := pendAlive || newPend
 

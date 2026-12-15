@@ -171,18 +171,24 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 		hb.WriteString(h)
 
 		if re.Streaming.On {
-			for _, f := range []string{re.MatchFunc, re.FindFunc} {
+			for _, f := range []string{re.MatchFunc, re.FindFunc, re.GroupsFunc} {
 				if f == "" {
 					continue
 				}
 				field := "match_func"
-				if f == re.FindFunc {
+				switch f {
+				case re.FindFunc:
 					field = "find_func"
+				case re.GroupsFunc:
+					field = "groups_func"
 				}
 				needAlloc = needAlloc || cComponentStreamListed(field)
 				cparts = append(cparts, genCComponentStream(importModule, field, f, names[f], sizes[f].Stream))
 			}
-			re.MatchFunc, re.FindFunc = "", ""
+			if re.GroupsFunc != "" {
+				cparts = append(cparts, cGroupsNameTable(re.GroupsFunc, groups.num, groups.named))
+			}
+			re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 		}
 		if re.MatchFunc != "" {
 			cparts = append(cparts, genCComponentMatch(importModule, re.MatchFunc, names[re.MatchFunc]))

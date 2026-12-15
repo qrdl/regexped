@@ -119,3 +119,92 @@ Because `re2-exhaustive.txt` was generated with RE2 C++, its col0 values for pat
 ## `\C` pattern limitation
 
 The `\C` escape (match any single byte) is not supported by Go stdlib's `regexp` package and is not implemented in regexped. Patterns containing `\C` are skipped during testing.
+
+## Passed and skipped, per `make test` target
+
+From the GitHub Actions run of commit `b941bad` (2026-12-14), 0 failures. A
+whole-input check is one column of one row (match, find, groups, a set
+capability); a stream row is one row driven as a stream every way the target
+drives it (every cut, 1-byte chunks, rebase, …), so the two units differ.
+
+"Total skipped" is the count the summary prints, the sum of the first five reason
+columns. The other four are reported beside it and not counted in it; their
+unit is rows unless the cell says chunks (a set compiled from a group of
+patterns) or blocks (a group of rows sharing patterns).
+
+<table>
+<thead>
+<tr>
+<th rowspan="2">Target</th>
+<th rowspan="2">Passed: whole-input checks</th>
+<th rowspan="2">Passed: stream rows</th>
+<th colspan="10" align="center">Skipped</th>
+</tr>
+<tr>
+<th>No find export</th>
+<th><code>\C</code></th>
+<th>High-byte input</th>
+<th>ASCII-only block</th>
+<th>RE2 <code>\B</code></th>
+<th>Invalid UTF-8</th>
+<th>No live oracle</th>
+<th>Over <code>max_states</code></th>
+<th>Refused under <code>--set-bt</code></th>
+<th>Total skipped</th>
+</tr>
+</thead>
+<tbody>
+<tr><td><code>exhaustive</code></td><td align="right">11,830,467</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,928</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,148</td></tr>
+<tr><td><code>unicode</code></td><td align="right">786,928</td><td align="right">—</td><td align="right"></td><td align="right">38,688</td><td align="right"></td><td align="right">5,339,676</td><td align="right">337</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">5,378,701</td></tr>
+<tr><td><code>custom</code></td><td align="right">10,873</td><td align="right">—</td><td align="right"></td><td align="right"></td><td align="right">132</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">132</td></tr>
+<tr><td><code>adjusted</code></td><td align="right">3,757,680</td><td align="right">—</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">0</td></tr>
+<tr><td><code>high-bytes</code></td><td align="right">13,925,179</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">511,220</td></tr>
+<tr><td><code>force-backtrack</code></td><td align="right">13,305,873</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,214</td></tr>
+<tr><td><code>likelymatch</code></td><td align="right">13,305,873</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,214</td></tr>
+<tr><td><code>likelynomatch</code></td><td align="right">13,305,873</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,214</td></tr>
+<tr><td><code>force-backtrack-likelynomatch</code></td><td align="right">13,305,873</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,214</td></tr>
+<tr><td><code>matchonly</code></td><td align="right">6,485,319</td><td align="right">—</td><td align="right">6,819,036</td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">7,600,250</td></tr>
+<tr><td><code>findonly</code></td><td align="right">7,490,493</td><td align="right">—</td><td align="right"></td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">781,214</td></tr>
+<tr><td><code>groupsonly</code></td><td align="right">12,301,844</td><td align="right">—</td><td align="right">1,003,656</td><td align="right">511,220</td><td align="right">269,994</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">1,784,870</td></tr>
+<tr><td><code>notes-armed</code></td><td align="right">54,455,794</td><td align="right">—</td><td align="right"></td><td align="right">2,044,880</td><td align="right">809,850</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">2,854,730</td></tr>
+<tr><td><code>sets</code></td><td align="right">26,090,928</td><td align="right">—</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">0</td></tr>
+<tr><td><code>sets-likely</code></td><td align="right">12,084,468</td><td align="right">—</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">0</td></tr>
+<tr><td><code>sets-unicode</code></td><td align="right">40,685,738</td><td align="right">—</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">88 blocks</td><td align="right"></td><td align="right">864</td><td align="right"></td><td align="right"></td><td align="right">8 chunks</td><td align="right">0</td></tr>
+<tr><td><code>stream</code></td><td align="right">4,871,512</td><td align="right">10,411,328</td><td align="right">5,205,664</td><td align="right">511,220</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">5,716,884</td></tr>
+<tr><td><code>stream-unicode</code></td><td align="right">8,502,783</td><td align="right">21,683,694</td><td align="right">10,841,847</td><td align="right">511,220</td><td align="right"></td><td align="right"></td><td align="right">337</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">11,353,404</td></tr>
+<tr><td><code>stream-custom</code></td><td align="right">44,050</td><td align="right">95,818</td><td align="right">47,912</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">6</td><td align="right"></td><td align="right">47,912</td></tr>
+<tr><td><code>setcaps-stream</code></td><td align="right">—</td><td align="right">9,287</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">2 chunks</td><td align="right"></td><td align="right">0</td></tr>
+<tr><td><code>setcaps-unicode-stream</code></td><td align="right">—</td><td align="right">9,133</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right">67 blocks</td><td align="right"></td><td align="right"></td><td align="right">42</td><td align="right">2 chunks</td><td align="right"></td><td align="right">0</td></tr>
+<tr><td><b>Total</b></td><td align="right"><b>256,547,548</b></td><td align="right"><b>32,209,260</b></td><td align="right"><b>23,918,115</b></td><td align="right"><b>7,706,988</b></td><td align="right"><b>2,969,868</b></td><td align="right"><b>5,339,676</b> + 155 blocks</td><td align="right"><b>674</b></td><td align="right">864</td><td align="right">42</td><td align="right">6 rows, 4 chunks</td><td align="right">8 chunks</td><td align="right"><b>39,935,321</b></td></tr>
+</tbody>
+</table>
+
+Why rows are skipped (the label the summary prints is in quotes):
+
+- **No find export** ("requires Backtracking (non-greedy find mode)"; the
+  label is wrong). The run compiles no find export (`--match-only`, or
+  `--groups-only`), so every row's find column is counted as skipped. Find is
+  checked by the other targets, and find streams by the stream legs.
+- **`\C`** ("unsupported RE2 syntax (invalid escape sequence)"). Go's parser
+  rejects `\C`, so regexped does too; 511,220 rows of `re2-exhaustive.txt`,
+  counted once per run over it. See [`\C` pattern limitation](#c-pattern-limitation).
+- **High-byte input** ("requires Unicode support"). A byte-mode run without
+  `--high-bytes` skips a row whose input carries a byte above 0x7F: RE2's
+  columns decode UTF-8 there. `high-bytes` checks those rows through an ASCII
+  twin, and `unicode` in Unicode mode.
+- **ASCII-only block** ("ASCII-only block (the byte-mode targets cover it)").
+  Unicode mode answers an all-ASCII block as byte mode does, and the byte-mode
+  targets check it.
+- **RE2 `\B`** ("RE2's `\B` inside a character"). RE2's `\B` holds between two
+  bytes of one character and Go's does not, so the row's expected answer is
+  RE2's alone.
+- **Invalid UTF-8** (sets). The input is not valid UTF-8 and a pattern can
+  match U+FFFD: Go reads such a byte as U+FFFD, Unicode mode matches nothing
+  there by design, so no oracle states the answer.
+- **Chunk compiles refused under `--set-bt`**. That run forces a lower
+  Backtracking limit, and a set with a member that fits no engine under it is
+  a compile error, so the chunk is not checked.
+- **Over `max_states`**. The stream automaton is over its state limit, so the
+  stream is refused at compile time, as it would be for a user.
+- **No live oracle** (set streams). A high-byte input with no ASCII twin under
+  the chunk's patterns, so Go cannot state the answer.

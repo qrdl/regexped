@@ -193,11 +193,15 @@ const (
 )
 
 // IsFindStreamField reports whether the export a config key names streams as
-// a find stream (find_func, a set's find) rather than a one-shot stream.
-func IsFindStreamField(field string) bool { return field == "find_func" || field == "find" }
+// a find stream (find_func, groups_func, a set's find) rather than a one-shot
+// stream.
+func IsFindStreamField(field string) bool {
+	return field == "find_func" || field == "groups_func" || field == "find"
+}
 
 // StreamExportNames lists the module exports a streaming export gets, for the
-// config key field that names it (match_func, find_func, or a set capability)
+// config key field that names it (match_func, find_func, groups_func, or a set
+// capability)
 // and its name. Literal suffixes, whatever the name's style, as `_batch`.
 func StreamExportNames(field, name string) []string {
 	if IsFindStreamField(field) {
@@ -209,11 +213,4 @@ func StreamExportNames(field, name string) []string {
 		out = append(out, name+StreamRebaseSuffix)
 	}
 	return out
-}
-
-// streamableFields are the config keys whose export can stream: every one but
-// groups_func.
-var streamableFields = map[string]bool{
-	"match_func": true, "find_func": true,
-	"match_any": true, "match_all": true, "scan_any": true, "scan_all": true, "find": true,
 }

@@ -21,14 +21,19 @@ func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSiz
 	t := streamTypeName(f)
 	res := rustResourceType(kebab)
 	r := strings.NewReplacer("{I}", iface, "{F}", f, "{T}", t, "{R}", res)
-	if field == "find_func" || field == "find" {
+	if config.IsFindStreamField(field) {
 		limit := "usize::MAX"
 		if sz != nil && sz.MaxInputBuffer.IsSet() {
 			limit = fmt.Sprint(sz.MaxInputBuffer.Bytes())
 		}
 		item, raw, step, conv := "(usize, usize)", "(u32, u32)", "FindStep", "(x.0 as usize, x.1 as usize)"
-		if field == "find" {
+		switch field {
+		case "find":
 			item, raw, step, conv = "SetMatch", iface+"::SetMatch", "SetStep", "SetMatch { pattern_id: x.id as i32, start: x.start as usize, end: x.end as usize }"
+		case "groups_func":
+			// Each match's groups, the whole-input groups iterator's item.
+			item, raw, step = "Vec<Option<Span>>", "Vec<Option<(u32, u32)>>", "GroupsStep"
+			conv = "x.into_iter().map(|g| g.map(|(s, e)| Span { start: s as usize, end: e as usize })).collect()"
 		}
 		return strings.NewReplacer("{ITEM}", item, "{RAW}", raw, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
 /// time, in stream positions. The stream lives in the regexp component.

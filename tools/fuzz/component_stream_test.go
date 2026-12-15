@@ -17,6 +17,7 @@ import (
 	"github.com/qrdl/regexped/component"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/generate"
+	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/streamstub"
 )
 
@@ -43,6 +44,10 @@ patterns:
     streaming: {unbounded_buffer: 64KB}
   - name: c
     regexp: '(?:ab)+'
+  - name: d
+    regexp: '(fo+)(?:([0-9])|x)?'
+    groups_func: dg
+    streaming: {results_per_call: 2}
 sets:
   - name: s
     find: sf
@@ -50,7 +55,7 @@ sets:
     scan_all: ssl
     match_any: sma
     match_all: sml
-    patterns: all
+    patterns: [a, b, c]
     streaming: {unbounded_buffer: 64KB}
   - name: s2
     find: s2f
@@ -96,6 +101,23 @@ const (
 // with capped when next answers the unbounded_buffer cap; taken is the bytes
 // the stream accepted.
 func (h *streamHarness) findDriveRebase(res string, set bool, chunks [][]byte, rebase bool) (got [][3]uint32, capped bool, taken uint32, err error) {
+	rows, capped, taken, err := h.driveRebase(res, set, false, chunks, rebase)
+	for _, r := range rows {
+		got = append(got, [3]uint32{r[0], r[1], r[2]})
+	}
+	return got, capped, taken, err
+}
+
+// groupsDriveRebase is findDriveRebase for a groups stream resource: each
+// result its groups' starts and ends (abi.StreamGroupNone for a group that
+// took no part).
+func (h *streamHarness) groupsDriveRebase(res string, chunks [][]byte, rebase bool) (got [][]uint32, capped bool, taken uint32, err error) {
+	return h.driveRebase(res, false, true, chunks, rebase)
+}
+
+// driveRebase drives a find, set find or (groups) groups stream resource:
+// each result {id, start, end}, a groups stream's its groups' starts and ends.
+func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byte, rebase bool) (got [][]uint32, capped bool, taken uint32, err error) {
 	n := h.names[res]
 	handle := h.call(n.Constructor)
 	// base: the input offset of stream position 0; pushed: the bytes taken.
@@ -116,12 +138,25 @@ func (h *streamHarness) findDriveRebase(res string, set bool, chunks [][]byte, r
 			switch kind {
 			case 0:
 				for i := int32(0); i < cnt; i++ {
-					if set {
+					switch {
+					case groups:
+						gp, gn := int32(h.u32(ptr+8*i)), int32(h.u32(ptr+8*i+4)) //nolint:gosec // addresses
+						var row []uint32
+						for g := int32(0); g < gn; g++ {
+							at := gp + 12*g
+							if h.b8(at) == 0 {
+								row = append(row, abi.StreamGroupNone, abi.StreamGroupNone)
+								continue
+							}
+							row = append(row, h.u32(at+4)+base, h.u32(at+8)+base)
+						}
+						got = append(got, row)
+					case set:
 						at := ptr + 12*i
-						got = append(got, [3]uint32{h.u32(at), h.u32(at+4) + base, h.u32(at+8) + base})
-					} else {
+						got = append(got, []uint32{h.u32(at), h.u32(at+4) + base, h.u32(at+8) + base})
+					default:
 						at := ptr + 8*i
-						got = append(got, [3]uint32{0, h.u32(at) + base, h.u32(at+4) + base})
+						got = append(got, []uint32{0, h.u32(at) + base, h.u32(at+4) + base})
 					}
 				}
 				h.post(n.Next, ret)
@@ -340,7 +375,7 @@ func TestComponentStreams(t *testing.T) {
 // the oracle).
 func TestComponentStreamsUnicode(t *testing.T) {
 	cfg := strings.NewReplacer("'foo[0-9]+'", "'\\p{Cyrillic}+[0-9]'", "'a\\w*z|a'", "'ж[^,]*,|ж'", "'(?:ab)+'", "'(?:日本)+'",
-		"patterns: all", "patterns: all\n    unicode: true", "patterns: [a, c]", "patterns: [a, c]\n    unicode: true", "max_input_buffer: 8", "max_input_buffer: 16").Replace(componentStreamConfig)
+		"patterns: [a, b, c]", "patterns: [a, b, c]\n    unicode: true", "patterns: [a, c]", "patterns: [a, c]\n    unicode: true", "max_input_buffer: 8", "max_input_buffer: 16").Replace(componentStreamConfig)
 	cfg = strings.ReplaceAll(cfg, "    regexp:", "    unicode: true\n    regexp:")
 	runComponentStreams(t, cfg, []string{`\p{Cyrillic}+[0-9]`, `ж[^,]*,|ж`, `(?:日本)+`},
 		[]string{"", "имя7", "жжж, имя1 日本日本 ж", "日本語,ж日本", strings.Repeat("ж", 300) + "," + strings.Repeat("ж", 100)})
@@ -441,6 +476,33 @@ func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string
 					t.Errorf("%s over %.20q chunking %d: %v, want one of %v", c.res, in, k, got, c.want)
 				case !c.any && !slices.Equal(got, c.want):
 					t.Errorf("%s over %.20q chunking %d: %v, want %v", c.res, in, k, got, c.want)
+				}
+			}
+		}
+	}
+	// The groups stream (pattern d) over every input and chunking, rebased
+	// and not, against Go's FindAllSubmatchIndex.
+	dre := regexp.MustCompile(`(fo+)(?:([0-9])|x)?`)
+	for _, in := range inputs {
+		var want [][]uint32
+		for _, m := range dre.FindAllStringSubmatchIndex(in, -1) {
+			row := make([]uint32, len(m))
+			for i, v := range m {
+				row[i] = abi.StreamGroupNone
+				if v >= 0 {
+					row[i] = uint32(v) //nolint:gosec // short inputs
+				}
+			}
+			want = append(want, row)
+		}
+		for k, ch := range chunkings([]byte(in)) {
+			for _, rebase := range []bool{false, true} {
+				got, _, _, err := h.groupsDriveRebase("dg", ch, rebase)
+				if err != nil {
+					t.Fatalf("dg over %.20q chunking %d rebase %v: %v", in, k, rebase, err)
+				}
+				if !slices.EqualFunc(got, want, slices.Equal) {
+					t.Errorf("dg over %.20q chunking %d rebase %v: %v, want %v", in, k, rebase, got, want)
 				}
 			}
 		}

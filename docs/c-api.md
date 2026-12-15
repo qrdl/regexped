@@ -494,7 +494,7 @@ per streamable export instead of the whole-input functions — the same header i
 a module build and a component build:
 
 ```c
-typedef struct { /* private */ } rx_error_lines_stream_t;   /* find_func; also a set's find */
+typedef struct { /* private */ } rx_error_lines_stream_t;   /* find_func; also groups_func, a set's find */
 int  error_lines_open(rx_error_lines_stream_t *s);
 int  error_lines_push(rx_error_lines_stream_t *s, const unsigned char *buf, size_t len);
 int  error_lines_step(rx_error_lines_stream_t *s, rx_match_t *m);
@@ -512,7 +512,20 @@ int  error_lines_set_notes(rx_error_lines_stream_t *s, unsigned char *buf, size_
 `RX_STEP_NEED_INPUT` (a find stream's keep count in `m->start`, and a
 `match_prefix` stream's — rebase's floor, its answer coming from the push that
 decides it: [streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)), `RX_STEP_DONE`,
-or a negative error. `_push` returns the bytes taken — fewer than `len` when
+or a negative error. A `groups_func` stream's `_step` takes an array of
+`<FUNC>_GROUPS` groups instead of `*m`:
+
+```c
+typedef struct { size_t start, end; } rx_stream_group_t;   /* RX_GROUP_UNSET: took no part */
+int  parse_lines_step(rx_parse_lines_stream_t *s, rx_stream_group_t m[static PARSE_LINES_GROUPS]);
+```
+
+`m[0]` is the match and `m[g]` group `g` (the `<func>_<name>` index
+constants name them, as for the whole-input iterator), both of a group that
+took no part `RX_GROUP_UNSET`; at `RX_STEP_NEED_INPUT` the keep count is in
+`m[0].start`. The positions are `size_t`, not the whole-input `rx_group_t`'s
+`ptrdiff_t`: a stream's positions go up to 4 GiB, past what a wasm32
+`ptrdiff_t` holds. `_push` returns the bytes taken — fewer than `len` when
 the input buffer is at `max_input_buffer`: step, then push the rest —
 `RX_PUSH_COMPLETE` (test it BEFORE the error test: it is negative and not an
 error), or an error. The stream errors are `RX_ERR_OUT_OF_MEMORY`,

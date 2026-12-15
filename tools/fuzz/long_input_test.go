@@ -626,10 +626,7 @@ func longCheckFind(t *testing.T, mod *wasmtime.Module, sizes []searchblock.Size,
 	if hang {
 		fail("find drive: watchdog", in, 0, got, nil)
 	} else if !overflow {
-		var want [][]int
-		for _, m := range re.FindAllStringIndex(in, -1) {
-			want = append(want, m)
-		}
+		want := re.FindAllStringIndex(in, -1)
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			fail("find drive", in, 0, got, want)
 		}

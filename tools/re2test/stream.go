@@ -54,19 +54,26 @@ type streamStats struct {
 	patterns, standalone, embedded int
 	drives, rows, pass, fail       int
 	skipped                        map[string]int
-	// The find half.
-	findPatterns, findRows, findDrives, findPass, findFail int
-	findSkipped                                            map[string]int
-	// findUnboundedRows: rows of patterns with notes; findArmedByJudge:
-	// drives the module armed by itself.
-	findUnboundedRows, findArmedByJudge, findNotesGrew int
-	// findAllRows: find rows whose drives were also compared with the row's
-	// every-match column (an oracle that is not the stream's automaton).
-	findAllRows int
+	// The find half (find_func) and the groups half (groups_func, patterns
+	// with a capture group).
+	find, groups findStats
+}
+
+// findStats counts one find-shaped leg's work.
+type findStats struct {
+	patterns, rows, drives, pass, fail int
+	skipped                            map[string]int
+	// unboundedRows: rows of patterns with notes; armedByJudge: drives the
+	// module armed by itself.
+	unboundedRows, armedByJudge, notesGrew int
+	// allRows: rows whose drives were also compared with the row's every
+	// match by an oracle that is not the stream's automaton; extentRows: a
+	// groups stream's rows of them judged on each match's extent alone.
+	allRows, extentRows int
 }
 
 func newStreamStats() *streamStats {
-	return &streamStats{skipped: map[string]int{}, findSkipped: map[string]int{}}
+	return &streamStats{skipped: map[string]int{}, find: findStats{skipped: map[string]int{}}, groups: findStats{skipped: map[string]int{}}}
 }
 
 func (s *streamStats) print() {
@@ -75,13 +82,21 @@ func (s *streamStats) print() {
 	for k, v := range s.skipped {
 		fmt.Printf("  stream skipped: %-40s %d\n", k, v)
 	}
-	fmt.Printf("Stream leg (find_func): %d patterns, %d rows, %d drives: %d pass, %d fail\n",
-		s.findPatterns, s.findRows, s.findDrives, s.findPass, s.findFail)
-	fmt.Printf("  also against the row's every-match column (corpus, Go, high-byte twin): %d rows; the interpreter alone: %d rows\n",
-		s.findAllRows, s.findRows-s.findAllRows)
+	s.find.print("find_func")
+	s.groups.print("groups_func")
+}
+
+func (s *findStats) print(field string) {
+	fmt.Printf("Stream leg (%s): %d patterns, %d rows, %d drives: %d pass, %d fail\n",
+		field, s.patterns, s.rows, s.drives, s.pass, s.fail)
+	fmt.Printf("  also against the row's every match by Go (or the corpus, or the high-byte twin): %d rows; the interpreter alone: %d rows\n",
+		s.allRows, s.rows-s.allRows)
+	if s.extentRows > 0 {
+		fmt.Printf("  of those, on the extents alone (the row's find column; Go cannot state the groups): %d rows\n", s.extentRows)
+	}
 	fmt.Printf("  unbounded read-past (notes): %d rows; drives armed by the module's judge: %d; drives whose notes grew: %d\n",
-		s.findUnboundedRows, s.findArmedByJudge, s.findNotesGrew)
-	for k, v := range s.findSkipped {
+		s.unboundedRows, s.armedByJudge, s.notesGrew)
+	for k, v := range s.skipped {
 		fmt.Printf("  stream skipped: %-40s %d rows\n", k, v)
 	}
 }

@@ -738,7 +738,7 @@ func gatedOracleFrom(pats []string, input string, from int) []setMatch {
 			if s < 0 {
 				break
 			}
-			if !(s == e && s == prevEnd) {
+			if s != e || s != prevEnd {
 				out = append(out, setMatch{PatternID: k, Start: s, End: e})
 				prevEnd = e
 			}
@@ -2169,7 +2169,7 @@ func TestSparseMemberCharSkipMatchesGo(t *testing.T) {
 		var sb strings.Builder
 		sb.WriteString(strings.Repeat("x", rng.Intn(16))) // shifts the chunks against the characters
 		for r := rng.Intn(5) + 1; r > 0; r-- {
-			sb.WriteString(fmt.Sprintf("union%sk%02d%s", []string{" ", "\t", "  "}[rng.Intn(3)], rng.Intn(40), tail(rng.Intn(120)+1)))
+			fmt.Fprintf(&sb, "union%sk%02d%s", []string{" ", "\t", "  "}[rng.Intn(3)], rng.Intn(40), tail(rng.Intn(120)+1))
 			if rng.Intn(4) > 0 {
 				sb.WriteString("; ")
 			}
@@ -2342,9 +2342,9 @@ func TestSetCharLoopSkipMatchesGo(t *testing.T) {
 			n := []int{1, 2, 3, rng.Intn(40) + 1}[rng.Intn(4)]
 			switch rng.Intn(3) {
 			case 0:
-				sb.WriteString(fmt.Sprintf("ключ%d=%s; ", rng.Intn(8), word(n)))
+				fmt.Fprintf(&sb, "ключ%d=%s; ", rng.Intn(8), word(n))
 			case 1:
-				sb.WriteString(fmt.Sprintf("val:%s=%s ", word(n), []string{"ab", word(rng.Intn(5) + 1), "ж"}[rng.Intn(3)]))
+				fmt.Fprintf(&sb, "val:%s=%s ", word(n), []string{"ab", word(rng.Intn(5) + 1), "ж"}[rng.Intn(3)])
 			default:
 				sb.WriteString(word(n) + " ")
 			}

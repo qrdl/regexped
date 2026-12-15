@@ -31,7 +31,7 @@ func hasSetExports(cfg config.BuildConfig) bool {
 // because _w and _resize were used by every shape.
 func hasSuspendableExports(cfg config.BuildConfig) bool {
 	for _, re := range cfg.Patterns {
-		if (re.FindFunc != "" && !re.Streaming.On) || re.GroupsFunc != "" {
+		if (re.FindFunc != "" || re.GroupsFunc != "") && !re.Streaming.On {
 			return true
 		}
 	}

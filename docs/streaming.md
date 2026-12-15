@@ -59,17 +59,21 @@ whole-input exports:
 | pattern | `match_func` — does the WHOLE input match, and where does it end | one-shot |
 | pattern | `match_func` with `match_prefix: true` — the match from the first byte, and where it ends | one-shot |
 | pattern | `find_func` — every match of the whole input, Go's `FindAll` | find |
+| pattern | `groups_func` — every match with every group's start and end, Go's `FindAllSubmatchIndex` | find |
 | set | `match_any`, `match_all` — which members match the whole input | one-shot |
 | set | `scan_any`, `scan_all` — which members match somewhere | one-shot |
 | set | `find` — every member's matches | find |
 
+A `groups_func` on a streaming entry streams like the entry's other exports.
+For a whole-input groups search beside a stream — to parse a line the stream
+reported, as the [csv-stream](../examples/wasmtime/go/csv-stream) and
+[log-accounts](../examples/node/log-accounts) examples do — put the
+`groups_func` on an entry of its own without `streaming:`. In v0.9 a
+`groups_func` on a streaming entry kept its whole-input export.
+
 What does not stream, and is refused at config load with a message naming the
 entry:
 
-- a pattern's `groups_func` — it keeps its whole-input export beside the
-  streams, so a stream can find a match and the groups search parse it (the
-  [csv-stream](../examples/wasmtime/go/csv-stream) and
-  [log-accounts](../examples/node/log-accounts) examples do exactly that);
 - `overlapping: true` on a set;
 - `hints: [batch-find]` (a stream's `results_per_call` is its batching), and a
   set's `prefer-match` / `prefer-no-match` (a stream's automaton takes no
@@ -100,7 +104,8 @@ numbers its states in 16 bits. A set's `find` has a second, fixed limit on the
 code of one combined automaton; a set over it is split, never refused
 ([sets.md](sets.md#streaming-sets)).
 `results_per_call` is at most 268,435,455 on a pattern and 178,956,970 on a set
-(a load error above it): a result takes 8 bytes (12 in a set), and a stream's
+(a load error above it): a result takes 8 bytes (12 in a set, 8 per group
+with group 0 for a `groups_func`), and a stream's
 memory — its state block and results area — must fit in 2 GiB − 1, every
 offset into it being a 32-bit number; a find stream whose state block takes
 it over is a compile error.
@@ -121,7 +126,8 @@ Every stream has the same calls in every language:
 `step` answers:
 
 - **MATCH** — a match (a find stream: start and end; a set's: also the member's
-  id), an id (`scan_*`, `match_any`/`_all`), or the input's end (`match_func`;
+  id; a `groups_func` stream: every group's start and end, group 0 the match,
+  a group that took no part in it unset), an id (`scan_*`, `match_any`/`_all`), or the input's end (`match_func`;
   with `match_prefix`, the match's end).
 - **NEED INPUT** — every byte pushed has been read and nothing more is decided
   yet: push more, or `finish`. A find stream and a `match_prefix` stream give
@@ -142,7 +148,7 @@ The two shapes do their work in different calls:
   WHERE IT IS and keeps no input. The scan happens inside `push`; what it
   found is kept by the stub until `step` gives it. A one-shot stream's
   memory is a few bytes, whatever the input.
-- **Find** (`find_func`, a set's `find`): `push` COPIES the chunk into the
+- **Find** (`find_func`, `groups_func`, a set's `find`): `push` COPIES the chunk into the
   stream's input buffer and returns; `step` reads it. A caller may push
   several chunks before stepping, up to `max_input_buffer` — read-ahead.
 
@@ -281,7 +287,7 @@ the largest input you accept, or rewrite the class to stop at a line end.
 | stream finished | `push` or `finish` after `finish` | nothing changed |
 | below floor | `rebase(y)` with y under the keep count | nothing changed |
 | rebase not now | `rebase` at any time but those above | nothing changed |
-| position overflow | a position would pass 2³² − 1 | rebase first |
+| position overflow | a position would pass 2³² − 1 (2³² − 2 on a `groups_func` stream) | rebase first |
 | unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
 

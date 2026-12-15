@@ -605,11 +605,13 @@ abandoned scanner's input stays held until the request ends.
 A [streaming](streaming.md) export is a RESOURCE with a constructor and no
 input: the input comes through `push`, a chunk at a time. Its WIT, for a
 pattern's `find_func` (a set's `find` is the same with `set-step` and
-`set-match` records):
+`set-match` records, a `groups_func` with `groups-step`):
 
 ```wit
 variant push-result { taken(u32), complete }
 variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }
+// a groups_func: every group of each result, none for one that took no part
+variant groups-step { results(list<list<option<tuple<u32, u32>>>>), need-input(u32), done }
 
 resource error-lines {
     constructor();
@@ -623,6 +625,7 @@ resource error-lines {
 | Config | `push` returns | `finish` returns | `next` | `rebase` |
 |---|---|---|---|---|
 | `find_func`, a set's `find` | `push-result` | `result<_>` | `find-step` / `set-step` | yes |
+| `groups_func` | `push-result` | `result<_>` | `groups-step` | yes |
 | `match_func` | `bool` (complete) | `option<u32>` — the input's end | — | yes |
 | `match_func` with `match_prefix` | `variant prefix-push { need-input(u32), matched(u32), complete }` — the keep count, or the match's end once decided | `option<u32>` — the match's end | — | yes |
 | `match_any` | `bool` (complete) | `option<u32>` — an id | — | — |
@@ -648,7 +651,9 @@ the bytes are for, so the lowered block cannot be the buffer.
 A find stream's `next` returns a LIST of results, one crossing per call: at
 the default `results_per_call: 1`, one per match. It allocates nothing — the
 list is the stream's own results buffer, valid until the next call on the
-stream (a WIT consumer's bindings copy it out on return). Raise
+stream (a WIT consumer's bindings copy it out on return); a `groups_func`
+stream's lists are lowered into an area of its own of
+`results_per_call × (8 + 12 × groups)` bytes, allocated with the stream. Raise
 `results_per_call` for match-dense input.
 
 ## Costs

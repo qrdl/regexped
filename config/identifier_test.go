@@ -1462,6 +1462,8 @@ func TestComponentRefusesWITStreamTypeNames(t *testing.T) {
 		{"patterns:\n  - regexp: 'ab'\n    find_func: push_result\n    streaming: true\n", "push-result", true},
 		{"patterns:\n  - regexp: 'ab'\n    find_func: f\n    streaming: true\n  - regexp: 'cd'\n    match_func: find_step\n", "find-step", true},
 		{"patterns:\n  - regexp: 'ab'\n    find_func: find_step\n", "find-step", false},
+		{"patterns:\n  - regexp: '(a)b'\n    groups_func: g\n    streaming: true\n  - regexp: 'cd'\n    match_func: groups_step\n", "groups-step", true},
+		{"patterns:\n  - regexp: '(a)b'\n    groups_func: groups_step\n", "groups-step", false},
 		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    find: set_step\n    patterns: all\n    streaming: true\n", "set-step", true},
 		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    find: f\n    scan_any: push_result\n    patterns: all\n    streaming: true\n", "push-result", true},
 		{"patterns:\n  - name: a\n    regexp: 'ab'\nsets:\n  - name: s\n    scan_any: scan_push\n    patterns: all\n    streaming: true\n", "scan-push", true},

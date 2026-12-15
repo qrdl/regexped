@@ -1022,10 +1022,10 @@ func streamResourceNamesForTest(prefix, name, field string) ComponentPatternReso
 		Constructor: prefix + "#[constructor]" + k, Push: prefix + "#[method]" + k + ".push",
 		Finish: prefix + "#[method]" + k + ".finish", Dtor: prefix + "#[dtor]" + k,
 		ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + k}
-	if field == "find_func" || field == "find" {
+	if config.IsFindStreamField(field) {
 		r.Next = prefix + "#[method]" + k + ".next"
 	}
-	if field == "find_func" || field == "find" || field == "match_func" {
+	if config.IsFindStreamField(field) || field == "match_func" {
 		r.Rebase = prefix + "#[method]" + k + ".rebase"
 	}
 	return r
@@ -1053,6 +1053,7 @@ func TestComponentStreamsAssembleAndValidate(t *testing.T) {
 			{Name: "b", Regexp: `[a-z]+@[a-z]+\.com`, FindFunc: "mail_find", MatchFunc: "mail_match",
 				Streaming: config.StreamingConfig{On: true, MaxInputBuffer: mib, ResultsPerCall: 4}},
 			{Name: "c", Regexp: `foo[0-9]+`, MatchFunc: "plain_match"},
+			{Name: "d", Regexp: `(fo+)(?:([0-9])|x)?`, GroupsFunc: "fo_groups", Streaming: config.StreamingConfig{On: true, ResultsPerCall: 2}},
 		},
 		Sets: []config.SetConfig{{Name: "s", Patterns: config.PatternSelector{Names: []string{"b", "c"}},
 			Find: "s_find", ScanAny: "s_any", ScanAll: "s_all", MatchAny: "s_many", MatchAll: "s_mall", Streaming: on}},
@@ -1062,6 +1063,7 @@ func TestComponentStreamsAssembleAndValidate(t *testing.T) {
 		"unb_find":   streamResourceNamesForTest(pat, "unb_find", "find_func"),
 		"mail_find":  streamResourceNamesForTest(pat, "mail_find", "find_func"),
 		"mail_match": streamResourceNamesForTest(pat, "mail_match", "match_func"),
+		"fo_groups":  streamResourceNamesForTest(pat, "fo_groups", "groups_func"),
 		"s_find":     streamResourceNamesForTest(sets, "s_find", "find"),
 		"s_any":      streamResourceNamesForTest(sets, "s_any", "scan_any"),
 		"s_all":      streamResourceNamesForTest(sets, "s_all", "scan_all"),

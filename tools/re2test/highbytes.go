@@ -325,7 +325,7 @@ func formatAllMatches(all [][]int) string {
 // find stream's matches by the interpreter of its own automaton alone. Input
 // that is not valid UTF-8 keeps no column: Go reads an invalid byte as U+FFFD.
 func goAllMatchesCol(pattern, text string) (string, bool) {
-	if hasHighByte(text) && !(*unicodeFlag && utf8.ValidString(text)) {
+	if hasHighByte(text) && (!*unicodeFlag || !utf8.ValidString(text)) {
 		return "", false // byte mode: the twin path owns these
 	}
 	re, err := regexp.Compile(pattern)
@@ -333,6 +333,31 @@ func goAllMatchesCol(pattern, text string) (string, bool) {
 		return "", false // \C and friends: Go cannot serve as oracle
 	}
 	return formatAllMatches(re.FindAllStringIndex(text, -1)), true
+}
+
+// goAllGroups is every match of pattern over text with its groups, by Go's
+// FindAllStringSubmatchIndex — the groups stream's oracle that is not its own
+// automaton: over the input where Go reads it as the engine does (ASCII, or
+// valid UTF-8 in Unicode mode), over the ASCII twin for a high-byte input in
+// byte mode. false where neither holds, or Go cannot compile the pattern.
+func goAllGroups(pattern, text string) ([][]int, bool) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, false
+	}
+	if hasHighByte(text) {
+		switch {
+		case *unicodeFlag && !utf8.ValidString(text):
+			return nil, false
+		case !*unicodeFlag:
+			twin, ok := asciiTwin(text, pattern)
+			if !ok {
+				return nil, false
+			}
+			text = twin
+		}
+	}
+	return re.FindAllStringSubmatchIndex(text, -1), true
 }
 
 // ---------------------------------------------------------------------------

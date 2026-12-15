@@ -16,7 +16,7 @@ patterns:
     streaming: {max_input_buffer: 64KiB}
 
   # Parses one row that has a valid email address: a whole-input groups
-  # search, run on each row the stream found (groups_func does not stream).
+  # search (an entry without `streaming:`), run on each row the stream found.
   # ^ … $ makes it take the WHOLE row, so a row with anything after the
   # address (`…,joe@example.com!`) is not a valid one; \r? lets a CRLF row
   # through. The $ puts this regexp on the Backtracking engine.

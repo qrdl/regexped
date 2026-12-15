@@ -30,6 +30,7 @@ type capKind int
 const (
 	patMatch capKind = iota
 	patFind
+	patGroups
 	setMatchAny
 	setMatchAll
 	setScanAny
@@ -39,15 +40,20 @@ const (
 
 // kindOf maps a config key to its kind.
 var kindOf = map[string]capKind{
-	"match_func": patMatch, "find_func": patFind,
+	"match_func": patMatch, "find_func": patFind, "groups_func": patGroups,
 	"match_any": setMatchAny, "match_all": setMatchAll,
 	"scan_any": setScanAny, "scan_all": setScanAll, "find": setFind,
 }
 
-func (k capKind) find() bool { return k == patFind || k == setFind }
+func (k capKind) find() bool { return k == patFind || k == patGroups || k == setFind }
 
 // span is one find result; id is 0 for a pattern's.
 type span struct{ id, start, end uint32 }
+
+// slotsOf is a groups_func result's slots of groups 1…, two per group, as one
+// string so that a result compares with ==; an unset slot is
+// abi.StreamGroupNone (the whole-input export's -1 read as unsigned).
+func slotsOf(s []uint32) string { return fmt.Sprint(s) }
 
 // answer is what a drive reported.
 type answer struct {
@@ -56,6 +62,8 @@ type answer struct {
 	id    uint32 // match_any, scan_any: the id answered
 	ids   []uint32
 	spans []span
+	// groups is a groups_func drive's slots, one entry per span (slotsOf).
+	groups []string
 }
 
 // same reports whether two drives of an export of kind k answered the same.
@@ -70,7 +78,7 @@ func (a answer) same(b answer, k capKind) bool {
 	case setMatchAll, setScanAll:
 		return slices.Equal(a.ids, b.ids)
 	}
-	return slices.Equal(a.spans, b.spans)
+	return slices.Equal(a.spans, b.spans) && slices.Equal(a.groups, b.groups)
 }
 
 // describe is the answer in a few words, for the table.
@@ -285,6 +293,8 @@ type export struct {
 	// members and idSpace describe a set: how many tuples one position can
 	// give, and one past its largest id.
 	members, idSpace int
+	// groups is a groups_func's slot pairs per match, group 0 included.
+	groups int
 }
 
 // wholeDrive drives the plain export over input: the fuel its calls burned
@@ -310,6 +320,8 @@ func (m *module) wholeDrive(e export, input []byte) (uint64, answer, error) {
 	switch e.kind {
 	case patFind:
 		return in.wholePatternFind(m, e, ptr, n)
+	case patGroups:
+		return in.wholePatternGroups(m, e, ptr, n)
 	case setFind:
 		return in.wholeSetFind(m, e, ptr, n)
 	}
@@ -432,6 +444,73 @@ func (in *instance) wholePatternFind(m *module, e export, ptr, n int32) (uint64,
 		}
 		prevEnd = int64(end)
 		a.spans = append(a.spans, span{0, uint32(start), uint32(end)}) //nolint:gosec // positions
+	}
+	return used, a, nil
+}
+
+// wholePatternGroups is a stub's groups iterator: groups(ptr, len, out,
+// from) until it answers -1, each match's slots read from out, with the find
+// iterator's rules for the next position and an empty match.
+func (in *instance) wholePatternGroups(m *module, e export, ptr, n int32) (uint64, answer, error) {
+	out, err := in.alloc(8 * e.groups)
+	if err != nil {
+		return 0, answer{}, err
+	}
+	blocks, err := in.blocks(m.sizes[e.name], int(n))
+	if err != nil {
+		return 0, answer{}, err
+	}
+	if err := in.setScratchBase(); err != nil {
+		return 0, answer{}, err
+	}
+	var search *wasmtime.Global
+	if exp := in.inst.GetExport(in.store, abi.SearchExport); exp != nil {
+		search = exp.Global()
+	}
+	if err := blocks.Begin(in.Mem, int(n)); err != nil {
+		return 0, answer{}, err
+	}
+	var a answer
+	used := uint64(0)
+	prevEnd := int64(-1)
+	for pos := int32(0); pos <= n; {
+		if blocks != nil && search != nil {
+			if err := search.Set(in.store, wasmtime.ValI32(blocks.At)); err != nil {
+				return 0, answer{}, err
+			}
+		}
+		before := in.fuel()
+		r, err := in.Call(e.name, ptr, n, out, pos)
+		used += before - in.fuel()
+		if err != nil {
+			return 0, answer{}, err
+		}
+		if r < 0 {
+			if r != -1 {
+				return 0, answer{}, fmt.Errorf("%s answered %d", e.name, r)
+			}
+			break
+		}
+		if err := blocks.After(in.Mem); err != nil {
+			return 0, answer{}, err
+		}
+		mem := in.Mem()
+		slots := make([]uint32, 2*e.groups)
+		for k := range slots {
+			slots[k] = binary.LittleEndian.Uint32(mem[int(out)+4*k:])
+		}
+		start, end := int32(slots[0]), int32(slots[1]) //nolint:gosec // positions
+		if end > start {
+			pos = end
+		} else {
+			pos = start + 1
+		}
+		if start == end && int64(start) == prevEnd {
+			continue
+		}
+		prevEnd = int64(end)
+		a.spans = append(a.spans, span{0, slots[0], slots[1]})
+		a.groups = append(a.groups, slotsOf(slots[2:]))
 	}
 	return used, a, nil
 }
@@ -571,6 +650,9 @@ func (m *module) streamDrive(e export, input []byte, chunk int) (streamRun, erro
 			switch o.Kind {
 			case streamstub.Match:
 				run.answer.spans = append(run.answer.spans, span{r.ID, r.Start, r.End})
+				if e.kind == patGroups {
+					run.answer.groups = append(run.answer.groups, slotsOf(r.Groups))
+				}
 			case streamstub.Done:
 				return true, nil
 			default:

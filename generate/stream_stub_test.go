@@ -15,7 +15,7 @@ import (
 )
 
 // The EARLY streaming stubs (Phase 3): the Rust and C stubs of a pattern's
-// streaming find_func and match_func, each built with a hand-written caller,
+// streaming find_func, groups_func and match_func, each built with a hand-written caller,
 // merged with the module and run — every input pushed in chunks of 1, 7 and
 // 4,096 bytes, a find stream rebased at every NEED INPUT to its keep count —
 // and compared operation by operation with Go's regexp. The C stub runs both
@@ -39,6 +39,9 @@ patterns:
     match_func: pre_match
     match_prefix: true
     streaming: true
+  - regexp: '(?P<user>[a-z]+)@([a-z]+)(\.com)?'
+    groups_func: grp_groups
+    streaming: {results_per_call: 3}
 sets:
   - name: sx
     find: sx_find
@@ -89,9 +92,13 @@ type streamStubOp struct {
 	find     bool
 	in, chnk int
 	prefix   bool // match_prefix: rebased to the keep count at every NEED INPUT
+	groups   bool // groups_func: every match's groups hashed
 }
 
-// The set sx's members, ids 4, 5, 6 (after the four patterns).
+// The groups stream's regexp.
+const streamStubGroupsRe = `(?P<user>[a-z]+)@([a-z]+)(\.com)?`
+
+// The set sx's members, ids 5, 6, 7 (after the five patterns).
 var streamStubSet = []string{`foo[0-9]+`, `b+`, `q[a-z]*@[a-z]+\.com`}
 
 func streamStubOps() []streamStubOp {
@@ -101,10 +108,10 @@ func streamStubOps() []streamStubOp {
 		find   bool
 	}{{"unb_find", `a\w*z|a`, true}, {"mail_find", `[a-z]+@[a-z]+\.com`, true}, {"abc_match", `ab+c`, false},
 		{"sx_find", "", true}, {"sx_any", "", false}, {"sx_all", "", false}, {"sx_many", "", false}, {"sx_mall", "", false},
-		{"pre_match", `a(?:b*c)?`, false}} {
+		{"pre_match", `a(?:b*c)?`, false}, {"grp_groups", streamStubGroupsRe, true}} {
 		for i := range streamStubInputs {
 			for _, c := range streamStubChunks {
-				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c, s.fn == "pre_match"})
+				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c, s.fn == "pre_match", s.fn == "grp_groups"})
 			}
 		}
 	}
@@ -123,7 +130,7 @@ func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
 				re = regexp.MustCompile(`^(?:` + p + `)$`)
 			}
 			if re.MatchString(x) {
-				out = append(out, uint32(4+k))
+				out = append(out, uint32(5+k))
 			}
 		}
 		return out
@@ -140,7 +147,7 @@ func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
 		sum, cnt := uint32(0), 0
 		for k, p := range streamStubSet {
 			for _, m := range regexp.MustCompile(p).FindAllStringIndex(x, -1) {
-				sum += diffMix(diffMix(diffMix(diffBasis, uint32(4+k)), uint32(m[0])), uint32(m[1]))
+				sum += diffMix(diffMix(diffMix(diffBasis, uint32(5+k)), uint32(m[0])), uint32(m[1]))
 				cnt++
 			}
 		}
@@ -185,6 +192,16 @@ func streamStubWant(op streamStubOp) uint32 {
 		return 0xFFFFFFFF
 	}
 	h := diffBasis
+	if op.groups {
+		// Each group's start and end, NONE twice for a group that took no part.
+		ms := regexp.MustCompile(op.re).FindAllStringSubmatchIndex(x, -1)
+		for _, m := range ms {
+			for _, v := range m {
+				h = diffMix(h, uint32(v)) //nolint:gosec // -1 is NONE
+			}
+		}
+		return diffMix(h, uint32(len(ms)))
+	}
 	ms := regexp.MustCompile(op.re).FindAllStringIndex(x, -1)
 	for _, m := range ms {
 		h = diffMix(diffMix(h, uint32(m[0])), uint32(m[1]))
@@ -255,6 +272,52 @@ macro_rules! drive_find {
 }
 
 fn unb(x: &[u8], c: usize) -> u32 { drive_find!(unb_find(), x, c) }
+
+fn grp(x: &[u8], c: usize) -> u32 {
+    let mut s = match grp_groups() { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
+    let (mut h, mut cnt, mut base, mut pushed, mut sent, mut fin) = (BASIS, 0u32, 0usize, 0usize, 0usize, false);
+    loop {
+        match s.step() {
+            Err(_) => return mix(BASIS, ERR),
+            Ok(Step::Match(g)) => {
+                if g.len() != grp_groups_count || g[grp_groups_user].is_none() {
+                    return mix(BASIS, ERR);
+                }
+                for sp in g {
+                    match sp {
+                        Some(sp) => h = mix(mix(h, (sp.start + base) as u32), (sp.end + base) as u32),
+                        None => h = mix(mix(h, NONE), NONE),
+                    }
+                }
+                cnt += 1;
+            }
+            Ok(Step::Done) => break,
+            Ok(Step::NeedInput(keep)) => {
+                if fin || s.rebase(keep).is_err() {
+                    return mix(BASIS, ERR);
+                }
+                base = pushed - keep;
+                if sent == x.len() {
+                    if s.finish().is_err() {
+                        return mix(BASIS, ERR);
+                    }
+                    fin = true;
+                    continue;
+                }
+                let end = (sent + c).min(x.len());
+                match s.push(&x[sent..end]) {
+                    Ok(Pushed::Taken(n)) => {
+                        sent += n;
+                        pushed += n;
+                    }
+                    Ok(Pushed::Complete) => {}
+                    Err(_) => return mix(BASIS, ERR),
+                }
+            }
+        }
+    }
+    mix(h, cnt)
+}
 fn mail(x: &[u8], c: usize) -> u32 { drive_find!(mail_find(), x, c) }
 
 fn sx(x: &[u8], c: usize) -> u32 {
@@ -410,7 +473,7 @@ fn pre(x: &[u8], c: usize) -> u32 {
 }
 
 fn main() {
-    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre] {
+    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp] {
         for &(p, n) in INPUTS {
             let x = p.repeat(n).into_bytes();
             for &c in CHUNKS {
@@ -737,6 +800,57 @@ static unsigned sx_drive(size_t len, size_t c) {
     return r < 0 ? mix(BASIS, ERRV) : mix(sum, cnt);
 }
 
+static unsigned grp_drive(size_t len, size_t c) {
+    rx_grp_groups_stream_t s;
+    rx_stream_group_t g[GRP_GROUPS_GROUPS];
+    unsigned h = BASIS, cnt = 0;
+    size_t base = 0, pushed = 0, sent = 0;
+    int fin = 0, r;
+    if (grp_groups_open(&s) != 0) return mix(BASIS, ERRV);
+    GIVE(grp_groups, s);
+    for (;;) {
+        r = grp_groups_step(&s, g);
+        if (r < 0) break;
+        if (r == RX_STEP_DONE) break;
+        if (r == RX_STEP_MATCH) {
+            for (int k = 0; k < GRP_GROUPS_GROUPS; k++) {
+                if (g[k].start == RX_GROUP_UNSET) {
+                    h = mix(mix(h, NONE), NONE);
+                } else {
+                    h = mix(mix(h, (unsigned)(g[k].start + base)), (unsigned)(g[k].end + base));
+                }
+            }
+            cnt++;
+            continue;
+        }
+        size_t keep = g[0].start;
+        if (fin || grp_groups_rebase(&s, keep) != 0) {
+            r = -100;
+            break;
+        }
+        base = pushed - keep;
+        if (sent == len) {
+            if (grp_groups_finish(&s) != 0) {
+                r = -100;
+                break;
+            }
+            fin = 1;
+            continue;
+        }
+        size_t n = len - sent < c ? len - sent : c;
+        int t = grp_groups_push(&s, x + sent, n);
+        if (t == RX_PUSH_COMPLETE) continue;
+        if (t < 0) {
+            r = t;
+            break;
+        }
+        sent += (size_t)t;
+        pushed += (size_t)t;
+    }
+    grp_groups_close(&s);
+    return r < 0 ? mix(BASIS, ERRV) : mix(h, cnt);
+}
+
 static unsigned pre_drive(size_t len, size_t c) {
     rx_pre_match_stream_t s;
     rx_match_t m;
@@ -841,6 +955,28 @@ unsigned far(void) {
         ok = 1;
     }
     mail_find_close(&f);
+    /* A groups stream's group positions past 2 GiB, and a group that took
+       no part. */
+    rx_grp_groups_stream_t gs;
+    rx_stream_group_t g[GRP_GROUPS_GROUPS];
+    if (!ok || grp_groups_open(&gs) != 0) return 0;
+    GIVE(grp_groups, gs);
+    ok = 0;
+    if (grp_groups_rebase(&gs, 0xFFFFFF00u) == 0 &&
+        grp_groups_push(&gs, (const unsigned char *)" ab@cd.com x@y", 14) == 14 &&
+        grp_groups_finish(&gs) == 0 &&
+        grp_groups_step(&gs, g) == RX_STEP_MATCH &&
+        (unsigned long long)g[0].start == 0xFFFFFF01ull &&
+        (unsigned long long)g[0].end == 0xFFFFFF0Aull &&
+        (unsigned long long)g[2].start == 0xFFFFFF04ull &&
+        (unsigned long long)g[3].end == 0xFFFFFF0Aull &&
+        grp_groups_step(&gs, g) == RX_STEP_MATCH &&
+        (unsigned long long)g[1].start == 0xFFFFFF0Bull &&
+        g[3].start == RX_GROUP_UNSET && g[3].end == RX_GROUP_UNSET &&
+        grp_groups_step(&gs, g) == RX_STEP_DONE) {
+        ok = 1;
+    }
+    grp_groups_close(&gs);
     return ok;
 }
 
@@ -858,8 +994,9 @@ unsigned line(int k) {
     case 5: return sx_all_drive(len, c);
     case 6: return sx_many_drive(len, c);
     case 7: return sx_mall_drive(len, c);
+    case 8: return pre_drive(len, c);
     }
-    return pre_drive(len, c);
+    return grp_drive(len, c);
 }
 `, streamStubInputsLiteral("{", ", ", "}"))
 	return b.String()
@@ -1284,7 +1421,7 @@ func TestStreamStubSources(t *testing.T) {
 	// One-shot streams with no find stream: the JS/TS runtime carries no find
 	// class and no buffer that grows (a config's tests running it need node).
 	for _, ts := range []bool{false, true} {
-		src := jsStreamShared(ts, false, true, true, false)
+		src := jsStreamShared(ts, false, true, true, false, false)
 		if !strings.Contains(src, "class _RxMatchStream") || strings.Contains(src, "// A find stream") ||
 			strings.Contains(src, "function _resize(") || !strings.Contains(src, "function _drop(") {
 			t.Errorf("ts %v: one-shot-only runtime:\n%s", ts, src)
@@ -1297,6 +1434,7 @@ func TestStreamStubSources(t *testing.T) {
 		for _, cfg := range []config.BuildConfig{
 			{Patterns: []config.PatternEntry{{Regexp: `(`, FindFunc: "f", Streaming: on}}},
 			{Patterns: []config.PatternEntry{{Regexp: `(`, MatchFunc: "m", Streaming: on}}},
+			{Patterns: []config.PatternEntry{{Regexp: `(`, GroupsFunc: "g", Streaming: on}}},
 			{Sets: []config.SetConfig{{Name: "s", Find: "sf", ScanAll: "sa", Regexps: []string{`(`}, Streaming: on}}},
 		} {
 			cfg.StubType, cfg.ImportModule, cfg.WasmFile = st, "im", "im.wasm"
@@ -1312,9 +1450,33 @@ func TestStreamStubSources(t *testing.T) {
 				if src, rerr := os.ReadFile(out); err != nil || rerr != nil || !strings.Contains(string(src), "no stream sizes") {
 					t.Errorf("%s set: %v %v", st, err, rerr)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "no stream sizes") {
+			} else if err == nil || !strings.Contains(err.Error(), "no stream sizes") &&
+				// A groups_func's groups are read from the regexp first.
+				(cfg.Patterns[0].GroupsFunc == "" || !strings.Contains(err.Error(), "missing closing )")) {
 				t.Errorf("%s %+v unchecked: %v", st, cfg, err)
 			}
+		}
+	}
+	// prefixEdit refuses an old text that is not there exactly once.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("prefixEdit: no panic for a missing text")
+			}
+		}()
+		prefixEdit(true, "abc", "x", "y")
+	}()
+	// The component stubs: the same, with the groups read first.
+	for _, st := range []string{"rust", "c"} {
+		cfg := config.BuildConfig{StubType: st, ImportModule: "im", WasmFile: "im.wasm", WasmFormat: "component",
+			Patterns: []config.PatternEntry{{Regexp: `(`, GroupsFunc: "g", Streaming: on}}}
+		out := filepath.Join(t.TempDir(), "stub."+ext[st])
+		if err := CmdGenerateStub(cfg, out); err == nil || !strings.Contains(err.Error(), "no stream sizes") {
+			t.Errorf("%s component: %v", st, err)
+		}
+		if err := generateStub(cfg, st, out); err == nil ||
+			!strings.Contains(err.Error(), "no stream sizes") && !strings.Contains(err.Error(), "missing closing )") {
+			t.Errorf("%s component unchecked: %v", st, err)
 		}
 	}
 }
@@ -1527,6 +1689,57 @@ func pre(x []byte, c int) uint32 {
 	}
 }
 
+// grp drives the groups stream: each group's start and end, none twice for a
+// group that took no part.
+func grp(x []byte, c int) uint32 {
+	s, err := grp_groups()
+	if err != nil {
+		return mix(basis, errv)
+	}
+	defer s.Close()
+	h, cnt := basis, uint32(0)
+	var base, pushed, sent uint
+	fin := false
+	for {
+		st, err := s.Step()
+		if err != nil {
+			return mix(basis, errv)
+		}
+		switch st.Kind {
+		case StepMatch:
+			for _, g := range st.Match {
+				if g.Ok {
+					h = mix(mix(h, uint32(g.Start+base)), uint32(g.End+base))
+				} else {
+					h = mix(mix(h, none), none)
+				}
+			}
+			cnt++
+			continue
+		case StepDone:
+			return mix(h, cnt)
+		}
+		if fin || s.Rebase(st.Keep) != nil {
+			return mix(basis, errv)
+		}
+		base = pushed - st.Keep
+		if sent == uint(len(x)) {
+			if s.Finish() != nil {
+				return mix(basis, errv)
+			}
+			fin = true
+			continue
+		}
+		end := min(sent+uint(c), uint(len(x)))
+		n, _, err := s.Push(x[sent:end])
+		if err != nil {
+			return mix(basis, errv)
+		}
+		sent += n
+		pushed += n
+	}
+}
+
 func span(m StreamSpan) (uint32, uint, uint) { return 0, m.Start, m.End }
 func setm(m SetMatch) (uint32, uint, uint)   { return uint32(m.PatternID), m.Start, m.End }
 
@@ -1541,6 +1754,7 @@ func main() {
 		func(x []byte, c int) uint32 { s, err := sx_many(); return driveIDs(s, err, x, c, true) },
 		func(x []byte, c int) uint32 { s, err := sx_mall(); return driveIDs(s, err, x, c, false) },
 		pre,
+		grp,
 	}
 	for _, f := range fs {
 		for _, in := range inputs {
@@ -1572,7 +1786,10 @@ function driveFind(open, x, c, set) {
         for (;;) {
             const st = s.step();
             if (st.kind === rx.STEP_MATCH) {
-                if (set) sum = (sum + mix(mix(mix(basis, st.id), st.start + base), st.end + base)) >>> 0;
+                if (st.groups) {
+                    if (st.groups.length !== 4 || !st.groups[rx.grp_groups_indices.user]) return mix(basis, errv);
+                    for (const g of st.groups) h = g ? mix(mix(h, g[0] + base), g[1] + base) : mix(mix(h, none), none);
+                } else if (set) sum = (sum + mix(mix(mix(basis, st.id), st.start + base), st.end + base)) >>> 0;
                 else h = mix(mix(h, st.start + base), st.end + base);
                 cnt++;
                 continue;
@@ -1639,6 +1856,7 @@ const fs = [
     (x, c) => driveIDs(rx.sx_many, x, c, true),
     (x, c) => driveIDs(rx.sx_mall, x, c, false),
     pre,
+    (x, c) => driveFind(rx.grp_groups, x, c, false),
 ];
 const out = [];
 for (const f of fs) for (const [p, n] of inputs) for (const c of chunks) out.push(f(p.repeat(n), c));
@@ -1648,8 +1866,8 @@ console.log(out.join('\n'));
 
 // streamStubASDriver: line(k) answers operation k through the AS stub.
 func streamStubASDriver() string {
-	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall,
-  STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE } from "./stubs";
+	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall, grp_groups,
+  STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE, GROUP_UNSET, GRP_GROUPS_GROUPS } from "./stubs";
 
 const BASIS: u32 = 2166136261;
 const NONE: u32 = 0xFFFFFFFF;
@@ -1738,7 +1956,40 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
 
 `, x[0], x[1], map[bool]string{true: "s.end", false: "<u32>s.id"}[x[0] == "abc_match"])
 		}
-		b.WriteString(`function drive_pre_match(x: ArrayBuffer, c: i32): u32 {
+		b.WriteString(`function drive_grp_groups(x: ArrayBuffer, c: i32): u32 {
+  const s = grp_groups();
+  if (s == null) return mix(BASIS, ERRV);
+  let h = BASIS, cnt: u32 = 0, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
+  while (true) {
+    const k = s.step();
+    if (k == STEP_MATCH) {
+      if (s.start != s.groupStart(0) || s.groupStart(GRP_GROUPS_GROUPS) != GROUP_UNSET) { bad = true; break; }
+      for (let g = 0; g < GRP_GROUPS_GROUPS; g++) {
+        if (s.groupStart(g) == GROUP_UNSET) h = mix(mix(h, NONE), NONE);
+        else h = mix(mix(h, s.groupStart(g) + base), s.groupEnd(g) + base);
+      }
+      cnt++;
+      continue;
+    }
+    if (k == STEP_DONE) break;
+    if (k != STEP_NEED_INPUT || fin || s.rebase(s.keep) != 0) { bad = true; break; }
+    base = pushed - s.keep;
+    if (sent == x.byteLength) {
+      if (s.finish() != 0) { bad = true; break; }
+      fin = true;
+      continue;
+    }
+    const n = s.push(slice(x, sent, min(sent + c, x.byteLength)));
+    if (n == PUSH_COMPLETE) continue;
+    if (n < 0) { bad = true; break; }
+    sent += n;
+    pushed += <u32>n;
+  }
+  s.close();
+  return bad ? mix(BASIS, ERRV) : mix(h, cnt);
+}
+
+function drive_pre_match(x: ArrayBuffer, c: i32): u32 {
   const s = pre_match();
   if (s == null) return ERRV;
   let ans = NONE, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
@@ -1779,8 +2030,9 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
     case 5: return drive_sx_all(x, c);
     case 6: return drive_sx_many(x, c);
     case 7: return drive_sx_mall(x, c);
+    case 8: return drive_pre_match(x, c);
   }
-  return drive_pre_match(x, c);
+  return drive_grp_groups(x, c);
 }
 `
 }

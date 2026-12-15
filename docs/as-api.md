@@ -296,6 +296,12 @@ for (let k = s.step(); k == STEP_MATCH; k = s.step()) {
 }
 ```
 
+A `groups_func` stream's `start` / `end` are the match's; `groupStart(g)` /
+`groupEnd(g)` read group `g` (0 the match), `GROUP_UNSET` for a group that
+took no part or a `g` past the last, and `<FUNC>_GROUPS` and the
+`<func>_<name>` constants count and name them, as for the whole-input
+iterator. They too are read from the stream until the next `step()`.
+
 `push` returns the bytes taken — fewer than the chunk when the
 input buffer is at `max_input_buffer`: step, then push the rest — or
 `PUSH_COMPLETE` (negative and NOT an error: test it first). The errors are

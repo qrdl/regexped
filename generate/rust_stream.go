@@ -129,16 +129,16 @@ func rustStreamCount(mc *memCount) string {
 `
 }
 
-// genRustStream is the stream of a streaming entry's export: match_func's
-// one-shot stream or find_func's.
-func genRustStream(re config.PatternEntry, importModule string, sz *compile.StreamSize, mc *memCount) (string, error) {
+// genRustStream is the stream of a streaming entry's export f: match_func's
+// one-shot stream, find_func's or groups_func's.
+func genRustStream(re config.PatternEntry, f, importModule string, sz *compile.StreamSize, mc *memCount) (string, error) {
 	if sz == nil {
 		return "", fmt.Errorf("pattern %q: no stream sizes", re.DisplayName())
 	}
 	if sz.OneShot {
-		return rustUnheld(genRustMatchStream(importModule, re.MatchFunc, sz, mc), mc), nil
+		return rustUnheld(genRustMatchStream(importModule, f, sz, mc), mc), nil
 	}
-	return rustUnheld(genRustFindStream(importModule, re.FindFunc, sz, mc, false), mc), nil
+	return rustUnheld(genRustFindStream(importModule, f, sz, mc, false), mc), nil
 }
 
 // rustUnheld drops a stream's `held` field — the bytes it took on the
@@ -471,6 +471,22 @@ func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set b
 		kth = "SetMatch { pattern_id: self.b[3 * k] as i32, start: self.b[3 * k + 1] as usize, end: self.b[3 * k + 2] as usize }"
 		what = "every member's matches of the whole\n/// input — each member's in Go's FindAll order, the order between members\n/// unspecified — one step at a time, in stream positions."
 	}
+	groupsAt := ""
+	if sz.Groups > 0 {
+		// A groups_func stream: each match's groups, group 0 first, None for a
+		// group that took no part — the whole-input groups iterator's item.
+		entry, item, first, kth = 2*sz.Groups, "Vec<Option<Span>>", "self.groups_at(0)", "self.groups_at(k)"
+		what = "every match of the whole\n/// input with its capture groups — Go's FindAllSubmatchIndex — one step at a\n/// time: group 0 first, None for a group that took no part, in stream positions."
+		groupsAt = fmt.Sprintf(`    /// Match k of the batch in B as its groups.
+    fn groups_at(&self, k: usize) -> Vec<Option<Span>> {
+        let e = &self.b[{ENTRY} * k..{ENTRY} * (k + 1)];
+        e.chunks_exact(2)
+            .map(|g| if g[0] == 0x%X { None } else { Some(Span { start: g[0] as usize, end: g[1] as usize }) })
+            .collect()
+    }
+
+`, abi.StreamGroupNone)
+	}
 	words := (sz.StateBytes + 7) / 8
 	limit := "usize::MAX"
 	if sz.MaxInputBuffer.IsSet() {
@@ -483,7 +499,7 @@ func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set b
 		"{ENTRY}", fmt.Sprint(entry), "{ITEM}", item, "{FIRST}", first, "{KTH}", kth, "{WHAT}", what,
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
-	return r.Replace(`#[link(wasm_import_module = "{IM}")]
+	return r.Replace(strings.Replace(`#[link(wasm_import_module = "{IM}")]
 unsafe extern "C" {
     #[link_name = "{F}_open"]
     fn ffi_{F}_open(a: *mut u8, a_size: i32) -> i32;
@@ -545,6 +561,7 @@ impl {T} {
         self.a.as_mut_ptr() as *mut u8
     }
 
+{GROUPSAT}
     /// I grown to hold want bytes (capped at the limit), fallibly.
     fn grow_input(&mut self, want: usize) -> bool {
         let cap = self.i.capacity();
@@ -701,5 +718,5 @@ impl Drop for {T} {
     }
 }
 
-`)
+`, "{GROUPSAT}", groupsAt, 1))
 }

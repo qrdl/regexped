@@ -3,6 +3,7 @@ package compile
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"regexp"
@@ -36,12 +37,12 @@ func TestStreamMatchModule(t *testing.T) {
 			t.Fatalf("standalone=%v: %v", standalone, err)
 		}
 		validateWASM(t, w)
-		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push", "qg", "never_open", "plain"} {
+		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push", "qg_next", "never_open", "plain"} {
 			if !moduleExports(w, name) {
 				t.Errorf("standalone=%v: no export %q", standalone, name)
 			}
 		}
-		for _, name := range []string{"pm", "qm", "pm_next", "pm_discardable"} {
+		for _, name := range []string{"pm", "qm", "qg", "pm_next", "pm_discardable"} {
 			if moduleExports(w, name) {
 				t.Errorf("standalone=%v: export %q", standalone, name)
 			}
@@ -462,12 +463,12 @@ func TestStreamFindModule(t *testing.T) {
 			t.Fatalf("standalone=%v: %v", standalone, err)
 		}
 		validateWASM(t, w)
-		for _, name := range append(config.StreamExportNames("find_func", "af"), "qf_next", "qm_push", "qg", "plain", "never_open", "uni_next") {
+		for _, name := range append(config.StreamExportNames("find_func", "af"), "qf_next", "qm_push", "qg_next", "plain", "never_open", "uni_next") {
 			if !moduleExports(w, name) {
 				t.Errorf("standalone=%v: no export %q", standalone, name)
 			}
 		}
-		for _, name := range []string{"af", "qf", "qm"} {
+		for _, name := range []string{"af", "qf", "qm", "qg"} {
 			if moduleExports(w, name) {
 				t.Errorf("standalone=%v: export %q", standalone, name)
 			}
@@ -625,6 +626,62 @@ func TestStreamFindReport(t *testing.T) {
 	}
 }
 
+// A streaming groups_func: its find stream's exports and no whole-input one,
+// its sizes (the declared groups, an entry of 8 bytes a group), its report,
+// a groups_func beside it that does not stream, and the refusal of a pattern
+// with no capture group that can take part in a match.
+func TestStreamGroupsModule(t *testing.T) {
+	on := config.StreamingConfig{On: true, ResultsPerCall: 3}
+	entries := []config.PatternEntry{
+		{Regexp: `(?P<user>[a-z]+)@([a-z]+)(\.com)?`, Name: "g", GroupsFunc: "gg", FindFunc: "gf", Streaming: on},
+		{Regexp: `(a)(b)?`, GroupsFunc: "plain_groups"},
+	}
+	for _, standalone := range []bool{true, false} {
+		w, _, err := Compile(entries, 0, standalone)
+		if err != nil {
+			t.Fatalf("standalone=%v: %v", standalone, err)
+		}
+		validateWASM(t, w)
+		for _, name := range append(config.StreamExportNames("groups_func", "gg"), "gf_next", "plain_groups") {
+			if !moduleExports(w, name) {
+				t.Errorf("standalone=%v: no export %q", standalone, name)
+			}
+		}
+		if moduleExports(w, "gg") || moduleExports(w, "gf") {
+			t.Errorf("standalone=%v: a whole-input export beside the streams", standalone)
+		}
+	}
+	m, err := SearchSizes(config.BuildConfig{Patterns: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m["gg"].Stream
+	if s == nil || s.OneShot || s.Groups != 4 || s.Answer != StreamAnswerGroups || s.ResultsPerCall != 3 ||
+		s.OutBytes != 3*abi.StreamGroupsEntryBytes(4) || s.StateBytes%8 != 0 {
+		t.Errorf("gg: %+v", s)
+	}
+	if f := m["gf"].Stream; f == nil || f.Groups != 0 || f.Answer == StreamAnswerGroups || s.StateBytes <= f.StateBytes {
+		t.Errorf("gf beside gg: %+v (gg %+v)", f, s)
+	}
+	cfg := config.BuildConfig{Patterns: entries[:1]}
+	var gs *ReportStream
+	for i, st := range reportOf(t, cfg).Patterns[0].Streams {
+		if st.Export == "gg" {
+			gs = &reportOf(t, cfg).Patterns[0].Streams[i]
+		}
+	}
+	if gs == nil || gs.Of != "groups_func" || gs.Shape != "find" || !strings.Contains(gs.Automaton, "capture registers") ||
+		gs.OutBytes != 3*abi.StreamGroupsEntryBytes(4) {
+		t.Errorf("report: %+v", gs)
+	}
+	for _, re := range []string{`a*`, `(?:(a){0})b`} {
+		_, _, err := Compile([]config.PatternEntry{{Regexp: re, GroupsFunc: "g", Streaming: config.StreamingConfig{On: true}}}, 0, true)
+		if !errors.Is(err, ErrNoCaptureGroup) {
+			t.Errorf("%s: %v, want ErrNoCaptureGroup", re, err)
+		}
+	}
+}
+
 // The harnesses' oracle: the interpreter of the automaton compile builds —
 // its matches, its keep count, a fresh stream — and its errors.
 func TestStreamFindOracle(t *testing.T) {
@@ -714,6 +771,24 @@ func TestStreamFindOracle(t *testing.T) {
 	if got := p.Needed(); got != 1 {
 		t.Errorf("\\B needed after \"a\\xe2\\x82\": %d", got)
 	}
+	// A groups oracle: every group of each match, -1 for one that took no
+	// part; a find oracle's Groups are group 0's.
+	g, err := NewStreamGroupsOracle(config.PatternEntry{Regexp: `(a)(x)?b`, GroupsFunc: "g", Streaming: on}, byteMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Push([]byte("zab"))
+	g.Push([]byte("axb"))
+	g.Finish()
+	if got := fmt.Sprint(g.Groups()); got != "[[1 3 1 2 -1 -1] [3 6 3 4 4 5]]" {
+		t.Errorf("groups oracle: %s", got)
+	}
+	if got := fmt.Sprint(nu.Groups()); got != "[[0 1]]" {
+		t.Errorf("a find oracle's groups: %s", got)
+	}
+	if _, err := NewStreamGroupsOracle(config.PatternEntry{Regexp: `(a`, GroupsFunc: "g", Streaming: on}, byteMode); err == nil {
+		t.Error("a syntax error: a groups oracle")
+	}
 }
 
 // The prefix literal the idle skip scans for: one-byte unfolded instructions
@@ -784,6 +859,22 @@ func TestStreamInnerLiteral(t *testing.T) {
 		}
 		if string(l.lit) != c.lit || fold != c.fold || l.lead != c.lead {
 			t.Errorf("%s: %q %s lead %d, want %q %s lead %d", c.re, l.lit, fold, l.lead, c.lit, c.fold, c.lead)
+		}
+	}
+}
+
+// A set's scan stream scans for a member's inner literal — not for a member
+// dead after its first bytes (`^a?ey`): a resume past them reported it found.
+func TestStreamSetInnerLiteralResume(t *testing.T) {
+	for _, c := range []struct {
+		re   string
+		want bool
+	}{{`[a-z]{1,4}:ey`, true}, {`^a?ey`, false}, {`\Axy?zw`, false}} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", ScanAny: "sa", Regexps: []string{c.re},
+			Streaming: config.StreamingConfig{On: true}}}}
+		got := reportOf(t, cfg).Sets[0].Streams[0].IdleSkip
+		if strings.Contains(got, "inner literal") != c.want {
+			t.Errorf("%s: idle skip %q, want an inner literal %v", c.re, got, c.want)
 		}
 	}
 }

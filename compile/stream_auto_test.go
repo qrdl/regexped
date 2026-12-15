@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"fmt"
 	"math/rand"
 	"os"
 	"regexp"
@@ -321,6 +322,108 @@ func TestStreamDominanceSharedChecksAnswerAlike(t *testing.T) {
 		}
 		if trues == 0 || falses == 0 || len(shared.doomed) == 0 {
 			t.Fatalf("%q: vacuous: %d true, %d false, %d doomed nodes", c.pattern, trues, falses, len(shared.doomed))
+		}
+	}
+}
+
+// sfGroups runs a groups automaton over in, cut at cuts, and returns each
+// match's groups' starts and ends (−1 unset), group 0 first.
+func sfGroups(d *streamAuto, in []byte, cuts []int, armed bool) [][]int {
+	r := newSFRun(d, armed)
+	prev := 0
+	for _, c := range cuts {
+		r.push(in[prev:c])
+		prev = c
+	}
+	r.push(in[prev:])
+	r.finish()
+	return (&StreamFindOracle{r: r}).Groups()
+}
+
+// TestStreamGroupsAgainstGo: a groups automaton's captures, whole, at every
+// cut and armed, against Go's FindAllSubmatchIndex — capture-priority shapes
+// in byte mode, and Unicode-mode shapes whose empty match can sit inside a
+// character (pending starts) over 2- to 4-byte characters and invalid bytes.
+func TestStreamGroupsAgainstGo(t *testing.T) {
+	type tc struct {
+		p   string
+		uni bool
+	}
+	var cases []tc
+	for _, p := range []string{`(a*)(a*)`, `(a*?)(a*)`, `(a|ab)(c|bcd)(d*)`, `(a+)(b+)?`, `((a)|b)+`, `(a|b)*c`,
+		`(x)?(y)?z`, `(a*)+b`, `(a*)*`, `((a*)b)*`, `(\w+)\s(\w+)`, `([a-c]*)(b|c)`, `(a)|(b)|(ab)`, `(?:(a)|(b))+`,
+		`^(a+)$`, `(?m)^(\w+)$`, `\b(\w+)\b`, `(a+?)(a*?)b`, `((?:ab)*)(a?)`, `(a*)b|(a*)c`, `(\w*)(\d)`,
+		`((a|b)(c|d))*`, `(a?)((ab)?)(b?)`, `(.*)x(.*)`, `(a)(?:b){0}(c)?`, `(?P<k>\w+)=(?P<v>[^&]*)&?`,
+		// Register moves that form a cycle (broken through a spare register),
+		// and a program with a Fail instruction.
+		// One whose spare register is past every state's registers.
+		`(a*)*(b)*(b)+(a?)`, `(ab)+(a?)*|(b)`, `(ab)*(a)+|a`, `(a)[^\x00-\x{10FFFF}]|(b)`} {
+		cases = append(cases, tc{p, false})
+	}
+	for _, p := range []string{`(a*)`, `(x?)`, `()`, `(a*)(b*)`, `(\pL*)`, `(\pL*?)`, `(a|)`, `(|a)`, `(a*)|(b)`,
+		`(\pL+)?`, `((a)|(я))*`, `(я*)(a?)`, `(\pL*)(\d*)`, `\b(\w*)`, `(?m)^(\pL*)`, `(a*)$`, `(a?)(я?)(中?)`,
+		`((?:я|a)*?)`, `(\PL*)`, `([^a]*)`, `(\pL+)\s(\pN+)`,
+		`()[^\x00-\x{10FFFF}]|(b*)`} { // a Fail instruction in the pending start's walk
+		cases = append(cases, tc{p, true})
+	}
+	byteAlpha := [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("x"), []byte("y"), []byte("z"),
+		[]byte(" "), []byte("1"), []byte("\n"), []byte("=")}
+	uniAlpha := [][]byte{[]byte("a"), []byte("b"), []byte("я"), []byte("é"), []byte("中"), []byte("😀"), []byte(" "),
+		[]byte("1"), []byte("\n"), {0xFF}, {0xC3}, {0xE4, 0xB8}}
+	rnd := rand.New(rand.NewSource(3))
+	for _, c := range cases {
+		d, err := buildStreamGroups(sfProgTest(t, c.p, c.uni), 16384, declaredGroups(c.p))
+		if err != nil {
+			t.Fatalf("%q: %v", c.p, err)
+		}
+		re := regexp.MustCompile(c.p)
+		// Go reads an invalid byte as U+FFFD: where the pattern can match
+		// one, the inputs stay valid.
+		valid := false
+		for _, m := range re.FindAllStringIndex("�", -1) {
+			valid = valid || m[1] > m[0]
+		}
+		alpha := byteAlpha
+		if c.uni {
+			alpha = uniAlpha
+		}
+		for k := 0; k < 300; k++ {
+			var in []byte
+			for j := rnd.Intn(10); j > 0; j-- {
+				a := alpha[rnd.Intn(len(alpha))]
+				if valid && !utf8.Valid(a) {
+					a = []byte("b")
+				}
+				in = append(in, a...)
+			}
+			want := re.FindAllSubmatchIndex(in, -1)
+			for cut := -1; cut <= len(in); cut++ {
+				var cuts []int
+				if cut >= 0 {
+					cuts = []int{cut}
+				}
+				for _, armed := range []bool{false, true} {
+					if got := sfGroups(d, in, cuts, armed); fmt.Sprint(got) != fmt.Sprint(want) {
+						t.Fatalf("%q (unicode %v, armed %v) over %q cut %d: got %v want %v", c.p, c.uni, armed, in, cut, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A groups automaton with no capture slots is the find automaton: the same
+// states and actions.
+func TestStreamGroupsWithoutSlotsIsFind(t *testing.T) {
+	for _, p := range []string{`a\w*z|a`, `(?:ab)*`, `\bfoo\b`} {
+		pg := sfProgTest(t, p, false)
+		f, err1 := buildStreamFind(pg, 4096, false)
+		g, err2 := buildStreamGroups(pg, 4096, 1)
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+		if len(f.states) != len(g.states) || fmt.Sprint(f.actions) != fmt.Sprint(g.actions) || fmt.Sprint(f.trans) != fmt.Sprint(g.trans) {
+			t.Errorf("%q: find %d states, groups without slots %d", p, len(f.states), len(g.states))
 		}
 	}
 }

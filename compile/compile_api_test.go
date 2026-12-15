@@ -2865,11 +2865,6 @@ func TestUnicodeModeLimits(t *testing.T) {
 			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
 				"because its search DFA needs 7502 states, over 1024 (max_dfa_states; raise it",
 				"over max_bt_instructions (20000); raise max_bt_instructions to at least 24353"}},
-		// The same beside a STREAMING find_func, which builds no whole-input
-		// find: the search body is still the groups_func's.
-		{"groups beside a streaming find", config.PatternEntry{Name: "p", Regexp: `\pL{25}(x)`, GroupsFunc: "g", FindFunc: "f", Streaming: streamOn()},
-			[]string{"the groups_func search body (the part that finds where a match starts) went to Backtracking " +
-				"because its search DFA needs 7502 states"}},
 	} {
 		r, err := compileReport(c.re, CompileOptions{MaxDFAStates: 1024})
 		if !errors.Is(err, ErrBTProgramTooLarge) {

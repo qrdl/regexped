@@ -340,7 +340,7 @@ An entry with [`streaming:`](streaming.md) gets a STREAM per streamable export
 instead of the whole-input function:
 
 ```go
-func error_lines() (*error_linesStream, error)   // find_func; also a set's find
+func error_lines() (*error_linesStream, error)   // find_func; also groups_func, a set's find
 func word() (*wordStream, error)                 // match_func; also scan_*/match_*
 
 func (s *error_linesStream) Push(chunk []byte) (n uint, complete bool, err error)
@@ -356,8 +356,11 @@ type Step[M any] struct {
 }
 ```
 
-`Step`'s `Match` is a `StreamSpan{Start, End}` for `find_func`, a `SetMatch`
-for a set's `find`, a `uint` (the input's end, or a member's id) for the
+`Step`'s `Match` is a `StreamSpan{Start, End}` for `find_func`, a `[]Span`
+for `groups_func` — the whole-input iterator's item: index 0 the match, a
+`Span` whose `Ok` is false for a group that took no part, the
+`<func>_count` / `<func>_<name>` constants to index it — a `SetMatch` for a
+set's `find`, a `uint` (the input's end, or a member's id) for the
 others. A `match_func` with [`match_prefix: true`](cli.md#match_prefix--a-match-from-the-first-byte) streams the same way, but its answer — the match's end — comes from the push that decides it, and its NEED INPUT carries a keep count too: rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)). `Push` returns the bytes it took — fewer than the chunk when the input
 buffer is at `max_input_buffer`: step, then push the rest — and `complete` once
 nothing more can be reported. It copies the chunk, so the slice is free when it

@@ -94,7 +94,7 @@ sets:
 func TestStreamingStreamedExports(t *testing.T) {
 	on := StreamingConfig{On: true}
 	p := PatternEntry{Regexp: "a", MatchFunc: "m", FindFunc: "f", GroupsFunc: "g", Streaming: on}
-	want := []SetCapability{{"match_func", "m"}, {"find_func", "f"}}
+	want := []SetCapability{{"match_func", "m"}, {"find_func", "f"}, {"groups_func", "g"}}
 	if got := p.StreamedExports(); !reflect.DeepEqual(got, want) {
 		t.Errorf("pattern: got %v, want %v", got, want)
 	}
@@ -146,7 +146,10 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"set_switch_window 0", pat("    find_func: f\n", "\n      set_switch_window: 0"), "at least 1 byte"},
 		{"set_switch_window not a size", pat("    find_func: f\n", "\n      set_switch_window: y"), "is not a size"},
 
-		{"nothing to stream", pat("    groups_func: g\n", " true"), "nothing to stream"},
+		{"nothing to stream", pat("    name: n\n", " true"), "nothing to stream"},
+		{"groups_func unbounded_buffer is fine, match_func's is not", pat("    groups_func: g\n  - regexp: b\n    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func or groups_func"},
+		{"groups_func prefer-match", pat("    groups_func: g\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
+		{"anchor_literal on a streaming groups_func", pat("    groups_func: g\n    anchor_literal: a\n", " true"), "anchor_literal cannot act"},
 		{"match_func unbounded_buffer", pat("    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func"},
 		{"match_func max_input_buffer", pat("    match_func: m\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find_func"},
 		{"match_func results_per_call", pat("    match_func: m\n", "\n      results_per_call: 2"), "results_per_call acts only on a streaming find_func"},
@@ -183,8 +186,8 @@ func TestStreamingLoadErrors(t *testing.T) {
 // TestStreamingSettingsThatCanAct: the settings that still act somewhere load.
 func TestStreamingSettingsThatCanAct(t *testing.T) {
 	for _, src := range []string{
-		// Hints and anchor_literal act on a groups_func, which does not stream.
-		"patterns:\n  - regexp: 'x(a)+'\n    find_func: f\n    groups_func: g\n    hints: [prefer-match, batch-find]\n    anchor_literal: x\n    streaming: true\n",
+		// A groups_func stream takes the find stream's settings.
+		"patterns:\n  - regexp: 'x(a)+'\n    groups_func: g\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
 		// anchor_literal acts in a set that does not stream.
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\n    streaming: true\nsets:\n  - name: s\n    find: sf\n    patterns: all\n",
 		// A pattern that does not stream keeps its anchor_literal beside a streaming set.
@@ -210,19 +213,25 @@ func TestStreamingSettingsThatCanAct(t *testing.T) {
 // TestValidateStreamingWithoutFile: with no file, or a file the path is not
 // in, the errors are plain.
 func TestValidateStreamingWithoutFile(t *testing.T) {
-	cfg := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a)", GroupsFunc: "g", Streaming: StreamingConfig{On: true}}}}
+	cfg := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a)", Name: "n", Streaming: StreamingConfig{On: true}}}}
 	for _, raw := range [][]byte{nil, []byte("a: ["), []byte("other: 1\n")} {
 		err := validateStreaming(raw, cfg)
 		if err == nil || lineNumbered.MatchString(err.Error()) || !strings.Contains(err.Error(), "nothing to stream") {
 			t.Errorf("raw %q: got %v", raw, err)
 		}
 	}
+	// A regexp that does not parse is refused elsewhere: the results area is
+	// then sized for group 0 alone.
+	bad := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a", GroupsFunc: "g", Streaming: StreamingConfig{On: true}}}}
+	if err := validateStreaming(nil, bad); err != nil {
+		t.Errorf("a regexp that does not parse: %v", err)
+	}
 }
 
 // TestStreamExportNames: the module exports of each kind of stream.
 func TestStreamExportNames(t *testing.T) {
 	find := []string{"f_open", "f_discardable", "f_push", "f_next", "f_finish", "f_rebase"}
-	for _, field := range []string{"find_func", "find"} {
+	for _, field := range []string{"find_func", "groups_func", "find"} {
 		if !IsFindStreamField(field) {
 			t.Errorf("%s is not a find stream", field)
 		}
@@ -284,8 +293,9 @@ func TestStreamNameCollisions(t *testing.T) {
 			t.Errorf("%s: got %v, want an error containing %q", c.name, err, c.want)
 		}
 	}
-	// groups_func does not stream: it derives no stream names.
-	if _, err := loadCfgSrc(t, "stub_type: go\nimport_module: mod\npatterns:\n  - regexp: '(a)'\n    groups_func: g\n  - regexp: b\n    match_func: gStream\n"); err != nil {
-		t.Errorf("groups_func reserved a stream name: %v", err)
+	// groups_func streams too: it derives the find stream's names.
+	if _, err := loadCfgSrc(t, "stub_type: go\nimport_module: mod\npatterns:\n  - regexp: '(a)'\n    groups_func: g\n  - regexp: b\n    match_func: gStream\n"); err == nil ||
+		!strings.Contains(err.Error(), "collides with the stream type the go generator declares") {
+		t.Errorf("groups_func reserved no stream name: %v", err)
 	}
 }

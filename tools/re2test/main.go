@@ -274,6 +274,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 		// the stream leg (-stream): this pattern's streaming match_func
 		streamMod *streamMatch
 		streamFnd *streamFind
+		streamGrp *streamFind
 		streamSt  = newStreamStats()
 
 		lineno           int
@@ -373,7 +374,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			findFn, findMemory = nil, nil
 			groupsStore, groupsFn, groupsMemory, numGroups, groupsIsBacktrack = nil, nil, nil, 0, false
 			isCompiledDFA = false
-			streamMod, streamFnd = nil, nil
+			streamMod, streamFnd, streamGrp = nil, nil, nil
 
 			// Pre-check for unsupported features before attempting compilation.
 			if reason := preCheck(pattern); reason != "" {
@@ -511,15 +512,26 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			matchFn = inst.GetFunc(store, "match")
 			findFn = inst.GetFunc(store, "find")
 			if *streamFlag {
-				sf, why, serr := compileStreamFind(engine, pattern, withMode(compile.CompileOptions{}), streamSt.findPatterns%2 == 1)
+				sf, why, serr := compileStreamFind(engine, pattern, withMode(compile.CompileOptions{}), streamSt.find.patterns%2 == 1)
 				if serr != nil {
 					return fmt.Errorf("%s:%d: find stream module for %q: %w", testFile, lineno, pattern, serr)
 				}
 				if sf == nil {
-					streamSt.findSkipped[why] += len(testStrings)
+					streamSt.find.skipped[why] += len(testStrings)
 				} else {
 					streamFnd = sf
-					streamSt.findPatterns++
+					streamSt.find.patterns++
+				}
+				sg, why, serr := compileStreamGroups(engine, pattern, withMode(compile.CompileOptions{}), streamSt.groups.patterns%2 == 1)
+				if serr != nil {
+					return fmt.Errorf("%s:%d: groups stream module for %q: %w", testFile, lineno, pattern, serr)
+				}
+				switch {
+				case sg != nil:
+					streamGrp = sg
+					streamSt.groups.patterns++
+				case why != "":
+					streamSt.groups.skipped[why] += len(testStrings)
 				}
 			}
 			if *streamFlag && matchFn != nil {
@@ -801,9 +813,34 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 				// "no match" only beside a first-match column that says the
 				// same (custom-tests.txt also writes it for "not given").
 				haveAll := col4 != "" && (col4 != "-" || col1 == "-")
-				if fails := streamFnd.checkRow(streamSt, text, parseCol4(col4), haveAll); len(fails) > 0 {
+				if fails := streamFnd.checkRow(&streamSt.find, text, pairRows(parseCol4(col4)), haveAll); len(fails) > 0 {
 					nfail++
 					fmt.Printf("FAIL  pattern: %q (stream find_func, embedded=%v)\n      input:   %q\n", pattern, streamFnd.embedded, text)
+					for i, f := range fails {
+						if i == 8 {
+							fmt.Printf("      … %d more\n", len(fails)-i)
+							break
+						}
+						fmt.Printf("      %s\n", f)
+					}
+					if maxErrors > 0 && nfail >= maxErrors {
+						fmt.Printf("Stopping after %d failure(s)\n", nfail)
+						stopped = true
+						goto done
+					}
+				}
+			}
+			if !validateGo && streamGrp != nil {
+				all, haveAll := goAllGroups(pattern, text)
+				if !haveAll && col4 != "" && (col4 != "-" || col1 == "-") {
+					// No Go groups (invalid UTF-8 in Unicode mode): the
+					// row's every match still judges each match's extent.
+					all, haveAll = pairRows(parseCol4(col4)), true
+					streamSt.groups.extentRows++
+				}
+				if fails := streamGrp.checkRow(&streamSt.groups, text, all, haveAll); len(fails) > 0 {
+					nfail++
+					fmt.Printf("FAIL  pattern: %q (stream groups_func, embedded=%v)\n      input:   %q\n", pattern, streamGrp.embedded, text)
 					for i, f := range fails {
 						if i == 8 {
 							fmt.Printf("      … %d more\n", len(fails)-i)
@@ -1251,8 +1288,8 @@ done:
 
 	if *streamFlag && !setsMode {
 		streamSt.print()
-		if streamSt.drives == 0 || streamSt.findDrives == 0 {
-			return errors.New("-stream: no match_func or no find_func stream was driven")
+		if streamSt.drives == 0 || streamSt.find.drives == 0 || streamSt.groups.drives == 0 {
+			return errors.New("-stream: no match_func, find_func or groups_func stream was driven")
 		}
 	}
 	if *streamFlag && setsMode {

@@ -270,11 +270,31 @@ func genGoFindStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, m
 		kth = "SetMatch{PatternID: int(s.b[3*k]), Start: uint(s.b[3*k+1]), End: uint(s.b[3*k+2])}"
 		what = "every member's matches of the whole input — each member's in Go's FindAll\n// order, the order between members unspecified — one step at a time."
 	}
+	groupsAt := ""
+	if sz.Groups > 0 {
+		// A groups_func stream: each match's groups, the whole-input groups
+		// iterator's item.
+		entry, item = 2*sz.Groups, "[]"+namespaced(cfg, "Span")
+		first, kth = "s.groupsAt(0)", "s.groupsAt(k)"
+		what = "every match of the whole input with its capture groups — Go's\n// FindAllSubmatchIndex — one step at a time, group 0 first, in stream positions;\n// a group that took no part has Ok false."
+		groupsAt = fmt.Sprintf(`// groupsAt is match k of B as its groups.
+func (s *%[4]s) groupsAt(k int) []%[1]s {
+	g := make([]%[1]s, %[2]d)
+	for j := range g {
+		if st := s.b[%[5]d*k+2*j]; st != 0x%[3]X {
+			g[j] = %[1]s{Start: uint(st), End: uint(s.b[%[5]d*k+2*j+1]), Ok: true}
+		}
+	}
+	return g
+}
+
+`, namespaced(cfg, "Span"), sz.Groups, abi.StreamGroupNone, f+"Stream", entry)
+	}
 	limit := "1<<31 - 1"
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprint(min(sz.MaxInputBuffer.Bytes(), 1<<31-1))
 	}
-	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{E}", fmt.Sprint(entry),
+	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{E}", fmt.Sprint(entry), "{GROUPSAT}", groupsAt,
 		"{ITEM}", item, "{WHAT}", what, "{LIMIT}", limit, "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
 		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
 		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
@@ -455,7 +475,7 @@ func (s *{T}) Step() ({STEP}[{ITEM}], error) {
 	}
 }
 
-// Close gives the stream's memory back. Mandatory.
+{GROUPSAT}// Close gives the stream's memory back. Mandatory.
 func (s *{T}) Close() {
 	s.i, s.n = nil, nil
 	s.giveAll()

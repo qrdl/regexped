@@ -3,6 +3,7 @@ package streamstub
 import (
 	"encoding/binary"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/qrdl/regexped/compile"
@@ -389,7 +390,7 @@ func TestFindDrive(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, w := range []Result{{Start: 1, End: 3}, {Start: 4, End: 4}} {
-			if o, r, err := s.Step(); err != nil || o.Kind != Match || r != w {
+			if o, r, err := s.Step(); err != nil || o.Kind != Match || !reflect.DeepEqual(r, w) {
 				t.Errorf("%v %v %v, want %v", o, r, err, w)
 			}
 		}
@@ -666,7 +667,35 @@ func TestSetFind(t *testing.T) {
 		return 2, nil
 	}
 	for _, w := range []Result{{ID: 7, Start: 1, End: 3}, {ID: 2, Start: 4, End: 4}} {
-		if o, r, err := s.Step(); err != nil || o.Kind != Match || r != w {
+		if o, r, err := s.Step(); err != nil || o.Kind != Match || !reflect.DeepEqual(r, w) {
+			t.Errorf("%v %v %v, want %v", o, r, err, w)
+		}
+	}
+}
+
+// A groups_func stream's results: each group's start and end after group 0,
+// abi.StreamGroupNone for a group that took no part.
+func TestGroupsFind(t *testing.T) {
+	sz := findSize
+	sz.Answer = compile.StreamAnswerGroups
+	sz.Groups = 3
+	sz.ResultsPerCall = 2
+	sz.OutBytes = 2 * abi.StreamGroupsEntryBytes(3)
+	ff := newFindFake(t)
+	s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := uint32(abi.StreamGroupNone)
+	ff.next = func(a []int32) (int64, error) {
+		for k, v := range []uint32{1, 5, 1, 2, none, none, 6, 9, 6, 7, 8, 9} {
+			binary.LittleEndian.PutUint32(ff.mem[int(a[4])+4*k:], v)
+		}
+		ff.next = func([]int32) (int64, error) { return abi.StreamNextDone, nil }
+		return 2, nil
+	}
+	for _, w := range []Result{{Start: 1, End: 5, Groups: []uint32{1, 2, none, none}}, {Start: 6, End: 9, Groups: []uint32{6, 7, 8, 9}}} {
+		if o, r, err := s.Step(); err != nil || o.Kind != Match || !reflect.DeepEqual(r, w) {
 			t.Errorf("%v %v %v, want %v", o, r, err, w)
 		}
 	}

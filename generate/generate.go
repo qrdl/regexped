@@ -114,7 +114,7 @@ func streamSizesProblem(cfg config.BuildConfig) error {
 	var names []string
 	for _, re := range cfg.Patterns {
 		if re.Streaming.On {
-			names = append(names, re.MatchFunc, re.FindFunc)
+			names = append(names, re.MatchFunc, re.FindFunc, re.GroupsFunc)
 		}
 	}
 	for _, s := range cfg.Sets {

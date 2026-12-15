@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 
@@ -28,10 +29,9 @@ import (
 //	  set_switch_window: 4KiB
 //
 // `false`, or no key, is off. The key takes either form the way a set's
-// `patterns:` takes `all` or a list. A streaming entry's streamable exports —
-// a pattern's match_func and find_func, every capability of a set — become
-// streams INSTEAD of whole-input exports; a pattern's groups_func does not
-// stream.
+// `patterns:` takes `all` or a list. A streaming entry's exports — a
+// pattern's match_func, find_func and groups_func, every capability of a set —
+// become streams INSTEAD of whole-input exports.
 
 // StreamingConfig is the `streaming:` key. The zero value is off, and is what
 // an entry without the key decodes to.
@@ -200,12 +200,20 @@ func (s StreamingConfig) SetSwitchWindowBytes() uint64 {
 	return DefaultSetSwitchWindow
 }
 
-// StreamsFind reports whether the pattern has a streaming find: a find stream,
-// the shape that buffers input.
+// StreamsFind reports whether the pattern has a streaming find_func: a find
+// stream, the shape that buffers input.
 func (r PatternEntry) StreamsFind() bool { return r.Streaming.On && r.FindFunc != "" }
 
-// StreamedExports lists the pattern's exports that are streams: match_func
-// and find_func, when the entry streams. groups_func never streams.
+// StreamsGroups reports whether the pattern has a streaming groups_func: a
+// find stream whose results carry the capture groups.
+func (r PatternEntry) StreamsGroups() bool { return r.Streaming.On && r.GroupsFunc != "" }
+
+// StreamsFindShape reports whether the pattern has a stream of the find shape
+// (find_func or groups_func): one that buffers input.
+func (r PatternEntry) StreamsFindShape() bool { return r.StreamsFind() || r.StreamsGroups() }
+
+// StreamedExports lists the pattern's exports that are streams: match_func,
+// find_func and groups_func, when the entry streams.
 func (r PatternEntry) StreamedExports() []SetCapability {
 	if !r.Streaming.On {
 		return nil
@@ -216,6 +224,9 @@ func (r PatternEntry) StreamedExports() []SetCapability {
 	}
 	if r.FindFunc != "" {
 		out = append(out, SetCapability{"find_func", r.FindFunc})
+	}
+	if r.GroupsFunc != "" {
+		out = append(out, SetCapability{"groups_func", r.GroupsFunc})
 	}
 	return out
 }
@@ -301,8 +312,8 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 	for i, re := range cfg.Patterns {
 		owner := "pattern " + strconv.Quote(re.DisplayName())
 		st := re.Streaming
-		if re.AnchorLiteral != "" && (re.StreamsFind() || inStreamScan[i]) {
-			acts := (re.FindFunc != "" && !st.On) || re.GroupsFunc != "" || inPlainScan[i]
+		if re.AnchorLiteral != "" && (re.StreamsFindShape() || inStreamScan[i]) {
+			acts := (re.FindFunc != "" || re.GroupsFunc != "") && !st.On || inPlainScan[i]
 			if !acts {
 				return fail("patterns", i, owner+": anchor_literal cannot act: a streaming find scans with a forward-only automaton, which looks for no literal; "+
 					"remove anchor_literal, or turn streaming off", "anchor_literal")
@@ -311,11 +322,11 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 		if !st.On {
 			continue
 		}
-		if re.MatchFunc == "" && re.FindFunc == "" {
-			return fail("patterns", i, owner+": streaming has nothing to stream: only match_func and find_func stream (groups_func does not); "+
-				"remove streaming, or add match_func or find_func", "streaming")
+		if re.MatchFunc == "" && re.FindFunc == "" && re.GroupsFunc == "" {
+			return fail("patterns", i, owner+": streaming has nothing to stream: it declares no match_func, find_func or groups_func; "+
+				"remove streaming, or add one", "streaming")
 		}
-		if re.FindFunc == "" {
+		if re.FindFunc == "" && re.GroupsFunc == "" {
 			for _, k := range []struct {
 				key string
 				set bool
@@ -325,7 +336,7 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 				{streamKeyResultsPerCall, st.ResultsPerCall > 0},
 			} {
 				if k.set {
-					return fail("patterns", i, owner+": streaming: "+k.key+" acts only on a streaming find_func; a match_func stream reads each chunk where it is and keeps no buffer",
+					return fail("patterns", i, owner+": streaming: "+k.key+" acts only on a streaming find_func or groups_func; a match_func stream reads each chunk where it is and keeps no buffer",
 						"streaming", k.key)
 				}
 			}
@@ -334,19 +345,21 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 			return fail("patterns", i, owner+": streaming: "+streamKeySetSwitchWindow+" acts only on a set's find; remove it from the pattern",
 				"streaming", streamKeySetSwitchWindow)
 		}
-		if err := resultsAreaFits(st, abi.StreamFindEntryBytes); err != "" {
+		entry := abi.StreamFindEntryBytes
+		if re.GroupsFunc != "" {
+			entry = max(entry, abi.StreamGroupsEntryBytes(declaredGroupCount(re.Regexp)))
+		}
+		if err := resultsAreaFits(st, entry); err != "" {
 			return fail("patterns", i, owner+": "+err, "streaming", streamKeyResultsPerCall)
 		}
-		if re.GroupsFunc == "" {
-			for _, h := range re.Hints {
-				switch h {
-				case "prefer-match", "prefer-no-match":
-					return fail("patterns", i, fmt.Sprintf("%s: hints: %q cannot act: every export of this entry streams, and a stream's automaton takes no hint; remove it",
-						owner, h), "hints")
-				case "batch-find":
-					return fail("patterns", i, owner+": hints: \"batch-find\" cannot act: a streaming find is not batched (results_per_call sets how many results one call collects); remove it",
-						"hints")
-				}
+		for _, h := range re.Hints {
+			switch h {
+			case "prefer-match", "prefer-no-match":
+				return fail("patterns", i, fmt.Sprintf("%s: hints: %q cannot act: every export of this entry streams, and a stream's automaton takes no hint; remove it",
+					owner, h), "hints")
+			case "batch-find":
+				return fail("patterns", i, owner+": hints: \"batch-find\" cannot act: a streaming find is not batched (results_per_call sets how many results one call collects); remove it",
+					"hints")
 			}
 		}
 	}
@@ -392,6 +405,16 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 		}
 	}
 	return nil
+}
+
+// declaredGroupCount is regexp's group count as written, group 0 included; 1
+// when it does not parse (the load refuses it elsewhere).
+func declaredGroupCount(regexp string) int {
+	re, err := syntax.Parse(regexp, syntax.Perl)
+	if err != nil {
+		return 1
+	}
+	return re.MaxCap() + 1
 }
 
 // resultsAreaFits is "" when results_per_call results of entry bytes each fit

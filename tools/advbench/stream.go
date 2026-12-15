@@ -4,8 +4,8 @@ package main
 // step after every push (rebasing at NEED INPUT to the keep count, as a
 // caller that keeps its positions bounded does), finish, step to the end —
 // through internal/streamstub, the harnesses' one copy of a stub's stream
-// handling. Fn is stream-<capability>: stream-find, stream-match (a
-// pattern's find_func / match_func), or a set capability (stream-find,
+// handling. Fn is stream-<capability>: stream-find, stream-match,
+// stream-groups (a pattern's find_func / match_func / groups_func), or a set capability (stream-find,
 // stream-scan_any, ...) when Config names a config with a streaming set.
 
 import (
@@ -20,6 +20,7 @@ import (
 
 	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/streamstub"
 )
 
@@ -75,8 +76,11 @@ func streamConfig(sp spec) (config.BuildConfig, error) {
 	path := sp.Config
 	if path == "" {
 		field := "find_func"
-		if sp.Fn == "stream-match" {
+		switch sp.Fn {
+		case "stream-match":
 			field = "match_func"
+		case "stream-groups":
+			field = "groups_func"
 		}
 		st := sp.Stream
 		if st == "" {
@@ -132,6 +136,9 @@ func streamExport(sp spec, cfg config.BuildConfig) (string, error) {
 		}
 		if p.Streaming.On && want == "match" && p.MatchFunc != "" {
 			return p.MatchFunc, nil
+		}
+		if p.Streaming.On && want == "groups" && p.GroupsFunc != "" {
+			return p.GroupsFunc, nil
 		}
 	}
 	return "", fmt.Errorf("no streaming %s in %s", want, sp.Config)
@@ -266,6 +273,12 @@ func driveStream(engine *wasmtime.Engine, mod *wasmtime.Module, sp spec, name st
 					mix(res.ID)
 					mix(res.Start + base)
 					mix(res.End + base)
+					for _, g := range res.Groups {
+						if g != abi.StreamGroupNone {
+							g += base
+						}
+						mix(g)
+					}
 					continue
 				case streamstub.NeedInput:
 					if err := s.Rebase(o.Value); err != nil {

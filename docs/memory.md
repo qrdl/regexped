@@ -71,7 +71,7 @@ A stream never holds the WHOLE input. Per open stream:
 
 | | Merged module | Standalone module | Component |
 |---|---|---|---|
-| State block and answer area (a few dozen bytes) | stub, in the program's memory | stub, a region | component |
+| State block and answer area (a few dozen bytes; a find stream's answer area also `results_per_call` results, 8 bytes per group each for a `groups_func`) | stub, in the program's memory | stub, a region | component |
 | A find stream's input buffer (up to `max_input_buffer`) | stub: Rust `Vec`, Go slice, C `malloc` or the caller's, AS heap | stub, a region | component |
 | Notes (`unbounded_buffer` only, asked for by `step`) | stub, as above | stub, a region | component |
 | The bytes a caller keeps for its matches (the keep count) | the CALLER | the CALLER | the CALLER |

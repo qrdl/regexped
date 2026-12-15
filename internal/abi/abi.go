@@ -452,6 +452,10 @@ const (
 	// StreamSetFindEntryBytes is one set `find` result in out: id, start, end
 	// (u32).
 	StreamSetFindEntryBytes = 12
+	// StreamGroupNone is a `groups_func` stream's slot of a group that took
+	// no part in the match (its start and its end); a groups stream's
+	// positions stop at StreamGroupNone − 1.
+	StreamGroupNone = 0xFFFFFFFF
 	// StreamFindFlagsOff is the offset of a `find` stream's flags word in its
 	// state block, and StreamFindArmed the flag that arms its notes. Only a
 	// harness writes it, after open, to have notes from the first byte (the
@@ -459,6 +463,11 @@ const (
 	StreamFindFlagsOff = 32
 	StreamFindArmed    = 8
 )
+
+// StreamGroupsEntryBytes is one `groups_func` stream result in out for a
+// pattern of groups groups (group 0 included): each group's start and end
+// (u32), StreamGroupNone for a group that took no part.
+func StreamGroupsEntryBytes(groups int) int { return 8 * groups }
 
 // StreamMatchEndBytes is a match_func stream's answer in `out`: its end, a
 // u32. A stream's answer area is at least StreamOutMinBytes.

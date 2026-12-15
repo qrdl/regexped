@@ -712,8 +712,8 @@ is in fact common makes every hit pay a walk backwards over the part before it.
 ### `streaming:` — read the input in chunks
 
 On a `patterns:` or `sets:` entry, `streaming:` turns the entry's streamable
-exports — a pattern's `match_func` and `find_func`, every capability of a set —
-into STREAMS: the input is pushed in chunks and each match reported as soon as
+exports — a pattern's `match_func`, `find_func` and `groups_func`, every
+capability of a set — into STREAMS: the input is pushed in chunks and each match reported as soon as
 it is decided ([streaming.md](streaming.md) is the contract). It acts only on
 the entry it is written on.
 
@@ -730,18 +730,22 @@ streaming:
 Load errors, each naming the entry and line: an unknown setting; `true` or a
 size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes or over 4 GiB − 1; `max_states` over 65,536;
 `results_per_call` over 268,435,455 on a pattern or 178,956,970 on a set (its
-results area, 8 or 12 bytes a result, over 2 GiB − 1);
+results area, 8 or 12 bytes a result — 8 per group for a `groups_func` — over
+2 GiB − 1);
 `set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
 `max_input_buffer`, `results_per_call` without a find stream,
 `set_switch_window` outside a set's `find`); `streaming:` on a pattern with no
-`match_func` or `find_func`; `overlapping: true`, `hints: [batch-find]`, or a
+`match_func`, `find_func` or `groups_func`; `overlapping: true`, `hints: [batch-find]`, or a
 set's `prefer-match` / `prefer-no-match` on a streaming entry; `anchor_literal:`
 where no export would scan for it. Compile errors: an automaton over
 `max_states`; a find stream whose state block and results area together pass
 2 GiB − 1; a pattern whose read-past is unbounded with no
 `unbounded_buffer`; `max_input_buffer` under K + 4 (K is what `compile
---verbose` reports as "reads up to K B past a match"). A `groups_func` on a
-streaming pattern keeps its whole-input export.
+--verbose` reports as "reads up to K B past a match"); a streaming
+`groups_func` on a pattern with no capture group that can take part in a
+match. A `groups_func` on a streaming pattern streams; for a whole-input
+groups search beside a stream, put it on an entry of its own without
+`streaming:`.
 
 ### Pattern support
 

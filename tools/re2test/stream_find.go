@@ -27,11 +27,20 @@ import (
 // construction, so the matches of every drive are ALSO compared with the
 // row's every-match column wherever the row has one (checkRow): the corpus's
 // own, Go's FindAll under --all-matches, the high-byte twin's.
+//
+// The GROUPS half drives a capture pattern's groups_func stream the same
+// way: every drive's matches with their groups against the interpreter of
+// its own automaton (compile.NewStreamGroupsOracle) and against Go's
+// FindAllSubmatchIndex — over the input, or over the high-byte twin.
 
 // streamFind is one pattern's streaming find_func module and its oracle.
 type streamFind struct {
 	*streamMatch
 	oracle *compile.StreamFindOracle
+	// name is the export (sfind or sgroups); groups is the groups_func
+	// stream's declared group count, 0 for find_func.
+	name   string
+	groups int
 	// armedByJudge counts the drives not armed by the harness that asked for
 	// notes: the module's own judge armed them.
 	armedByJudge int
@@ -48,24 +57,43 @@ const keptCapBytes = 8
 // compileStreamFind compiles pattern's streaming find_func; nil with a skip
 // reason when it does not compile.
 func compileStreamFind(engine *wasmtime.Engine, pattern string, opts compile.CompileOptions, embedded bool) (*streamFind, string, error) {
+	return compileStreamFindShape(engine, pattern, opts, embedded, false)
+}
+
+// compileStreamGroups compiles pattern's streaming groups_func; nil with a
+// skip reason when it does not compile (nil and "" for a pattern with no
+// capture group that can take part in a match).
+func compileStreamGroups(engine *wasmtime.Engine, pattern string, opts compile.CompileOptions, embedded bool) (*streamFind, string, error) {
+	if (config.PatternEntry{Regexp: pattern, GroupsFunc: "sgroups"}).GroupsWithoutCaptures() {
+		return nil, "", nil
+	}
+	return compileStreamFindShape(engine, pattern, opts, embedded, true)
+}
+
+func compileStreamFindShape(engine *wasmtime.Engine, pattern string, opts compile.CompileOptions, embedded, groups bool) (*streamFind, string, error) {
 	re := config.PatternEntry{Regexp: pattern, FindFunc: "sfind",
 		Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamUnbounded}}
-	sm, why, err := compileStream(engine, re, "find_func", "sfind", opts, embedded)
+	field, name, newOracle := "find_func", "sfind", compile.NewStreamFindOracle
+	if groups {
+		re.FindFunc, re.GroupsFunc = "", "sgroups"
+		field, name, newOracle = "groups_func", "sgroups", compile.NewStreamGroupsOracle
+	}
+	sm, why, err := compileStream(engine, re, field, name, opts, embedded)
 	if sm == nil {
 		return nil, why, err
 	}
-	o, err := compile.NewStreamFindOracle(re, opts)
+	o, err := newOracle(re, opts)
 	if err != nil {
 		return nil, "", err
 	}
-	sf := &streamFind{streamMatch: sm, oracle: o}
+	sf := &streamFind{streamMatch: sm, oracle: o, name: name, groups: sm.size.Groups}
 	if sm.size.NotesMax > 0 {
 		c, err := config.ParseMemorySize(fmt.Sprint(keptCapBytes))
 		if err != nil {
 			return nil, "", err
 		}
 		re.Streaming.UnboundedBuffer = c
-		if sf.capped, why, err = compileStream(engine, re, "find_func", "sfind", opts, embedded); sf.capped == nil {
+		if sf.capped, why, err = compileStream(engine, re, field, name, opts, embedded); sf.capped == nil {
 			return nil, "", fmt.Errorf("the capped module: %s %v", why, err)
 		}
 	}
@@ -79,7 +107,7 @@ func (sf *streamFind) runUnboundedBufferCap(text string) error {
 	m := sf.capped
 	m.cur = m.base
 	o := sf.oracle.Fresh()
-	s, err := streamstub.OpenFind(m, "sfind", m.size, m.alloc, streamstub.FindOptions{})
+	s, err := streamstub.OpenFind(m, sf.name, m.size, m.alloc, streamstub.FindOptions{})
 	if err != nil {
 		return err
 	}
@@ -220,8 +248,10 @@ func cutPositions(n int) []int {
 	return out
 }
 
-// runFind drives d; the matches in whole-input positions, or a failure.
-func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
+// runFind drives d; the matches in whole-input positions — start, end, then
+// a groups stream's group starts and ends (−1: no part in the match) — or a
+// failure.
+func (sf *streamFind) runFind(d findDrive) ([][]int, error) {
 	sf.cur = sf.base
 	o := sf.oracle.Fresh()
 	if d.opts.Armed {
@@ -231,11 +261,11 @@ func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
 	if d.limited {
 		opts.Limit = sf.size.InputMin
 	}
-	s, err := streamstub.OpenFind(sf, "sfind", sf.size, sf.alloc, opts)
+	s, err := streamstub.OpenFind(sf, sf.name, sf.size, sf.alloc, opts)
 	if err != nil {
 		return nil, err
 	}
-	var got [][2]int
+	var got [][]int
 	// At most one match per position, the end included: more is a module
 	// reporting one match for ever, stopped here before memory runs out.
 	total := 0
@@ -260,7 +290,18 @@ func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
 			}
 			switch out.Kind {
 			case streamstub.Match:
-				got = append(got, [2]int{int(int64(r.Start) + base), int(int64(r.End) + base)})
+				m := []int{int(int64(r.Start) + base), int(int64(r.End) + base)}
+				if len(r.Groups) != 2*max(sf.groups-1, 0) {
+					return false, fmt.Errorf("%d group slots, want %d", len(r.Groups), 2*max(sf.groups-1, 0))
+				}
+				for _, g := range r.Groups {
+					if g == abi.StreamGroupNone {
+						m = append(m, -1)
+					} else {
+						m = append(m, int(int64(g)+base))
+					}
+				}
+				got = append(got, m)
 				if len(got) > total+1 {
 					return false, fmt.Errorf("more than %d matches over %d bytes, the last %v", total+1, total, got[len(got)-1])
 				}
@@ -368,8 +409,8 @@ func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
 	if _, err := drain(true); err != nil {
 		return nil, err
 	}
-	want := o.Matches()
-	if !slices.Equal(got, want) {
+	want := o.Groups()
+	if !sameRows(got, want) {
 		return got, fmt.Errorf("matches %v, interpreter %v", got, want)
 	}
 	if sf.size.NotesMax > 0 {
@@ -386,33 +427,61 @@ func (sf *streamFind) runFind(d findDrive) ([][2]int, error) {
 	return got, nil
 }
 
+// extentsLike is got cut to start and end when want holds extents only (a
+// groups stream's matches against a find column).
+func extentsLike(got, want [][]int) [][]int {
+	if len(want) == 0 || len(want[0]) != 2 || len(got) == 0 || len(got[0]) == 2 {
+		return got
+	}
+	out := make([][]int, len(got))
+	for i, m := range got {
+		out[i] = m[:2]
+	}
+	return out
+}
+
+// sameRows reports whether two lists of matches are equal.
+func sameRows(a, b [][]int) bool {
+	return slices.EqualFunc(a, b, slices.Equal)
+}
+
+// pairRows is a find's matches as rows.
+func pairRows(ms [][2]int) [][]int {
+	out := make([][]int, len(ms))
+	for i, m := range ms {
+		out[i] = []int{m[0], m[1]}
+	}
+	return out
+}
+
 // checkRow runs every find drive of text and returns the failures. all is
 // the row's every match by an oracle that is not the stream's automaton —
 // the corpus's own column, Go's FindAll (--all-matches) or the high-byte
-// twin's — when haveAll: every drive's matches must equal it as well as the
-// interpreter's, so an error in the automaton's construction, which the
-// interpreter shares, fails the row.
-func (sf *streamFind) checkRow(st *streamStats, text string, all [][2]int, haveAll bool) []string {
+// twin's; for a groups stream Go's FindAllSubmatchIndex — when haveAll:
+// every drive's matches must equal it as well as the interpreter's, so an
+// error in the automaton's construction, which the interpreter shares, fails
+// the row.
+func (sf *streamFind) checkRow(st *findStats, text string, all [][]int, haveAll bool) []string {
 	var fails []string
-	st.findRows++
+	st.rows++
 	if haveAll {
-		st.findAllRows++
+		st.allRows++
 	}
 	if sf.size.NotesMax > 0 {
-		st.findUnboundedRows++
+		st.unboundedRows++
 	}
 	for _, d := range findDrives(text) {
-		st.findDrives++
+		st.drives++
 		judged, grew := sf.armedByJudge, sf.notesGrew
 		got, err := sf.runFind(d)
 		switch {
 		case err != nil:
 			fails = append(fails, fmt.Sprintf("%s: %v", d.name, err))
-		case haveAll && !slices.Equal(got, all):
-			fails = append(fails, fmt.Sprintf("%s: matches %v, the row's every-match column %v", d.name, got, all))
+		case haveAll && !sameRows(extentsLike(got, all), all):
+			fails = append(fails, fmt.Sprintf("%s: matches %v, the row's every match %v", d.name, got, all))
 		}
-		st.findArmedByJudge += sf.armedByJudge - judged
-		st.findNotesGrew += sf.notesGrew - grew
+		st.armedByJudge += sf.armedByJudge - judged
+		st.notesGrew += sf.notesGrew - grew
 	}
 	if sf.size.NotesMax > 0 && text != "" {
 		// The row's input repeated to 512 bytes or more: long enough for a
@@ -427,25 +496,25 @@ func (sf *streamFind) checkRow(st *streamStats, text string, all [][2]int, haveA
 			{name: "repeated 1-byte armed rebase above", chunks: oneByteChunks(in), rebase: true, rebaseAbove: true,
 				opts: streamstub.FindOptions{Armed: true}}}
 		for _, d := range ds {
-			st.findDrives++
+			st.drives++
 			judged, grew := sf.armedByJudge, sf.notesGrew
 			if _, err := sf.runFind(d); err != nil {
 				fails = append(fails, fmt.Sprintf("%s: %v", d.name, err))
 			}
-			st.findArmedByJudge += sf.armedByJudge - judged
-			st.findNotesGrew += sf.notesGrew - grew
+			st.armedByJudge += sf.armedByJudge - judged
+			st.notesGrew += sf.notesGrew - grew
 		}
 	}
 	if sf.capped != nil {
-		st.findDrives++
+		st.drives++
 		if err := sf.runUnboundedBufferCap(text); err != nil {
 			fails = append(fails, fmt.Sprintf("kept cap %d: %v", keptCapBytes, err))
 		}
 	}
 	if len(fails) == 0 {
-		st.findPass++
+		st.pass++
 	} else {
-		st.findFail++
+		st.fail++
 	}
 	return fails
 }

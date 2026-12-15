@@ -29,6 +29,11 @@ func cStreamPreamble() string {
    read, push more or finish; a find stream's keep count (the last bytes
    pushed a match not reported yet can still start in) is in m->start;
    DONE -- nothing more will come; < 0 an error. */
+/* A groups stream's group: stream positions (to 2^32 - 2, past the 2 GiB a
+   ptrdiff_t holds in wasm32, hence not rx_group_t); a group that took no
+   part in the match is {RX_GROUP_UNSET, RX_GROUP_UNSET}. */
+typedef struct { size_t start, end; } rx_stream_group_t;
+#define RX_GROUP_UNSET ((size_t)-1)
 #define RX_STEP_DONE       0
 #define RX_STEP_MATCH      1
 #define RX_STEP_NEED_INPUT 2
@@ -77,6 +82,17 @@ static inline void rx_stream_copy_(unsigned char *d, const unsigned char *s, siz
 `)
 }
 
+// cStreamGroupsCopy is a groups stream's step copying match k of B into the
+// caller's array m, indented by in more than the batch branch.
+func cStreamGroupsCopy(groups int, k, in string) string {
+	c := fmt.Sprintf(`        for (int g = 0; g < %[1]d; g++) {
+            unsigned int st = s->b[%[2]d * %[3]s + 2 * g];
+            m[g].start = st == 0x%[4]Xu ? RX_GROUP_UNSET : (size_t)st;
+            m[g].end = st == 0x%[4]Xu ? RX_GROUP_UNSET : (size_t)s->b[%[2]d * %[3]s + 2 * g + 1];
+        }`, groups, 2*groups, k, abi.StreamGroupNone)
+	return in + strings.ReplaceAll(c, "\n", "\n"+in)
+}
+
 // cStreamType is a stream's C type: rx_<f>_stream_t.
 func cStreamType(f string) string { return "rx_" + f + "_stream_t" }
 
@@ -100,8 +116,9 @@ static void %[1]s_give_(%[2]s *s) {
 `, f, t)
 }
 
-// genCStream is a streaming export's header and .c parts.
-func genCStream(re config.PatternEntry, im, f string, sz *compile.StreamSize, mc *memCount) (h, c string, err error) {
+// genCStream is a streaming export's header and .c parts; groups is the
+// entry's groups_func's groups, for a groups stream's constants.
+func genCStream(re config.PatternEntry, im, f string, sz *compile.StreamSize, mc *memCount, groups entryGroups) (h, c string, err error) {
 	if sz == nil {
 		return "", "", fmt.Errorf("pattern %q: no stream sizes", re.DisplayName())
 	}
@@ -109,6 +126,10 @@ func genCStream(re config.PatternEntry, im, f string, sz *compile.StreamSize, mc
 		h, c = genCMatchStream(im, f, sz, mc)
 	} else {
 		h, c = genCFindStream(im, f, sz, mc, false)
+	}
+	if sz.Groups > 0 {
+		gh, gc := genCGroupsConsts(f, groups.num, groups.named)
+		h, c = gh+h, gc+c
 	}
 	return h, c, nil
 }
@@ -361,11 +382,22 @@ func genCFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool
 		first = "            m->pattern_id = (int)s->b[0];\n            m->start = (size_t)s->b[1];\n            m->end = (size_t)s->b[2];"
 		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
 	}
+	if sz.Groups > 0 {
+		// A groups_func stream: each match's groups into the caller's array,
+		// as the whole-input iterator's _next fills one.
+		entry, mtype = 2*sz.Groups, "rx_stream_group_t"
+		what = "every match of the whole\n   input with its capture groups (Go's FindAllSubmatchIndex)"
+		first, kth = cStreamGroupsCopy(sz.Groups, "0", "    "), cStreamGroupsCopy(sz.Groups, "s->at", "")
+	}
+	stepDecl := mtype + " *m"
+	if sz.Groups > 0 {
+		stepDecl = "rx_stream_group_t m[static " + toUpperIdent(f) + "_GROUPS]"
+	}
 	limit := "0xFFFFFFFFu"
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0xFFFFFFFF))
 	}
-	r := cStreamReplacer(im, f, sz, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
+	r := cStreamReplacer(im, f, sz, "{STEPDECL}", stepDecl, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
 		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
 		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
 		"{ENTRY}", fmt.Sprint(entry), "{MT}", mtype, "{WHAT}", what, "{FIRSTM}", first, "{KTHM}", kth,
@@ -394,7 +426,7 @@ size_t {F}_notes_max(void);
 int {F}_set_input({T} *s, unsigned char *buf, size_t bytes);
 int {F}_set_notes({T} *s, unsigned char *buf, size_t bytes);
 int {F}_push({T} *s, const unsigned char *buf, size_t len);
-int {F}_step({T} *s, {MT} *m);
+int {F}_step({T} *s, {STEPDECL});
 int {F}_finish({T} *s);
 int {F}_rebase({T} *s, size_t y);
 void {F}_close({T} *s);
@@ -524,7 +556,7 @@ int {F}_rebase({T} *s, size_t y) {
     return _ffi_{F}_rebase(s->a, (int)(unsigned int)y);
 }
 
-int {F}_step({T} *s, {MT} *m) {
+int {F}_step({T} *s, {STEPDECL}) {
     if (s->at < s->batch) {
 {KTHM}
         s->at++;

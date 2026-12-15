@@ -301,7 +301,7 @@ func validateWITNames(cfg *BuildConfig, rustBindings bool) []string {
 // streams' results, in the config cfg (generate/wit.go witMatcherStreamTypes,
 // generate/wit_sets.go witSetStreamTypes): matcher's prefix-push for a
 // streaming match_prefix match_func, push-result and find-step for a find
-// stream; sets' push-result and set-step for a streaming find, scan-push for
+// stream, push-result and groups-step for a groups stream; sets' push-result and set-step for a streaming find, scan-push for
 // a streaming scan_any, ids-push for a streaming scan_all or match_all.
 func witStreamTypeNames(cfg *BuildConfig) (matcher, sets map[string]bool) {
 	matcher, sets = map[string]bool{}, map[string]bool{}
@@ -311,6 +311,9 @@ func witStreamTypeNames(cfg *BuildConfig) (matcher, sets map[string]bool) {
 		}
 		if re.StreamsFind() {
 			matcher["push-result"], matcher["find-step"] = true, true
+		}
+		if re.StreamsGroups() {
+			matcher["push-result"], matcher["groups-step"] = true, true
 		}
 	}
 	for _, st := range cfg.Sets {
@@ -767,10 +770,10 @@ var streamSharedSymbols = map[string][]string{
 		"ErrRebaseNotNow", "ErrAttemptTooOld", "ErrStreamStatus"},
 	"js": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
 	"ts": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
-	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE",
+	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE", "GROUP_UNSET",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
 		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
-	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
+	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE", "rx_stream_group_t", "RX_GROUP_UNSET"},
 }
 
 // StubSharedSymbolsForValidation exposes the mirror above so the generate
@@ -1072,9 +1075,7 @@ func validateExportsForStubType(cfg *BuildConfig, stubType string) []string {
 		}
 		deny := map[string]exportRef{}
 		for _, r := range refs {
-			if streamableFields[r.field] {
-				deny[streamOf(r.name)] = r
-			}
+			deny[streamOf(r.name)] = r
 		}
 		for _, r := range refs {
 			emitted := r.name
@@ -1197,9 +1198,6 @@ func derivedExportSuffixes(field, stubType string) []string {
 // as the private helpers are.
 func derivedHelperNames(field, name, stubType string) []string {
 	out := baseHelperNames(field, name, stubType)
-	if !streamableFields[field] {
-		return out
-	}
 	switch stubType {
 	case "c":
 		out = append(out, cStreamNames(field, name)...)
@@ -1496,9 +1494,6 @@ func streamExportProblems(cfg *BuildConfig) []string {
 	refs := exportNameRefs(cfg)
 	derived := map[string]exportRef{}
 	for _, r := range refs {
-		if !streamableFields[r.field] {
-			continue
-		}
 		// No two exports derive one name: no suffix ends with another, so
 		// a+s1 == b+s2 needs a == b, a duplicate reported elsewhere.
 		for _, n := range StreamExportNames(r.field, r.name) {
