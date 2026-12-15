@@ -330,7 +330,8 @@ unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal
 a find stream answers −2 from no call of its own — out of memory is the
 caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
 2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a
-position: the position-overflow error comes first. `internal/streamstub` is the harnesses'
+position: the position-overflow error comes first, from the push that would
+pass it and from `_rebase(a, 0xFFFFFFFF)`. `internal/streamstub` is the harnesses'
 copy of exactly what a stub does.
 
 ## Component Model exports

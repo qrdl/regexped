@@ -71,6 +71,18 @@ reported, as the [csv-stream](../examples/wasmtime/go/csv-stream) and
 `groups_func` on an entry of its own without `streaming:`. In v0.9 a
 `groups_func` on a streaming entry kept its whole-input export.
 
+A groups stream's automaton is larger than the find stream's of the same
+regexp: each state also keeps which groups are set and which hold the same
+position. Columns, a URL, a timestamp cost one to three times the states.
+Optional groups and groups in an alternation inside a loop multiply them:
+`(a)?(b)?…(j)?!` with 10 optional groups has 2,055 states against 19, and
+`(?:(a)|(b)|(c)|(d)|(e))*z` has 14,445 against 14 — over the default
+`max_states`, so it is a compile error until the entry raises the limit, and
+with six such groups no limit is enough (65,536 states is the most). The error
+says so. `regexped compile --verbose` prints the state count. Where it is too
+large, use fewer capture groups, or stream the `find_func` and run a
+whole-input `groups_func` (an entry without `streaming:`) on each match.
+
 What does not stream, and is refused at config load with a message naming the
 entry:
 
@@ -287,7 +299,7 @@ the largest input you accept, or rewrite the class to stop at a line end.
 | stream finished | `push` or `finish` after `finish` | nothing changed |
 | below floor | `rebase(y)` with y under the keep count | nothing changed |
 | rebase not now | `rebase` at any time but those above | nothing changed |
-| position overflow | a position would pass 2³² − 1 (2³² − 2 on a `groups_func` stream) | rebase first |
+| position overflow | a position would pass 2³² − 1 (2³² − 2 on a `groups_func` stream): a push, or `rebase(2³² − 1)` on a `groups_func` stream | nothing changed; a push: rebase first, a rebase: use a lower y |
 | unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
 

@@ -46,7 +46,7 @@ typedef struct { size_t start, end; } rx_stream_group_t;
 #define RX_ERR_BLOCK_TOO_SMALL      ({SMALL}) /* the module and this header come from different configs */
 #define RX_ERR_STREAM_FINISHED      ({CODE:StreamFinished}) /* push or finish after finish */
 #define RX_ERR_BELOW_FLOOR          ({CODE:BelowFloor}) /* rebase below the keep count; nothing changed */
-#define RX_ERR_POSITION_OVERFLOW    ({CODE:PositionOverflow}) /* a position would pass 2^32 - 1: rebase first */
+#define RX_ERR_POSITION_OVERFLOW    ({CODE:PositionOverflow}) /* a position would pass 2^32 - 1 (2^32 - 2 on a groups stream): rebase lower */
 #define RX_ERR_UNBOUNDED_BUFFER_CAP ({CODE:UnboundedBufferCap}) /* more kept bytes than unbounded_buffer: the stream is dead */
 #define RX_ERR_REBASE_NOT_NOW       ({CODE:RebaseNotNow}) /* rebase only on a new stream or after NEED INPUT */
 #define RX_ERR_ATTEMPT_TOO_OLD      ({CODE:AttemptTooOld}) /* an attempt alive for more than 2 GiB: the stream is dead */

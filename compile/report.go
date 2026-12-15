@@ -137,7 +137,8 @@ type ReportPattern struct {
 // the fixed memory one open stream holds — the state block and the answer
 // area, counted against max_memory per open stream.
 type ReportStream struct {
-	// Export is the export's config name, Of its key (match_func, find_func).
+	// Export is the export's config name, Of its key: match_func, find_func or
+	// groups_func; a set's scan_any, scan_all, match_any, match_all or find.
 	Export string `json:"export"`
 	Of     string `json:"of"`
 	// Shape is "one-shot" (push scans the chunk in place) or "find".

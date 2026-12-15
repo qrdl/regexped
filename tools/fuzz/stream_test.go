@@ -1519,3 +1519,71 @@ func TestStreamSetReadPastProducts(t *testing.T) {
 		}
 	}
 }
+
+// A groups stream's positions stop at 2^32 − 2: rebase(2^32 − 1) is the
+// position-overflow error and changes nothing, and 2^32 − 2 is a position
+// like any other. A find stream may stand at 2^32 − 1.
+func TestStreamGroupsRebaseTop(t *testing.T) {
+	const yml = "import_module: t\npatterns:\n  - regexp: '(a*)'\n    groups_func: g\n    find_func: f\n    streaming: true\n"
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+	open := func(fn string) (*streamstub.Find, func()) {
+		d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+		m, done := d.instance()
+		s, err := streamstub.OpenFind(m, fn, res.Streams[fn], m.alloc, streamstub.FindOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, done
+	}
+	finish := func(s *streamstub.Find) []streamstub.Result {
+		if err := s.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		var out []streamstub.Result
+		for {
+			o, r, err := s.Step()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.Kind != streamstub.Match {
+				return out
+			}
+			out = append(out, r)
+		}
+	}
+
+	// Groups: 2^32 − 1 is refused, and the stream is as it was.
+	s, done := open("g")
+	var se *streamstub.Error
+	if err := s.Rebase(0xFFFFFFFF); !errors.As(err, &se) || se.Code != abi.StreamPositionOverflow {
+		t.Fatalf("groups rebase(2^32-1): %v, want status %d", err, abi.StreamPositionOverflow)
+	}
+	if err := s.Rebase(0xFFFFFFFE); err != nil {
+		t.Fatalf("groups rebase(2^32-2) after the refusal: %v", err)
+	}
+	const top = 0xFFFFFFFE
+	if got := finish(s); len(got) != 1 || got[0].Start != top || got[0].End != top ||
+		fmt.Sprint(got[0].Groups) != fmt.Sprint([]uint32{top, top}) {
+		t.Fatalf("groups at 2^32-2: %+v, want one empty match there with group 1 empty there", got)
+	}
+	done()
+
+	// Find: 2^32 − 1 stays a position.
+	s, done = open("f")
+	if err := s.Rebase(0xFFFFFFFF); err != nil {
+		t.Fatalf("find rebase(2^32-1): %v", err)
+	}
+	if got := finish(s); len(got) != 1 || got[0].Start != 0xFFFFFFFF || got[0].End != 0xFFFFFFFF {
+		t.Fatalf("find at 2^32-1: %+v", got)
+	}
+	done()
+}

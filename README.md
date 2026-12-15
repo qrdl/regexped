@@ -56,7 +56,7 @@ Supports RE2/Perl (leftmost-first) semantics, over bytes or — in Unicode mode,
 
 See [sets.md](docs/sets.md) for the details.
 
-**Any of these but `groups_func` can be a STREAM** (`streaming:` on the entry): the input is pushed in chunks, and the same question is answered as they arrive — see [streaming.md](docs/streaming.md).
+**Any of these can be a STREAM** (`streaming:` on the entry): the input is pushed in chunks, and the same question is answered as they arrive — see [streaming.md](docs/streaming.md).
 
 ## Performance
 

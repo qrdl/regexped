@@ -231,6 +231,15 @@ func buildStreamGroups(rp resolvedProg, limit, groups int) (*streamAuto, error) 
 
 // buildStreamAuto is buildStreamFind, with nslots capture slots (a groups
 // automaton) when not 0.
+// search names what d searches for, in an error: "groups search" for a GROUPS
+// automaton, else "find".
+func (d *streamAuto) search() string {
+	if d.nslots > 0 {
+		return "groups search"
+	}
+	return "find"
+}
+
 func buildStreamAuto(rp resolvedProg, limit int, anchored bool, nslots int) (*streamAuto, error) {
 	prog := rp.prog
 	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored, nslots: nslots}

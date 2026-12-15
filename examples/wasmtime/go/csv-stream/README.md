@@ -4,7 +4,8 @@ The [csv](../csv) example, reading its input as a STREAM: a writer goroutine
 reads stdin in 4 KiB chunks and sends them into a channel; `csvRows` owns a
 `find_csv_row` stream in a goroutine of its own and sends every row it finds;
 `main` ranges over the rows in a plain loop and parses each one with the
-whole-input `parse_csv_row` groups search (`groups_func` does not stream).
+whole-input `parse_csv_row` groups search (an entry of its own without
+`streaming:` — a `groups_func` on a streaming entry would stream too).
 
 ```
 make run

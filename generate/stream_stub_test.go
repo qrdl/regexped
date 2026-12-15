@@ -977,6 +977,12 @@ unsigned far(void) {
         ok = 1;
     }
     grp_groups_close(&gs);
+    /* A groups stream refuses rebase to 2^32 - 1, and is unchanged. */
+    if (!ok || grp_groups_open(&gs) != 0) return 0;
+    GIVE(grp_groups, gs);
+    ok = grp_groups_rebase(&gs, 0xFFFFFFFFu) == RX_ERR_POSITION_OVERFLOW &&
+         grp_groups_rebase(&gs, 0xFFFFFF00u) == 0;
+    grp_groups_close(&gs);
     return ok;
 }
 

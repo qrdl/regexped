@@ -680,6 +680,15 @@ func TestStreamGroupsModule(t *testing.T) {
 			t.Errorf("%s: %v, want ErrNoCaptureGroup", re, err)
 		}
 	}
+	// The report names the refusal as the failure.
+	rep := &Reporter{}
+	_, _, err = Compile([]config.PatternEntry{{Name: "p", Regexp: `a*`, GroupsFunc: "g", Streaming: config.StreamingConfig{On: true}}}, 0, true,
+		CompileOptions{Report: rep})
+	var b bytes.Buffer
+	rep.Render(&b)
+	if !errors.Is(err, ErrNoCaptureGroup) || !strings.Contains(b.String(), "engine: failed — groups_func \"g\"") {
+		t.Errorf("a refused groups stream's report: %v\n%s", err, b.String())
+	}
 }
 
 // The harnesses' oracle: the interpreter of the automaton compile builds —

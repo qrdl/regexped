@@ -1601,10 +1601,12 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 		// The whole-input groups_func's refusal, on the same program.
 		if t, perr := rp.parse(); perr == nil {
 			if mp, _ := compileProg(t); mp.prog.NumCap <= 2 {
-				return nil, fmt.Errorf("groups_func %q: %w", re.GroupsFunc, ErrNoCaptureGroup)
+				err = fmt.Errorf("groups_func %q: %w", re.GroupsFunc, ErrNoCaptureGroup)
 			}
 		}
-		err = p.addStreamFind(re, rp, buildOpts.report(), true)
+		if err == nil {
+			err = p.addStreamFind(re, rp, buildOpts.report(), true)
+		}
 	}
 	if err == nil && p != nil && (streamMatch || streamFind || streamGroups) {
 		err = p.checkStreamLayout(re.Owner())

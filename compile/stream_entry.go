@@ -32,9 +32,32 @@ type streamSet struct {
 }
 
 // streamLimitError is the compile error for an automaton over max_states.
+// At config.MaxStreamStates the limit cannot be raised, and the error does not
+// say to.
 func streamLimitError(owner, what string, limit int) error {
+	if limit >= config.MaxStreamStates {
+		return fmt.Errorf("%s: %s is over %d states, the most max_states can be (a streaming table numbers its states in 16 bits), so it cannot stream; "+
+			"turn streaming off for it", owner, what, limit)
+	}
 	return fmt.Errorf("%s: %s is over max_states (%d states), the limit on a STREAMING automaton; "+
-		"raise it on this entry with streaming: {max_states: N}, or turn streaming off for it", owner, what, limit)
+		"raise it on this entry with streaming: {max_states: N} (at most %d), or turn streaming off for it",
+		owner, what, limit, config.MaxStreamStates)
+}
+
+// streamGroupsLimitError is streamLimitError for a groups_func's automaton,
+// whose states capture groups multiply: it says why, and the other ways out.
+func streamGroupsLimitError(owner string, limit int) error {
+	const why = "a groups stream keeps, in each state, which groups are set and which hold equal positions, " +
+		"so optional groups and groups in an alternation inside a loop multiply its states"
+	const out = "use fewer capture groups, turn streaming off for it, or stream a find_func and run a " +
+		"whole-input groups_func (on an entry without streaming:) on each match it reports"
+	if limit >= config.MaxStreamStates {
+		return fmt.Errorf("%s: its streaming groups automaton is over %d states, the most max_states can be (a streaming table numbers its states in 16 bits), "+
+			"so it cannot stream: %s. Instead, %s", owner, limit, why, out)
+	}
+	return fmt.Errorf("%s: its streaming groups automaton is over max_states (%d states), the limit on a STREAMING automaton: "+
+		"%s. Raise it on this entry with streaming: {max_states: N} (at most %d), %s",
+		owner, limit, why, config.MaxStreamStates, out)
 }
 
 // streamMaxStates is max_states for an entry of owner in Unicode mode
@@ -83,7 +106,7 @@ func buildStreamPattern(re config.PatternEntry) (*streamPattern, error) {
 	return sp, nil
 }
 
-// checkReadPast is the read-past bound of a find automaton, or the compile
+// checkReadPast is the read-past bound of a find or groups automaton, or the compile
 // error an unbounded one gets without unbounded_buffer, or past the notes
 // record's size. owner names the entry, member (when not "") the set member.
 func checkReadPast(d *streamAuto, owner, member string, st config.StreamingConfig) (int, error) {
@@ -96,13 +119,13 @@ func checkReadPast(d *streamAuto, owner, member string, st config.StreamingConfi
 		who = owner + ": member " + member
 	}
 	if !st.UnboundedBuffer.IsSet() {
-		return 0, fmt.Errorf("%s: a STREAMING find of it can read an unbounded number of bytes past a match's end "+
+		return 0, fmt.Errorf("%s: a STREAMING %s of it can read an unbounded number of bytes past a match's end "+
 			"before deciding the match, and must keep them; add streaming: {unbounded_buffer: %s} to %s (the most bytes one stream may keep; %s is a starting value), "+
-			"or turn streaming off for it", who, config.UnboundedBufferHint, entryWord(member), config.UnboundedBufferHint)
+			"or turn streaming off for it", who, d.search(), config.UnboundedBufferHint, entryWord(member), config.UnboundedBufferHint)
 	}
 	if r := d.notesRecordBytes(); r > maxNotesBytesPerPos {
-		return 0, fmt.Errorf("%s: a STREAMING find of it needs %d bytes of notes per kept byte, over the %d it may have; "+
-			"turn streaming off for %s, or simplify the pattern", who, r, maxNotesBytesPerPos, entryWord(member))
+		return 0, fmt.Errorf("%s: a STREAMING %s of it needs %d bytes of notes per kept byte, over the %d it may have; "+
+			"turn streaming off for %s, or simplify the pattern", who, d.search(), r, maxNotesBytesPerPos, entryWord(member))
 	}
 	return rp, nil
 }

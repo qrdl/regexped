@@ -253,7 +253,8 @@ func (f *streamFindEmit) entryBytes() int {
 }
 
 // streamGroupsMaxPos is the largest position a groups stream takes: a slot
-// of 2^32 − 1 is a group that took no part.
+// of 2^32 − 1 is a group that took no part. pushBody and rebaseBody both
+// refuse a position above it.
 const streamGroupsMaxPos = 0xFFFFFFFE
 
 // size is the find stream's StreamSize.
@@ -300,6 +301,9 @@ func buildStreamFindEmit(re config.PatternEntry, rp resolvedProg, tableBase int6
 		d, err = buildStreamFind(rp, limit, false)
 	}
 	if err != nil {
+		if groups {
+			return nil, nil, 0, streamGroupsLimitError(owner, limit)
+		}
 		return nil, nil, 0, streamLimitError(owner, what, limit)
 	}
 	if _, err := checkReadPast(d, owner, "", re.Streaming); err != nil {
@@ -324,12 +328,16 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		rpast = int(min(st.UnboundedBuffer.Bytes(), 1<<31-5)) //nolint:gosec // capped
 	}
 	if mib := st.MaxInputBuffer; sm == nil && mib.IsSet() && mib.Bytes() < uint64(rpast+4) { //nolint:gosec // a small bound
-		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING find of it needs "+
+		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING %s of it needs "+
 			"(%d bytes it may keep past a match, plus 4); raise max_input_buffer to at least %d, or turn streaming off for it",
-			owner, mib, rpast+4, rpast, rpast+4)
+			owner, mib, rpast+4, d.search(), rpast, rpast+4)
 	}
 	if d.maxRegs > sfiRegsMask {
-		return nil, nil, 0, fmt.Errorf("%s: its streaming find automaton needs %d registers, over %d; turn streaming off for it", owner, d.maxRegs, sfiRegsMask)
+		what := "find"
+		if d.nslots > 0 {
+			what = "groups"
+		}
+		return nil, nil, 0, fmt.Errorf("%s: its streaming %s automaton needs %d registers, over %d; turn streaming off for it", owner, what, d.maxRegs, sfiRegsMask)
 	}
 	f := &streamFindEmit{export: export, auto: d, readPast: rpast, limit: st.MaxInputBuffer,
 		perCall: st.ResultsPerCallOrDefault(), unbounded: unbounded, sm: sm}
@@ -905,6 +913,17 @@ func (f *streamFindEmit) rebaseBody(memIdx int) []byte {
 	w.i32(abi.StreamBelowFloor)
 	w.op(0x0F)
 	w.end()
+	if f.groups > 0 {
+		// A groups stream's positions stop at streamGroupsMaxPos (pushBody's
+		// rule): a slot of 2^32 − 1 is a group that took no part.
+		w.get(ly)
+		w.i32(-1)  // 0xFFFFFFFF, the one y above streamGroupsMaxPos
+		w.op(0x46) // i32.eq
+		w.ifThen()
+		w.i32(abi.StreamPositionOverflow)
+		w.op(0x0F)
+		w.end()
+	}
 	if f.sm != nil {
 		w.i32(0)
 		w.op(0x0F)

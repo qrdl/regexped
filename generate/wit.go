@@ -454,8 +454,9 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 	}
 	return "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
-		"    /// position would pass 2^32 - 1 (rebase first); unbounded-buffer-cap — more\n" +
-		"    /// kept bytes than unbounded_buffer allows, the stream is dead; rebase-not-now —\n" +
+		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
+		"    /// lower); unbounded-buffer-cap — more kept bytes than unbounded_buffer\n" +
+		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
 		"    /// attempt alive for more than 2 GiB, the stream is dead.\n" +
 		"    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old }\n"

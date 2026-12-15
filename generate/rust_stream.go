@@ -35,7 +35,7 @@ func streamTypeName(funcName string) string {
 var rustStreamErrorDocs = map[string]string{
 	"StreamFinished":     "push or finish after finish.",
 	"BelowFloor":         "rebase(y) with y below the keep count; nothing changed.",
-	"PositionOverflow":   "a push would take a position past 2^32 - 1; nothing taken: rebase first.",
+	"PositionOverflow":   "a position would pass 2^32 - 1 (2^32 - 2 on a groups_func stream): a push, nothing taken (rebase first), or rebase(2^32 - 1) on a groups_func stream, nothing changed.",
 	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
 	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
 	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
@@ -644,7 +644,7 @@ impl {T} {
     /// # Errors
     /// Err(Error::BelowFloor) for y below the keep count;
     /// Err(Error::RebaseNotNow) at any other time; Err(Error::PositionOverflow)
-    /// when y does not fit 32 bits.
+    /// when y does not fit 32 bits, or is 2^32 - 1 on a groups stream.
     pub fn rebase(&mut self, y: usize) -> Result<()> {
         if y > u32::MAX as usize {
             return Err(Error::PositionOverflow);

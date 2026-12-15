@@ -135,7 +135,7 @@ var streamErrors = []struct {
 }{
 	{"StreamFinished", abi.StreamFinished, "regexped: the stream is finished: push or finish after finish"},
 	{"BelowFloor", abi.StreamBelowFloor, "regexped: rebase below the stream's floor (the keep count); nothing changed"},
-	{"PositionOverflow", abi.StreamPositionOverflow, "regexped: a stream position would pass 2^32 - 1; rebase first"},
+	{"PositionOverflow", abi.StreamPositionOverflow, "regexped: a stream position would pass 2^32 - 1 (2^32 - 2 on a groups stream); rebase to a lower position"},
 	{"UnboundedBufferCap", abi.StreamUnboundedBufferCap, "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
 	{"RebaseNotNow", abi.StreamRebaseNotNow, "regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte"},
 	{"AttemptTooOld", abi.StreamAttemptTooOld, "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},

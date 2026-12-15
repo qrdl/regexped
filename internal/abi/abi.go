@@ -424,8 +424,10 @@ const (
 	// StreamBelowFloor: `rebase(y)` with y below the stream's floor; nothing
 	// changed.
 	StreamBelowFloor = -13
-	// StreamPositionOverflow: a push whose bytes would take a position past
-	// 2³² − 1; nothing taken. Rebase first.
+	// StreamPositionOverflow: a position past the stream's limit, 2³² − 1
+	// (2³² − 2 on a groups_func stream): a push whose bytes would pass it,
+	// nothing taken (rebase first), or a groups stream's rebase(2³² − 1),
+	// nothing changed (use a lower y).
 	StreamPositionOverflow = -14
 	// StreamUnboundedBufferCap: a `find` stream would keep more bytes than its
 	// unbounded_buffer allows. FATAL: the stream is dead.
