@@ -381,6 +381,9 @@ func ValidateConfig(cfg *BuildConfig) error {
 			for _, problem := range captureNameProblems(re.Regexp, re.Expanded) {
 				problems = append(problems, fmt.Sprintf("%s: %s", owner, problem))
 			}
+			for _, problem := range captureHelperProblems(re.GroupsFunc, re.Regexp, re.Expanded) {
+				problems = append(problems, fmt.Sprintf("%s: %s", owner, problem))
+			}
 			if re.GroupsWithoutCaptures() {
 				problems = append(problems, fmt.Sprintf("%s: groups_func %q: %s", owner, re.GroupsFunc, NoCaptureGroupProblem))
 			}
@@ -552,9 +555,7 @@ func captureNameProblems(pattern string, x *Expansion) []string {
 	//    changing stub_type never changes which group names are valid.
 	var reservedSuffix []string
 	for _, name := range names {
-		switch name {
-		case "index", "names", "count", "indices", "iter",
-			"init", "next", "free", "notes_bytes", "set_notes":
+		if reservedGroupSuffixes[name] {
 			reservedSuffix = append(reservedSuffix, name)
 		}
 	}
@@ -589,6 +590,49 @@ func captureNameProblems(pattern string, x *Expansion) []string {
 		}
 		problems = append(problems, fmt.Sprintf("capture group names %s differ only in case and collapse to one generated constant stem %q%s",
 			strings.Join(quoteAll(group), " and "), stem, from))
+	}
+	return problems
+}
+
+// reservedGroupSuffixes are the group names captureNameProblems refuses
+// whatever the groups_func is called (its rule 2).
+var reservedGroupSuffixes = map[string]bool{
+	"index": true, "names": true, "count": true, "indices": true, "iter": true,
+	"init": true, "next": true, "free": true, "notes_bytes": true, "set_notes": true,
+}
+
+// captureHelperProblems refuses a named group whose index constant — the
+// groups_func's name and the group's, joined as derivedName joins them — is a
+// name some stub generator also declares for that groups_func: its stream type
+// and stream functions (`groups_func: parse` over `(?<step>…)` gave C's
+// `#define parse_step 1` beside `int parse_step(…)`; `groups_func: parseLine`
+// over `(?<stream>…)` Go's constant and `type parseLineStream`), its import,
+// group count or capture accessor. Compared against EVERY language's names,
+// as rule 2 of captureNameProblems is, so changing stub_type or turning
+// streaming on never changes which group names are valid. Names rule 2
+// already refuses are left to it.
+func captureHelperProblems(groupsFunc, pattern string, x *Expansion) []string {
+	declared := map[string]string{
+		groupsFunc + "Stream":             "the stream type",
+		pascalCase(groupsFunc) + "Stream": "the stream type",
+	}
+	for _, lang := range []string{"c", "rust", "go", "as", "js", "ts"} {
+		for _, n := range derivedHelperNames("groups_func", groupsFunc, lang) {
+			if _, ok := declared[n]; !ok {
+				declared[n] = "a function or constant"
+			}
+		}
+	}
+	var problems []string
+	for _, g := range namedCaptureGroups(pattern) {
+		if reservedGroupSuffixes[g] {
+			continue
+		}
+		n := derivedName(groupsFunc, g)
+		if what, clash := declared[n]; clash {
+			problems = append(problems, fmt.Sprintf("capture group name %q gives the index constant %q, which is also %s a stub generator declares for groups_func %q; rename the group%s",
+				g, n, what, groupsFunc, fromNote("it", x.groupOrigins(g))))
+		}
 	}
 	return problems
 }
@@ -644,7 +688,7 @@ var stubSharedSymbols = map[string][]string{
 		"rxMemHeld", "rxMemTake", "rxMemGive", "rxMaxMemory", "rxModuleMemory", "rxStreamError"},
 	"ts": {"SetMatch"},
 	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR",
-		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE",
+		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE", "GROUP_UNSET",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
 		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
 	"c": {
@@ -655,6 +699,7 @@ var stubSharedSymbols = map[string][]string{
 		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR",
 		"RX_ERR_POSITION_OVERFLOW", "RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
 		"rx_stream_copy_", "RX_STREAM_COPY_", "RX_STREAM_MOVE_",
+		"rx_stream_group_t", "RX_GROUP_UNSET",
 	},
 	// Rust is deliberately absent from the SHARED list for the same reason it
 	// is in generate: `pub mod <import_module>` isolates every stub. Its own
@@ -770,10 +815,10 @@ var streamSharedSymbols = map[string][]string{
 		"ErrRebaseNotNow", "ErrAttemptTooOld", "ErrStreamStatus"},
 	"js": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
 	"ts": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
-	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE", "GROUP_UNSET",
+	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
 		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
-	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE", "rx_stream_group_t", "RX_GROUP_UNSET"},
+	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
 }
 
 // StubSharedSymbolsForValidation exposes the mirror above so the generate
@@ -1222,7 +1267,11 @@ func derivedHelperNames(field, name, stubType string) []string {
 // each of the module's stream exports. Reserved for every export that can
 // stream, whether or not its entry streams today.
 func cStreamNames(field, name string) []string {
-	out := []string{"rx_" + name + "_stream_t", name + "_open", name + "_push", name + "_step", name + "_finish", name + "_close"}
+	out := []string{"rx_" + name + "_stream_t", name + "_open", name + "_push", name + "_step", name + "_finish", name + "_close",
+		// The .c file's own statics (c_stream.go, c_component_stream.go): the
+		// header's prototype of an export, or a group's index macro, of the
+		// same name breaks them.
+		name + "_take_", name + "_give_", name + "_answers_", name + "_grow_", name + "_one_"}
 	for _, n := range StreamExportNames(field, name) {
 		out = append(out, "_ffi_"+n)
 	}

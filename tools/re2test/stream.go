@@ -57,6 +57,10 @@ type streamStats struct {
 	// The find half (find_func) and the groups half (groups_func, patterns
 	// with a capture group).
 	find, groups findStats
+	// capturing: patterns with a capture group that can take part in a match,
+	// the ones a groups stream is built for. A corpus without one drives no
+	// groups stream, and that is not a failure.
+	capturing int
 }
 
 // findStats counts one find-shaped leg's work.

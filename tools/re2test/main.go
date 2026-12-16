@@ -530,8 +530,10 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 				case sg != nil:
 					streamGrp = sg
 					streamSt.groups.patterns++
+					streamSt.capturing++
 				case why != "":
 					streamSt.groups.skipped[why] += len(testStrings)
+					streamSt.capturing++
 				}
 			}
 			if *streamFlag && matchFn != nil {
@@ -1288,8 +1290,11 @@ done:
 
 	if *streamFlag && !setsMode {
 		streamSt.print()
-		if streamSt.drives == 0 || streamSt.find.drives == 0 || streamSt.groups.drives == 0 {
-			return errors.New("-stream: no match_func, find_func or groups_func stream was driven")
+		if streamSt.drives == 0 || streamSt.find.drives == 0 {
+			return errors.New("-stream: no match_func or find_func stream was driven")
+		}
+		if streamSt.capturing > 0 && streamSt.groups.drives == 0 {
+			return fmt.Errorf("-stream: %d patterns have a capture group, and no groups_func stream was driven", streamSt.capturing)
 		}
 	}
 	if *streamFlag && setsMode {

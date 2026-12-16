@@ -536,7 +536,7 @@ var sharedSymbols = map[string][]string{
 		// A streaming config's constants (as_stream.go, asStreamShared): with
 		// the three older error codes prefixed and these not, a namespaced
 		// stub's error constants were half prefixed.
-		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE",
+		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE", "GROUP_UNSET",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
 		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
 	"c": {
@@ -552,6 +552,10 @@ var sharedSymbols = map[string][]string{
 		// helper under one name, two such headers in one translation unit
 		// defined it twice in a build with neither libc nor bulk memory.
 		"rx_stream_copy_", "RX_STREAM_COPY_", "RX_STREAM_MOVE_",
+		// A streaming groups_func's result type and unset-group sentinel: in
+		// the preamble every namespaced header emits, so under one name two
+		// such headers in one translation unit declared the typedef twice.
+		"rx_stream_group_t", "RX_GROUP_UNSET",
 	},
 	// Rust is deliberately absent: `pub mod <import_module>` already isolates
 	// every stub, so the key is a no-op there.

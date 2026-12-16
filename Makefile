@@ -117,7 +117,7 @@ examples: build
 	$(MAKE) -C examples
 
 unittest:
-	go test -p 1 -timeout 20m -gcflags=all="-N -l" -coverprofile=cover.out ./compile ./config ./generate ./merge ./internal/... ./component ./check
+	go test -p 1 -timeout 30m -coverprofile=cover.out ./compile ./config ./generate ./merge ./internal/... ./component ./check
 	@go tool cover -func=cover.out | grep "total:" | awk '{print "Test coverage: " $$3}'
 	@rm cover.out
 

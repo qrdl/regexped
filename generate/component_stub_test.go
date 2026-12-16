@@ -1796,6 +1796,45 @@ func TestCComponentStreamAllocatorOnlyForLists(t *testing.T) {
 	}
 }
 
+// A component whose only stream is a groups_func gets the stream preamble its
+// header's rx_stream_group_t needs: the check for it looked at match_func and
+// find_func only, so the header named an undeclared type (PR #47 review). The
+// header must equal the module one below the lead comment, and build.
+func TestCComponentGroupsOnlyStreamHasPreamble(t *testing.T) {
+	component := config.BuildConfig{WasmFormat: "component", ImportModule: "m", WasmFile: "m.wasm", StubFile: "stub.h",
+		Patterns: []config.PatternEntry{{Regexp: `(x)`, GroupsFunc: "g", Streaming: config.StreamingConfig{On: true}}}}
+	module := component
+	module.WasmFormat = ""
+	componentH, _, err := genCComponentStubFiles(component, "stub.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleH, _, err := genCStubFilesWithSets(module, "stub.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(componentH, "} rx_stream_group_t;") {
+		t.Error("the component header does not declare rx_stream_group_t")
+	}
+	const anchor = "#ifndef REGEXPED_TYPES_DEFINED"
+	ci, mi := strings.Index(componentH, anchor), strings.Index(moduleH, anchor)
+	if ci < 0 || mi < 0 {
+		t.Fatal("could not locate the shared preamble in one of the headers")
+	}
+	if g, w := stripCFFIImports(componentH[ci:]), stripCFFIImports(moduleH[mi:]); g != w {
+		t.Errorf("C headers differ below the lead comment.\n--- component ---\n%s\n--- module ---\n%s", g, w)
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("cc not on PATH: the component stub was not compiled")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stub.h")
+	if err := cComponentStub(component, path); err != nil {
+		t.Fatal(err)
+	}
+	compileC(t, dir, path)
+}
+
 func TestWitSetStreamKebabPanicsOnDisagreement(t *testing.T) {
 	defer func() {
 		if recover() == nil {

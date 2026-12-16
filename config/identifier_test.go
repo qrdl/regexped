@@ -655,6 +655,44 @@ func TestCaptureGroupNamesCollidingOnCase(t *testing.T) {
 	}
 }
 
+// TestCaptureGroupNameCollidingWithStreamNames: a group whose index constant
+// is a name a generator declares for the same groups_func — its stream type,
+// a stream function, a .c static, AS's capture accessor — is refused, in every
+// language and whether or not the entry streams. A group that makes no such
+// name (`stream` under a snake-case func: `parse_stream` against
+// `parseStream`) is not.
+func TestCaptureGroupNameCollidingWithStreamNames(t *testing.T) {
+	for _, c := range []struct {
+		fn, group string
+		refused   bool
+	}{
+		{"parseLine", "stream", true},  // Go: const and type parseLineStream
+		{"ParseLine", "stream", true},  // AS: const and class ParseLineStream
+		{"parse", "step", true},        // C: #define parse_step beside parse_step()
+		{"parse", "set_input", true},   // C find-stream setter
+		{"parse", "take_", true},       // C .c static
+		{"parse", "INPUT_LIMIT", true}, // Rust const parse_INPUT_LIMIT
+		{"parse", "capture", true},     // AS accessor parse_capture
+		{"parseLine", "_open", true},   // camel func: parseLine_open
+		{"parse", "stream", false},
+		{"parseLine", "step", false}, // parseLineStep: no such name
+		{"parse", "host", false},
+	} {
+		for _, streaming := range []bool{false, true} {
+			cfg := BuildConfig{Patterns: []PatternEntry{{
+				Regexp: "(?<" + c.group + ">a)", GroupsFunc: c.fn, Streaming: StreamingConfig{On: streaming},
+			}}}
+			err := ValidateConfig(&cfg)
+			if c.refused != (err != nil) {
+				t.Errorf("groups_func %q, group %q, streaming %v: err = %v, want refused = %v", c.fn, c.group, streaming, err, c.refused)
+			}
+			if err != nil && !strings.Contains(err.Error(), "rename the group") {
+				t.Errorf("groups_func %q, group %q: error should name the collision, got: %v", c.fn, c.group, err)
+			}
+		}
+	}
+}
+
 // TestValidateNamespace covers the namespace rule: `namespace:` is interpolated
 // verbatim into generated identifiers in five languages and was never checked.
 func TestValidateNamespace(t *testing.T) {

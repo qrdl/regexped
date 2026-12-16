@@ -152,7 +152,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 	// The stream preamble where the module header has it: after the types,
 	// before every entry's part.
 	for _, re := range cfg.Patterns {
-		if re.Streaming.On && (re.MatchFunc != "" || re.FindFunc != "") {
+		if re.Streaming.On && (re.MatchFunc != "" || re.FindFunc != "" || re.GroupsFunc != "") {
 			hb.WriteString(cStreamPreamble())
 			break
 		}
