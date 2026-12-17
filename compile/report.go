@@ -1223,7 +1223,38 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			Automaton: fmt.Sprintf("%s (%d)", auto, len(e.prods)), States: states, Classes: classes,
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, IdleSkip: strings.Join(inner, "; ")})
 	}
-	if f := st.find; f != nil {
+	if f := st.find; f != nil && len(f.subs) == 1 && f.subs[0].ovl != nil {
+		rs.Capabilities = append(rs.Capabilities, "find")
+		o := f.subs[0].ovl
+		states, classes := 0, 0
+		var unb []string
+		for m, d := range o.autos {
+			states += len(d.states)
+			classes = max(classes, d.nclass())
+			if o.bounded[m] < 0 {
+				unb = append(unb, o.labels[m])
+			}
+		}
+		sz := f.size()
+		skip := "byte by byte"
+		if len(o.can) < 256 {
+			skip = fmt.Sprintf("while no start is pending, to the %d bytes a member can start on", len(o.can))
+			if o.pairProbe {
+				skip += fmt.Sprintf(" followed by one of %d (SIMD probe)", len(o.pair))
+			} else if o.simd {
+				skip += " (SIMD probe)"
+			}
+		}
+		auto := fmt.Sprintf("overlapping: %d anchored member automata, pending starts 16 bytes each", len(o.autos))
+		if len(unb) > 0 {
+			auto += "; unbounded: " + strings.Join(unb, ", ")
+		}
+		rs.Streams = append(rs.Streams, ReportStream{Export: f.export, Of: "find", Shape: "find",
+			Automaton: auto, States: states, Classes: classes,
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, InputMin: sz.InputMin,
+			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
+			Unbounded:      len(unb) > 0, NotesMaxBytes: sz.NotesMax, Window: "no effect (one automaton)", IdleSkip: skip})
+	} else if f != nil {
 		rs.Capabilities = append(rs.Capabilities, "find")
 		prods, side, states, classes := 0, 0, 0, 0
 		unb, rec := false, 0

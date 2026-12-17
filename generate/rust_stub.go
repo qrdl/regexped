@@ -38,7 +38,7 @@ func rustStub(cfg config.BuildConfig, out string) error {
 	// to import_module, so a config setting neither is unchanged.
 	errs := rustErrorPreamble()
 	if cfg.AnyStreaming() {
-		errs = rustStreamErrorPreamble(true)
+		errs = rustStreamErrorPreamble(true, cfg)
 	}
 	combined := lineCommentHeader + "\n" + wrapRustModule(errs+allInner, cfg.RustModuleName())
 	if out == "-" {

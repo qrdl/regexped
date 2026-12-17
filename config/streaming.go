@@ -255,6 +255,18 @@ func (c BuildConfig) AnyStreaming() bool {
 	return false
 }
 
+// AnyOverlappingStream reports whether a set of c has a STREAMING overlapping
+// find: only such a stream can answer the pending-starts-cap error, so only
+// such a config's stubs and WIT name it (every other keeps them byte for byte).
+func (c BuildConfig) AnyOverlappingStream() bool {
+	for _, s := range c.Sets {
+		if s.Streaming.On && s.Find != "" && s.Overlapping {
+			return true
+		}
+	}
+	return false
+}
+
 // validateStreaming refuses the streaming settings that cannot act where they
 // are written, and the combinations streaming does not support. raw is the
 // file, for the line of each error; nil gives plain errors. It returns the
@@ -370,9 +382,11 @@ func validateStreaming(raw []byte, cfg *BuildConfig) error {
 			continue
 		}
 		owner := "set " + strconv.Quote(sc.Name)
-		if sc.Overlapping {
-			return fail("sets", j, owner+": overlapping: true does not stream: an overlapping find has no streaming form; remove overlapping, or turn streaming off",
-				"overlapping")
+		if sc.Overlapping && st.SetSwitchWindow.IsSet() {
+			// An overlapping find stream is ONE automaton over every member:
+			// there is nothing to switch between.
+			return fail("sets", j, owner+": streaming: "+streamKeySetSwitchWindow+" cannot act on an overlapping find: its stream runs every member in one automaton; remove it",
+				"streaming", streamKeySetSwitchWindow)
 		}
 		for _, h := range sc.Hints {
 			switch h {

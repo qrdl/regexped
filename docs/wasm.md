@@ -326,7 +326,9 @@ NOTES it allocates (or grows, keeping the old records at their offsets) a notes
 buffer N of the size asked, any contents — the module clears what it uses — and
 calls `_next` again with it; N is never freed while the stream lives. Errors:
 −12 stream finished, −13 below floor, −14 position overflow, −15
-unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal);
+unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
+−18 pending-starts cap (fatal; an overlapping set's `find` only, whose notes
+hold its pending match starts, 16 bytes each);
 a find stream answers −2 from no call of its own — out of memory is the
 caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
 2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a

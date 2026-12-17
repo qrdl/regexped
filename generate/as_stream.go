@@ -25,8 +25,12 @@ import (
 )
 
 // asStreamShared is the constants every AS stream shares.
-func asStreamShared() string {
-	return streamErrorText("{COMPLETE}", fmt.Sprint(abi.StreamComplete)).Replace(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
+func asStreamShared(cfg config.BuildConfig) string {
+	psc := ""
+	if cfg.AnyOverlappingStream() {
+		psc = fmt.Sprintf("export const RX_ERR_PENDING_STARTS_CAP: i32 = %d;\n", streamErrors[len(streamErrors)-1].code)
+	}
+	return streamErrorText("{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{PSC}", psc).Replace(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
  *  stream's match — id — a set's — or end — a match_func's), STEP_NEED_INPUT
  *  (keep: a find stream's keep count), STEP_DONE, or a negative error code. */
 export const STEP_DONE: i32 = 0;
@@ -42,7 +46,7 @@ export const RX_ERR_POSITION_OVERFLOW: i32 = {CODE:PositionOverflow};
 export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = {CODE:UnboundedBufferCap};
 export const RX_ERR_REBASE_NOT_NOW: i32 = {CODE:RebaseNotNow};
 export const RX_ERR_ATTEMPT_TOO_OLD: i32 = {CODE:AttemptTooOld};
-
+{PSC}
 `)
 }
 
@@ -439,7 +443,7 @@ func asStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, mc *
 		return "", nil
 	}
 	var b strings.Builder
-	b.WriteString(asStreamShared())
+	b.WriteString(asStreamShared(cfg))
 	for _, re := range cfg.Patterns {
 		if !re.Streaming.On {
 			continue

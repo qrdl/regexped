@@ -31,11 +31,21 @@ static int rx_stream_err_(unsigned char code) {
     case 5: return RX_ERR_POSITION_OVERFLOW;
     case 6: return RX_ERR_UNBOUNDED_BUFFER_CAP;
     case 7: return RX_ERR_REBASE_NOT_NOW;
-    default: return RX_ERR_ATTEMPT_TOO_OLD;
+{PSC}    default: return RX_ERR_ATTEMPT_TOO_OLD;
     }
 }
 
 `
+
+// cComponentStreamErrOf is cComponentStreamErr for cfg: the overlapping set
+// find stream's case only where the WIT has it.
+func cComponentStreamErrOf(cfg config.BuildConfig) string {
+	psc := ""
+	if cfg.AnyOverlappingStream() {
+		psc = "    case 9: return RX_ERR_PENDING_STARTS_CAP;\n"
+	}
+	return strings.Replace(cComponentStreamErr, "{PSC}", psc, 1)
+}
 
 // cComponentStreamListed reports whether a stream's resource returns a list
 // (lowered into the consumer's memory through cabi_realloc).

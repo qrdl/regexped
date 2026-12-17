@@ -108,10 +108,12 @@ func (s streamFuzzSetting) yaml() string {
 // for a set the ones it selects (sel; nil: all) and its own regexps.
 type streamFuzzShape struct {
 	uni, byteMode, set, embedded bool
-	top                          []string
-	sel                          []int
-	own                          []string
-	setting                      streamFuzzSetting
+	// overlap: the set's find is `overlapping: true`.
+	overlap bool
+	top     []string
+	sel     []int
+	own     []string
+	setting streamFuzzSetting
 	// core and names: the config built as a component's core module (a
 	// third of the cases), driven through its canonical-ABI adapters by
 	// streamHarness; nil otherwise.
@@ -191,6 +193,9 @@ func (c *streamFuzzShape) config() string {
 				rs = append(rs, q(p))
 			}
 			b.WriteString("    regexps: [" + strings.Join(rs, ", ") + "]\n")
+		}
+		if c.overlap {
+			b.WriteString("    overlapping: true\n")
 		}
 		fmt.Fprintf(&b, "    unicode: %v\n    streaming: %s\n", c.uni, c.setting.yaml())
 	}
@@ -313,7 +318,11 @@ func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFu
 	}
 	c.setting = settings[r.Intn(len(settings))]
 	c.setting.results = []int{0, 0, 2, 8, 64}[r.Intn(5)]
-	if set {
+	// A third of the short set cases find OVERLAPPING (no set_switch_window:
+	// one automaton). Not the long ones: the oracle probes every start.
+	if set && !long && r.Intn(3) == 0 {
+		c.overlap = true
+	} else if set {
 		c.setting.window = []int{0, 0, 1, 64, 4096}[r.Intn(5)]
 	}
 	c.embedded = r.Intn(2) == 0
@@ -331,7 +340,7 @@ func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFu
 		switch {
 		case try == 3:
 			t.Skip()
-		case strings.Contains(msg, "unbounded number of bytes") && c.setting.ubuf == 0:
+		case (strings.Contains(msg, "unbounded number of bytes") || strings.Contains(msg, "unbounded number of them")) && c.setting.ubuf == 0:
 			c.setting.ubuf = capUbuf
 		case strings.Contains(msg, "max_input_buffer") && c.setting.limit > 0:
 			c.setting.limit = 0
@@ -523,9 +532,22 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 			}
 			var want [][3]uint32
 			var scan, anchored []uint32
+			if c.overlap {
+				// Every start, every member: the anchored match there, with its
+				// left context.
+				pats := make([]string, len(oracle))
+				for i, re := range oracle {
+					pats[i] = re.String()
+				}
+				for _, m := range overlapOracleCtx(t, pats, text) {
+					want = append(want, [3]uint32{ids[m[0]], in.pos(m[1]), in.pos(m[2])})
+				}
+			}
 			for i, id := range ids {
-				for _, m := range oracle[i].FindAllStringIndex(text, -1) {
-					want = append(want, [3]uint32{id, in.pos(m[0]), in.pos(m[1])})
+				if !c.overlap {
+					for _, m := range oracle[i].FindAllStringIndex(text, -1) {
+						want = append(want, [3]uint32{id, in.pos(m[0]), in.pos(m[1])})
+					}
 				}
 				if oracle[i].MatchString(text) {
 					scan = append(scan, id)
@@ -884,7 +906,9 @@ func (d *streamFuzzDrive) results(fn string, chunks [][]byte) (got []streamstub.
 		}
 		got = append(got, rebased(r, base))
 	}
-	if d.opts.Armed && size.NotesMax > 0 && stepped && s.NotesAsked == 0 {
+	// An overlapping set find's notes hold its pending starts and are not
+	// armed (no ArmFlags).
+	if d.opts.Armed && size.NotesMax > 0 && (size.Answer != compile.StreamAnswerSetFind || len(size.ArmFlags) > 0) && stepped && s.NotesAsked == 0 {
 		d.t.Errorf("%s: an armed stream with notes never asked for them", fn)
 	}
 	return got, false
@@ -994,6 +1018,88 @@ sets:
 	want := []streamstub.Result{{ID: 0, Start: 0, End: 1}, {ID: 0, Start: 2, End: 3}, {ID: 0, Start: 4, End: 5}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("results before the error: %v, want %v", got, want)
+	}
+}
+
+// An OVERLAPPING set find stream keeps each undecided start (16 bytes) in
+// its notes buffer, up to unbounded_buffer: past it, the results decided
+// before come first, then abi.StreamPendingStartsCap; under it, every start
+// is answered. The notes are asked for as they are needed.
+func TestStreamOverlapPendingStartsCap(t *testing.T) {
+	const yml = `import_module: t
+sets:
+  - name: s
+    find: sf
+    overlapping: true
+    regexps: ['b', 'a+z']
+    streaming: {unbounded_buffer: 256, results_per_call: 2}
+`
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := res.Streams["sf"].NotesMax; n != 256 {
+		t.Fatalf("NotesMax %d, want 256", n)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+	for _, c := range []struct {
+		in   string
+		want []streamstub.Result
+		cap  bool
+	}{
+		{"b b b " + strings.Repeat("a", 100), []streamstub.Result{{ID: 0, Start: 0, End: 1}, {ID: 0, Start: 2, End: 3}, {ID: 0, Start: 4, End: 5}}, true},
+		{"b " + strings.Repeat("a", 12) + "z", nil, false},
+	} {
+		d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+		m, done := d.instance()
+		s, err := streamstub.OpenFind(m, "sf", res.Streams["sf"], m.alloc, streamstub.FindOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Push([]byte(c.in)); err != nil {
+			t.Fatal(err)
+		}
+		if !c.cap {
+			if err := s.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var got []streamstub.Result
+		var se *streamstub.Error
+		capped := false
+		for {
+			o, r, err := s.Step()
+			if err != nil {
+				if !errors.As(err, &se) || se.Code != abi.StreamPendingStartsCap {
+					t.Fatalf("%q: step: %v, want the pending-starts cap", c.in, err)
+				}
+				capped = true
+				break
+			}
+			if o.Kind != streamstub.Match {
+				break
+			}
+			got = append(got, r)
+		}
+		if capped != c.cap {
+			t.Errorf("%q: capped %v, want %v", c.in, capped, c.cap)
+		}
+		if c.cap {
+			if fmt.Sprint(got) != fmt.Sprint(c.want) {
+				t.Errorf("%q: results before the error: %v, want %v", c.in, got, c.want)
+			}
+		} else {
+			// b at 0, and a+z from each of the 12 a's.
+			if len(got) != 13 || s.NotesBytes() == 0 {
+				t.Errorf("%q: %d results, notes %d bytes: %v", c.in, len(got), s.NotesBytes(), got)
+			}
+		}
+		done()
 	}
 }
 

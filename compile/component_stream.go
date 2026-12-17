@@ -52,13 +52,13 @@ const (
 
 // The stream cases of the WIT error-code, after the three every interface
 // has (generate/wit.go): out-of-memory 0, malformed-cache 1, out-of-order 2,
-// then stream-finished 3 … attempt-too-old 8 — abi.StreamFinished (−12) …
-// abi.StreamAttemptTooOld (−17) in order.
+// then stream-finished 3 … pending-starts-cap 9 — abi.StreamFinished (−12) …
+// abi.StreamPendingStartsCap (−18) in order.
 const (
 	errCodeOutOfMemory  = 0
 	errCodeStreamFirst  = 3
 	streamCodeFirst     = abi.StreamFinished
-	streamCodeLast      = abi.StreamAttemptTooOld
+	streamCodeLast      = abi.StreamPendingStartsCap
 	streamFindStepAreaB = 16
 )
 

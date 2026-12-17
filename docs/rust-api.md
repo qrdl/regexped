@@ -338,7 +338,8 @@ free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,
 `StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
-`RebaseNotNow`, `AttemptTooOld`. A synchronous loop is
+`RebaseNotNow`, `AttemptTooOld`, and — only in a config with an overlapping
+streaming set — `PendingStartsCap`. A synchronous loop is
 [stream-errors](../examples/wasmtime/rust/stream-errors); an async one, with
 `futures`, [secrets-stream](../examples/node/secrets-stream).
 

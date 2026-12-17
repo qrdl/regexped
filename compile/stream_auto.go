@@ -210,7 +210,16 @@ type sfBuilder struct {
 // buildStreamFind builds the streaming find automaton of rp — anchored, a
 // PREFIX match: one attempt, from position 0 — within limit states.
 func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, error) {
-	return buildStreamAuto(rp, limit, anchored, 0)
+	return buildStreamAuto(rp, limit, anchored, false, 0)
+}
+
+// buildStreamOverlap builds a member's automaton for an OVERLAPPING set find
+// stream (stream_set_overlap.go): the anchored automaton — one attempt, from
+// its start — with one start state per kind of the byte before the start, so
+// an attempt may start anywhere. Start state ctx is state ctx (0 … 3), and no
+// transition leads back to one.
+func buildStreamOverlap(rp resolvedProg, limit int) (*streamAuto, error) {
+	return buildStreamAuto(rp, limit, true, true, 0)
 }
 
 // buildStreamGroups builds the streaming GROUPS automaton of rp: its find
@@ -226,7 +235,7 @@ func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, er
 // pending start's empty match (Unicode mode, uE) has FIXED slots: the start's
 // closure between two bytes of kind other, taken once here.
 func buildStreamGroups(rp resolvedProg, limit, groups int) (*streamAuto, error) {
-	return buildStreamAuto(rp, limit, false, 2*(groups-1))
+	return buildStreamAuto(rp, limit, false, false, 2*(groups-1))
 }
 
 // buildStreamAuto is buildStreamFind, with nslots capture slots (a groups
@@ -240,7 +249,7 @@ func (d *streamAuto) search() string {
 	return "find"
 }
 
-func buildStreamAuto(rp resolvedProg, limit int, anchored bool, nslots int) (*streamAuto, error) {
+func buildStreamAuto(rp resolvedProg, limit int, anchored, overlap bool, nslots int) (*streamAuto, error) {
 	prog := rp.prog
 	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored, nslots: nslots}
 	b := &sfBuilder{d: d, dom: newDomProg(prog), idx: map[string]int32{}, walk: newProgWalk(prog), limit: limit}
@@ -269,7 +278,19 @@ func buildStreamAuto(rp resolvedProg, limit int, anchored bool, nslots int) (*st
 		})
 	}
 
-	if anchored {
+	if overlap {
+		for ctx := int8(0); ctx < 4; ctx++ {
+			id, err := b.add(&sfState{ctx: ctx, searching: true})
+			if err != nil {
+				return nil, err
+			}
+			for g := range d.restart[ctx] {
+				for u := range d.restart[ctx][g] {
+					d.restart[ctx][g][u] = id
+				}
+			}
+		}
+	} else if anchored {
 		s := &sfState{ctx: skBound, searching: true}
 		id, err := b.add(s)
 		if err != nil {

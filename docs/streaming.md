@@ -62,7 +62,7 @@ whole-input exports:
 | pattern | `groups_func` — every match with every group's start and end, Go's `FindAllSubmatchIndex` | find |
 | set | `match_any`, `match_all` — which members match the whole input | one-shot |
 | set | `scan_any`, `scan_all` — which members match somewhere | one-shot |
-| set | `find` — every member's matches | find |
+| set | `find` — every member's matches; with `overlapping: true`, every member's match at every start | find |
 
 A `groups_func` on a streaming entry streams like the entry's other exports.
 For a whole-input groups search beside a stream — to parse a line the stream
@@ -86,14 +86,14 @@ whole-input `groups_func` (an entry without `streaming:`) on each match.
 What does not stream, and is refused at config load with a message naming the
 entry:
 
-- `overlapping: true` on a set;
 - `hints: [batch-find]` (a stream's `results_per_call` is its batching), and a
   set's `prefer-match` / `prefer-no-match` (a stream's automaton takes no
   hint);
 - `anchor_literal:` where no export would scan for it;
 - a setting where it cannot act: `max_input_buffer`, `unbounded_buffer` and
   `results_per_call` act only on a find stream, `set_switch_window` only on a
-  set's `find`.
+  set's `find` that is not `overlapping: true` (an overlapping set's `find` is
+  one automaton, with no window to switch).
 
 ## The settings
 
@@ -188,6 +188,14 @@ A pattern's find stream gives its matches in input order, as Go's
 order, but the order BETWEEN members is unspecified: a member's match at
 offset 900 may come before another member's at offset 100. Sort, or key by
 member, if order matters.
+
+An OVERLAPPING set's `find` stream (`overlapping: true`) gives its results in
+NO order at all, not even per member: each result comes as soon as it is
+decided, so a member's match from offset 100 that ends at offset 5,000 comes
+after its match from offset 200 that ends at offset 300. What it gives is the
+whole-input overlapping `find`'s set of results — every member's match at
+every start — and nothing else. Sort by start, or by member and start, if
+order matters.
 
 `scan_any`'s id is the first member found, which can depend on where the
 input was cut: over the same bytes, two cuttings can name two different
@@ -290,6 +298,41 @@ documents: `` `[^`]+` `` over minified JavaScript, and a WAF rule's
 the kept bytes are bounded by the input, not by the pattern; set the cap from
 the largest input you accept, or rewrite the class to stop at a line end.
 
+### Overlapping sets: pending starts
+
+An overlapping set's `find` stream reads every byte once and keeps no input
+bytes: each push's bytes are given back as soon as they are read. What it
+keeps instead is every START whose match is not decided yet: a member that
+may still match from there. Each such start takes 16 bytes per member still
+alive from it, in the stream's notes.
+
+- When every member's match has a bounded length — `abc`, `[a-z]{2,8}@`,
+  `\d{3}-\d{4}` — the starts pending at once are bounded too, the stream sizes
+  its notes itself, and `unbounded_buffer` is not needed.
+- A member whose match can grow without bound — `b+`, `[a-z]+`, `a\w*z` —
+  keeps a start pending for as long as its match may still grow: `b+` over a
+  run of `b`s keeps EVERY start of the run pending until the run ends, because
+  the match from each one ends there. Unlike a find that is not overlapping,
+  this holds for a plain `[a-z]+` too, which reads only one byte past its
+  match. Such a set is a compile error unless the entry says
+  `unbounded_buffer: SIZE`.
+
+For an overlapping set `unbounded_buffer` is the CAP on the notes that hold
+the pending starts. The notes are asked for as they are needed, up to it; past
+it the stream answers its own error, pending-starts-cap, and is dead. With
+`unbounded_buffer: 64KiB`, the set {`fo+[0-9]`, `b+`, `q?[a-z]@`} holds 4,093
+pending starts: a run of 4,094 `b`s, every one a start `b+` still matches
+from, ends the stream with that error. An input built to do so — a long run of bytes from which a member
+keeps matching — kills it at any setting; the setting decides how long such
+a run may be, and it costs memory only while starts are pending. Raise it to
+the longest run of one member's match you accept (16 bytes a byte, per such
+member), and treat the error as a rejected input.
+
+The keep count of an overlapping stream is the distance back to the earliest
+pending start, which can be far larger than what the stream itself keeps: it
+is the floor of `rebase`, and the bytes a caller keeps to read a result's text
+are its own.
+
 ## Errors
 
 | Error | When | After it |
@@ -302,6 +345,7 @@ the largest input you accept, or rewrite the class to stop at a line end.
 | position overflow | a position would pass 2³² − 1 (2³² − 2 on a `groups_func` stream): a push, or `rebase(2³² − 1)` on a `groups_func` stream | nothing changed; a push: rebase first, a rebase: use a lower y |
 | unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
+| pending-starts cap | an overlapping set's `find`: more pending match starts than `unbounded_buffer` holds | FATAL |
 
 Their names per language:
 
@@ -314,6 +358,10 @@ Their names per language:
 | unbounded-buffer cap | `UnboundedBufferCap` | `ErrUnboundedBufferCap` | `RX_ERR_UNBOUNDED_BUFFER_CAP` | `… more bytes than its unbounded_buffer …` | `unbounded-buffer-cap` |
 | rebase not now | `RebaseNotNow` | `ErrRebaseNotNow` | `RX_ERR_REBASE_NOT_NOW` | `rebase is allowed only …` | `rebase-not-now` |
 | attempt too old | `AttemptTooOld` | `ErrAttemptTooOld` | `RX_ERR_ATTEMPT_TOO_OLD` | `… alive for more than 2 GiB …` | `attempt-too-old` |
+| pending-starts cap | `PendingStartsCap` | `ErrPendingStartsCap` | `RX_ERR_PENDING_STARTS_CAP` | `… more pending match starts than its unbounded_buffer …` | `pending-starts-cap` |
+
+The pending-starts cap is named only by the stubs and WIT of a config with an
+overlapping streaming set, the only stream that can answer it.
 
 ## Memory
 
@@ -333,7 +381,9 @@ WHO holds a stream's memory depends on the output kind (see
 Per open stream: a one-shot stream a few dozen bytes; a find stream also its
 input buffer — up to `max_input_buffer` (with no limit set, it grows to the
 largest chunk pushed plus the bytes kept) — and, with `unbounded_buffer`, its
-notes. `max_memory` counts EVERY open stream: a service that opens one stream
+notes. An overlapping set's `find` keeps no bytes in its input buffer, only
+the chunk being read; its notes hold its pending starts (see "Overlapping
+sets: pending starts"). `max_memory` counts EVERY open stream: a service that opens one stream
 per request shares one budget among them, and an adversarial input can make
 ONE stream's notes ask for memory, so out of memory from `step` is to be
 expected there. `regexped compile` WARNS for each streaming find with

@@ -529,6 +529,15 @@ answers as it reads them.
   offset 900 may come before another member's at offset 100. There is no gate
   array and no batching; `results_per_call` sets how many matches one step
   collects.
+- `find` with `overlapping: true` gives what the whole-input overlapping
+  `find` gives — every member's match at every start — in NO order, not even
+  per member: each result comes once it is decided, so a long match from an
+  early start comes after the short ones that began behind it. A member whose
+  match can grow without bound (`b+`, `[a-z]+`) keeps every start it may still
+  match from PENDING, 16 bytes each, and needs `unbounded_buffer:`, the cap on
+  them; past it the stream dies with the pending-starts-cap error
+  ([streaming.md](streaming.md#overlapping-sets-pending-starts) says how to
+  size it).
 
 Internally a streaming set's `find` steps its members together, in as few
 combined automata (PRODUCTS) as fit two limits: `max_states`, and 65,536
@@ -537,8 +546,11 @@ own, side by side with them, when its read-past is unbounded (it needs
 `unbounded_buffer`), when it can match the empty string in Unicode mode, or
 when its own combined form is over either limit. Each automaton reads at most
 `set_switch_window` bytes ahead of the one furthest behind; the full
-`--verbose` report shows the split. `overlapping: true`, `hints: [batch-find]`
-and the `prefer-*` hints are load errors on a streaming set.
+`--verbose` report shows the split. An overlapping set's `find` is instead ONE
+automaton per member, each started at every byte a member can begin on and
+all stepped together, so `set_switch_window` is a load error on it.
+`hints: [batch-find]` and the `prefer-*` hints are load errors on a streaming
+set.
 
 The OPERATIONS limit has no setting. It counts the code of a product's distinct
 transitions: 1 for each register set, 4 for each match written.

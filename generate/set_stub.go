@@ -538,7 +538,7 @@ var sharedSymbols = map[string][]string{
 		// stub's error constants were half prefixed.
 		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE", "GROUP_UNSET",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
-		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD"},
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
 		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
@@ -546,7 +546,7 @@ var sharedSymbols = map[string][]string{
 		// A streaming config's (c_stream.go, cStreamSymbols).
 		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
 		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
-		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP",
 		// The stream preamble's copy helper and its macros. RX_STREAM_DEFINED
 		// is prefixed, so each namespaced header emits the preamble; with the
 		// helper under one name, two such headers in one translation unit
@@ -668,7 +668,8 @@ const scratchDescriptorBytes = abi.FindScratchBytes
 // generation does not compile a set it has no question about. A set that passes
 // it may still come back ineligible, which is ordinary and not an error.
 func overlapCacheShapeFor(s config.SetConfig, cfg config.BuildConfig) compile.OverlapCacheShape {
-	if s.Find == "" || !s.Overlapping {
+	// A streaming set's find is a stream, which keeps no answer cache.
+	if s.Find == "" || !s.Overlapping || s.Streaming.On {
 		return compile.OverlapCacheShape{}
 	}
 	sh, err := compile.SetOverlapCacheShape(s, cfg)

@@ -272,7 +272,7 @@ func rustComponentStreamErrors(iface string, cfg config.BuildConfig) string {
 		return ""
 	}
 	var b strings.Builder
-	for _, e := range streamErrors {
+	for _, e := range streamErrorsOf(cfg) {
 		fmt.Fprintf(&b, "            %s::ErrorCode::%s => Error::%s,\n", iface, e.name, e.name)
 	}
 	return b.String()

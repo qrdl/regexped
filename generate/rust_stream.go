@@ -39,15 +39,17 @@ var rustStreamErrorDocs = map[string]string{
 	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
 	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
 	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
+	"PendingStartsCap":   "an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;
 // statusMap adds rx_stream_error, the module stubs' map from a stream status
 // (a component stub gets its errors from the WIT's error-code instead).
-func rustStreamErrorPreamble(statusMap bool) string {
+func rustStreamErrorPreamble(statusMap bool, cfg config.BuildConfig) string {
 	p := rustErrorPreamble()
-	var vars, arms strings.Builder
-	for _, e := range streamErrors {
+	var vars, arms, codes strings.Builder
+	for _, e := range streamErrorsOf(cfg) {
+		fmt.Fprintf(&codes, "        %d => Error::%s,\n", e.code, e.name)
 		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", rustStreamErrorDocs[e.name], e.name)
 		fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, strings.Replace(e.msg, "need-input", "NeedInput", 1))
 	}
@@ -55,7 +57,7 @@ func rustStreamErrorPreamble(statusMap bool) string {
 	arms.WriteString("            Error::Stream(code) => write!(f, \"" + streamStatusMsg + " {code}" + streamStatusMsgEnd + "\"),\n")
 	p = strings.Replace(p, "    OutOfOrder,\n}\n", "    OutOfOrder,\n"+vars.String()+"}\n", 1)
 	p = strings.Replace(p, "            #[allow(unreachable_patterns)]\n", arms.String()+"            #[allow(unreachable_patterns)]\n", 1)
-	shared := rustStreamShared()
+	shared := strings.Replace(rustStreamShared(), "{CODEARMS}", codes.String(), 1)
 	if !statusMap {
 		shared = shared[:strings.Index(shared, "/// The Error of a stream status.")]
 	}
@@ -91,13 +93,7 @@ pub enum Pushed {
 /// The Error of a stream status.
 fn rx_stream_error(code: i32) -> Error {
     match code {
-        {CODE:StreamFinished} => Error::StreamFinished,
-        {CODE:BelowFloor} => Error::BelowFloor,
-        {CODE:PositionOverflow} => Error::PositionOverflow,
-        {CODE:UnboundedBufferCap} => Error::UnboundedBufferCap,
-        {CODE:RebaseNotNow} => Error::RebaseNotNow,
-        {CODE:AttemptTooOld} => Error::AttemptTooOld,
-        c => Error::Stream(c),
+{CODEARMS}        c => Error::Stream(c),
     }
 }
 

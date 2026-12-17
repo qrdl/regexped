@@ -634,7 +634,8 @@ resource error-lines {
 
 `error-code` gains the stream cases — `stream-finished`, `below-floor`,
 `position-overflow`, `unbounded-buffer-cap`, `rebase-not-now`,
-`attempt-too-old` — ONLY in a config that streams: a non-streaming config's WIT
+`attempt-too-old`, and `pending-starts-cap` where an overlapping set's `find`
+streams — ONLY in a config that streams: a non-streaming config's WIT
 and component are unchanged. The component holds every stream's memory itself,
 on its own heap, and frees it when the resource is dropped (a find stream's
 input and notes as soon as `next` answers `done` or an error).

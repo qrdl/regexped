@@ -306,6 +306,15 @@ the same two questions apply: does it re-read, and what does it keep.
   automaton reads at most `set_switch_window` bytes ahead of the one furthest
   behind, so the bytes the set must keep for the slowest stay bounded by it
   plus the side-by-side members' read-past.
+- **An overlapping set's find stream** reads every byte once and re-reads
+  nothing. Each member's automaton runs from every start it can begin on, but
+  starts in the same state step as ONE: a byte costs at most one step per
+  state of each member, however many starts are pending, and a pending start
+  is touched again only when its match is reported or it dies. What grows
+  with the input is the number of pending starts — a member whose match can
+  grow without bound (`b+` over `b`×N) keeps N — at 16 bytes each, capped by
+  `unbounded_buffer`: past it the stream answers pending-starts-cap and is
+  dead ([streaming.md](streaming.md#overlapping-sets-pending-starts)).
 - **The caller's keep count is not bounded by regexped.** The bytes a caller
   keeps to print a match — a line never ended, a quote never closed — grow up
   to 2 GiB on adversarial input, past which the stream answers
@@ -332,6 +341,7 @@ cannot have it.
 | default state (standalone, raw callers) | what a stub would allocate | grown on first use, reused, regrown to at least twice the size only when a drive needs more |
 | a find stream's input buffer | up to `max_input_buffer`; else the largest chunk pushed plus the kept bytes (≤ K, or ≤ `unbounded_buffer`) | per open stream, held by the stub (a component: by itself) |
 | a find stream's notes | about ⌈rows / 8⌉ per kept byte | once the stream arms |
+| an overlapping set's find stream's notes | 16 bytes per pending start per member, up to `unbounded_buffer` (sized by the compiler when every member's match is bounded) | as starts become pending |
 
 - **Call-time growth.** The fallback's memory and every frame stack are placed
   at a scratch base and grown with `memory.grow` when they do not fit — nothing

@@ -165,7 +165,7 @@ world %s {
 
 	errs := rustErrorPreamble()
 	if cfg.AnyStreaming() {
-		errs = rustStreamErrorPreamble(false)
+		errs = rustStreamErrorPreamble(false, cfg)
 	}
 	b.WriteString(wrapRustModule(errs+inner, cfg.RustModuleName()))
 	return b.String(), nil

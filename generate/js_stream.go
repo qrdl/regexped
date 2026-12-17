@@ -87,8 +87,13 @@ var jsGroupsEdits = []string{
 
 // jsStreamShared is the streams' shared part; prefix: a match_prefix stream
 // is among them; groups: a groups_func stream.
-func jsStreamShared(ts, find, oneShot, match, prefix, groups bool) string {
-	src := streamErrorText("{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
+func jsStreamShared(ts, find, oneShot, match, prefix, groups, ovl bool) string {
+	psc := ""
+	if ovl {
+		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		psc = fmt.Sprintf("\n    [%d, '%s'],", e.code, e.msg)
+	}
+	src := streamErrorText("{PSC}", psc, "{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream")).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
 // step's kinds and push's COMPLETE: numbers, so a step's kind narrows in TS.
 export const STEP_DONE = 0;
@@ -102,7 +107,7 @@ const _streamErrors = new Map([
     [{CODE:PositionOverflow}, '{MSG:PositionOverflow}'],
     [{CODE:UnboundedBufferCap}, '{MSG:UnboundedBufferCap}'],
     [{CODE:RebaseNotNow}, '{MSG:RebaseNotNow}'],
-    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],
+    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],{PSC}
 ]);
 // The exports, untyped: TS's WebAssembly.Exports is not callable.
 function _ex()/*: any */ { return _exp; }
@@ -518,5 +523,5 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 			b.WriteString(src)
 		}
 	}
-	return jsStreamShared(ts, find, oneShot, match, prefix, groups) + b.String(), nil
+	return jsStreamShared(ts, find, oneShot, match, prefix, groups, cfg.AnyOverlappingStream()) + b.String(), nil
 }

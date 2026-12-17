@@ -113,6 +113,22 @@ func TestStreamingStreamedExports(t *testing.T) {
 	if !cfgP.AnyStreaming() || !cfgS.AnyStreaming() || (BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}}).AnyStreaming() {
 		t.Error("AnyStreaming wrong")
 	}
+	// Only a streaming overlapping find answers pending-starts-cap.
+	ov := SetConfig{Name: "o", Find: "f", Overlapping: true, Streaming: on}
+	for _, c := range []struct {
+		set  SetConfig
+		want bool
+	}{
+		{ov, true},
+		{SetConfig{Name: "o", Find: "f", Overlapping: true}, false},                   // not streaming
+		{SetConfig{Name: "o", Find: "f", Streaming: on}, false},                       // not overlapping
+		{SetConfig{Name: "o", ScanAny: "a", Overlapping: true, Streaming: on}, false}, // no find
+	} {
+		cfg := BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}, Sets: []SetConfig{s, c.set}}
+		if got := cfg.AnyOverlappingStream(); got != c.want {
+			t.Errorf("AnyOverlappingStream(%+v) = %v, want %v", c.set, got, c.want)
+		}
+	}
 }
 
 // TestStreamingLoadErrors: every refusal, each line-numbered and naming what
@@ -161,7 +177,7 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"anchor_literal, streaming set only", "patterns:\n  - regexp: 'xa+'\n    name: a\n    match_func: m\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 			"anchor_literal cannot act"},
 
-		{"set overlapping", set("    find: sf\n    overlapping: true\n", " true"), "overlapping: true does not stream"},
+		{"set overlapping set_switch_window", set("    find: sf\n    overlapping: true\n", "\n      set_switch_window: 1KB"), "set_switch_window cannot act on an overlapping find"},
 		{"set prefer-match", set("    find: sf\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
 		{"set batch-find", set("    find: sf\n    hints: [batch-find]\n", " true"), `"batch-find" cannot act`},
 		{"set no find unbounded_buffer", set("    scan_any: sa\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find"},
@@ -194,6 +210,9 @@ func TestStreamingSettingsThatCanAct(t *testing.T) {
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 		// Every find setting on a set's find; a set's own regexps are no pattern's.
 		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    scan_any: sa\n    regexps: ['b+']\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      set_switch_window: 1KB\n      max_states: 100\n",
+		// An overlapping find streams, its unbounded_buffer the cap on its
+		// pending match starts.
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    overlapping: true\n    patterns: all\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
 		// A match_func stream with max_states, the one setting it takes.
 		"patterns:\n  - regexp: 'a+'\n    match_func: m\n    streaming:\n      max_states: 100\n",
 		// max_states and max_input_buffer at their most.

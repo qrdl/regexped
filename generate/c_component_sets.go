@@ -75,7 +75,7 @@ func genCComponentSetParts(cfg config.BuildConfig, wsets []witSet, setsImportMod
 		if s.Streaming.On {
 			// The module header's streams (c_stream.go), over the stream
 			// resources; the preamble is guarded, as in the module header.
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreamble(cfg))
 			for _, c := range s.Capabilities() {
 				h, _, _ := genCSetStream(setsImportModule, c.Field, c.Name, sizes[c.Name].Stream, nil)
 				hb.WriteString(h)

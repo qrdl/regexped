@@ -193,7 +193,7 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 	hb.WriteString(cTypesPreambleNotes(wantCache, anySearchBlock(sizes)))
 	for _, re := range entries {
 		if re.Streaming.On {
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreambleBase())
 			break
 		}
 	}
@@ -299,7 +299,7 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 		if s.Streaming.On {
 			// A streaming set's capabilities are all streams (c_stream.go);
 			// the preamble is guarded, so a second copy is harmless.
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreamble(cfg))
 			for _, c := range s.Capabilities() {
 				h, cc, e := genCSetStream(cfg.ImportModule, c.Field, c.Name, sizes[c.Name].Stream, mc)
 				if e != nil {

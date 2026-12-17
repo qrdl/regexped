@@ -439,6 +439,10 @@ const (
 	// than 2³¹ bytes (its keep count would pass 2 GiB), answered by next in
 	// place of NEED INPUT. FATAL: the stream is dead.
 	StreamAttemptTooOld = -17
+	// StreamPendingStartsCap: an overlapping set `find` stream would hold
+	// more pending match starts than its unbounded_buffer allows (the
+	// memory they take, 16 bytes each). FATAL: the stream is dead.
+	StreamPendingStartsCap = -18
 )
 
 // A `find` stream's next (<f>_next(a, i, n, n_size, out, cap) -> i32): n ≥ 1

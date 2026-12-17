@@ -530,7 +530,9 @@ the input buffer is at `max_input_buffer`: step, then push the rest —
 `RX_PUSH_COMPLETE` (test it BEFORE the error test: it is negative and not an
 error), or an error. The stream errors are `RX_ERR_OUT_OF_MEMORY`,
 `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`,
-`RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`.
+`RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`,
+and — only in a config with an overlapping streaming set —
+`RX_ERR_PENDING_STARTS_CAP`.
 
 A find stream's input buffer and notes come from `malloc` / `realloc` /
 `free` where libc is there (`RX_STREAM_ALLOC`, detected like `RX_SET_CACHE`

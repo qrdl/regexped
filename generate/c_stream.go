@@ -22,7 +22,22 @@ import (
 // cStreamPreamble is the header part every stream shares: the step outcomes,
 // push's COMPLETE, the stream errors (derived names: the abi constants') and
 // the allocator switch.
-func cStreamPreamble() string {
+func cStreamPreamble(cfg config.BuildConfig) string {
+	return cStreamPreambleBase() + cPendingStartsCap(cfg)
+}
+
+// cPendingStartsCap is the overlapping set find stream's own error, defined
+// by a header of a config that has one (guarded: another header of one may
+// define it too).
+func cPendingStartsCap(cfg config.BuildConfig) string {
+	if !cfg.AnyOverlappingStream() {
+		return ""
+	}
+	e := streamErrors[len(streamErrors)-1]
+	return fmt.Sprintf("#ifndef RX_ERR_PENDING_STARTS_CAP\n#define RX_ERR_PENDING_STARTS_CAP   (%d) /* more pending match starts than unbounded_buffer (an overlapping set find): the stream is dead */\n#endif\n\n", e.code)
+}
+
+func cStreamPreambleBase() string {
 	return streamErrorText("{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{SMALL}", fmt.Sprint(abi.StreamBlockTooSmall)).Replace(`#ifndef RX_STREAM_DEFINED
 #define RX_STREAM_DEFINED
 /* A stream's step: a match (in m); NEED INPUT -- every byte pushed has been

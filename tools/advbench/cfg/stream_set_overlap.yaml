@@ -1,0 +1,16 @@
+# Overlapping streaming sets: over a run of a's every start stays pending in
+# [a-z]+ and a\w*z, and [^\n]*z never dies — the shape that makes a
+# whole-input overlapping find walk to the end from every start. `o` holds the
+# pending starts in 64 MiB; `small` in 4 KiB, which a long run passes.
+import_module: t
+sets:
+  - name: o
+    find: of
+    overlapping: true
+    regexps: ['[a-z]+', 'a\w*z', '[^\n]*z', 'foo[0-9]+']
+    streaming: {unbounded_buffer: 64MiB}
+  - name: small
+    find: smf
+    overlapping: true
+    regexps: ['[a-z]+', 'foo[0-9]+']
+    streaming: {unbounded_buffer: 4KiB}

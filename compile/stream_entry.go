@@ -26,6 +26,10 @@ type streamSet struct {
 	findProducts []*streamProduct
 	findSide     []*streamAuto
 	sideIdx      []int
+	// overlap: an OVERLAPPING find's member automata (buildStreamOverlap),
+	// one per member, and the members' labels; nil otherwise.
+	overlap       []*streamAuto
+	overlapLabels []string
 	// The scan pair's existence products, and the anchored pair's products.
 	scan     []*existProduct
 	anchored []*anchoredProduct
@@ -177,7 +181,16 @@ func buildStreamSet(cfg config.BuildConfig, sc config.SetConfig) (*streamSet, er
 		return nil, err
 	}
 	ss := &streamSet{}
-	if sc.Find != "" {
+	if sc.Find != "" && sc.Overlapping {
+		for i := range members {
+			d, err := buildStreamOverlap(progs[i], limit)
+			if err != nil {
+				return nil, streamLimitError(owner+": member "+labels[i], "its streaming overlapping find automaton", limit)
+			}
+			ss.overlap = append(ss.overlap, d)
+		}
+		ss.overlapLabels = labels
+	} else if sc.Find != "" {
 		var lock []int
 		locks := make([]*lockAuto, len(members))
 		product := func(g []int) (*streamProduct, bool) {

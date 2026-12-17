@@ -205,7 +205,7 @@ compile-only config (no `stub_type` and no `stub_file`), which generates no sour
 | An export must not collide with a helper named after another export: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`; `<func>_init`, `_next`, `_free`, `_notes_bytes`, `_set_notes` and `rx_<func>_iter_t` for every `find_func` and `groups_func`; `<FUNC>_GROUPS` for every `groups_func`; `<find>_init`, `_free`, `_notes_bytes`, `_set_notes`, `_cache_bytes`, `_set_cache`, `rx_<find>_cache_plan_`, `rx_<find>_cache_head_`, `rx_<find>_given_at_` for a set's `find` | `c` | The C stub declares them beside the exports, with these affixes whatever the name's casing. |
 | An export must not be named `rx_<find>_cache_plan_` for a set's `find` | `rust` | The Rust stub's answer-cache sizing function. |
 | An export must not collide with an import: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`, `ffi_<cap>` for every set capability; nor with `<FUNC>_GROUPS` and `<func>_capture` for a `groups_func` | `as` | The AssemblyScript stub declares each import under that name beside the export, and a `groups_func`'s group count and capture accessor. |
-| Export names must not collide with a name a STREAMING stub declares for itself: the step and push names (`Step`, `Pushed` in Rust; `Step`, `StepKind`, `StepMatch`, `StepNeedInput`, `StepDone`, `StreamSpan` in Go; `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, `PUSH_COMPLETE` in JS, TS and AssemblyScript, plus AssemblyScript's `GROUP_UNSET`; `RX_STEP_MATCH`, `RX_STEP_NEED_INPUT`, `RX_STEP_DONE`, `RX_PUSH_COMPLETE`, `rx_stream_group_t`, `RX_GROUP_UNSET` in C), the stream errors (Go's `ErrStreamFinished`, `ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`, `ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrStreamStatus`; `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD` in C and AssemblyScript, plus C's `RX_ERR_BLOCK_TOO_SMALL`), and the stub's private helpers (JS and TS: `_ex`, `_streamError`, `_streamErrors`, `_region`, `_resize`, `_drop`, `_units`, `_RxFindStream`, `_RxOneShotStream`, `_RxMatchStream`; C: `RX_STREAM_DEFINED`, `RX_STREAM_ALLOC`, `rx_stream_copy_`, `RX_STREAM_COPY_`, `RX_STREAM_MOVE_`; Rust: `rx_stream_error`; Go: `rxStreamError`) | all | Declared by a stub with a `streaming:` entry. Refused whether or not the config streams today, so turning streaming on never breaks a working config. |
+| Export names must not collide with a name a STREAMING stub declares for itself: the step and push names (`Step`, `Pushed` in Rust; `Step`, `StepKind`, `StepMatch`, `StepNeedInput`, `StepDone`, `StreamSpan` in Go; `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, `PUSH_COMPLETE` in JS, TS and AssemblyScript, plus AssemblyScript's `GROUP_UNSET`; `RX_STEP_MATCH`, `RX_STEP_NEED_INPUT`, `RX_STEP_DONE`, `RX_PUSH_COMPLETE`, `rx_stream_group_t`, `RX_GROUP_UNSET` in C), the stream errors (Go's `ErrStreamFinished`, `ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`, `ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrPendingStartsCap`, `ErrStreamStatus`; `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`, `RX_ERR_PENDING_STARTS_CAP` in C and AssemblyScript, plus C's `RX_ERR_BLOCK_TOO_SMALL`), and the stub's private helpers (JS and TS: `_ex`, `_streamError`, `_streamErrors`, `_region`, `_resize`, `_drop`, `_units`, `_RxFindStream`, `_RxOneShotStream`, `_RxMatchStream`; C: `RX_STREAM_DEFINED`, `RX_STREAM_ALLOC`, `rx_stream_copy_`, `RX_STREAM_COPY_`, `RX_STREAM_MOVE_`; Rust: `rx_stream_error`; Go: `rxStreamError`) | all | Declared by a stub with a `streaming:` entry. Refused whether or not the config streams today, so turning streaming on never breaks a working config. |
 | Export names must not collide with a name the `max_memory` count declares: `rx_take`, `rx_give`, `RX_HELD`, `RX_MAX_MEMORY`, `RX_MODULE_MEMORY` (Rust); `rxMemHeld`, `rxMemTake`, `rxMemGive`, `rxMaxMemory`, `rxModuleMemory` (Go); `rx_mem_held_`, `rx_mem_take_`, `rx_mem_give_`, `rx_max_memory_`, `rx_module_memory_` (C); `_rxMemHeld`, `_rxMemTake`, `_rxMemGive`, `_RX_MAX_MEMORY`, `_RX_MODULE_MEMORY`, `_rxZeroed`, `_RX_REFUSED` (AssemblyScript) | `rust`, `go`, `c`, `as` | A merged build with `max_memory:` counts what its iterators and streams hold under these names. Refused whether or not `max_memory` is set. |
 | An export must not collide with a name a stream derives from another export that can stream (`match_func`, `find_func`, `groups_func`, every set capability): the module exports `<f>_open`, `_push`, `_finish`, `_rebase`, `_discardable`, `_next`; the stream type `<f>Stream` (Go, TS; PascalCase in AssemblyScript) or `rx_<f>_stream_t` (C); C's `<f>_step`, `<f>_close`, `<f>_set_input`, `<f>_set_notes`, `<f>_input_min`, `<f>_notes_max`, the `.c` file's statics `<f>_take_`, `<f>_give_`, `<f>_answers_`, `<f>_grow_`, `<f>_one_`, and its imports `_ffi_<f>_open` …; AssemblyScript's imports `ffi_<f>_open` …; Rust's `<f>_INPUT_LIMIT` and `<f>_NOTES_MAX` for a find stream | all | Reserved for every export that CAN stream, for the same reason. |
 | `namespace:` must be a valid identifier and not a reserved word | all | It is interpolated verbatim into generated identifiers in Go/JS/TS/AS/C. |
@@ -723,10 +723,11 @@ the entry it is written on.
 streaming: true                  # on, every setting at its default ({} is the same)
 streaming:
   unbounded_buffer: 64KiB        # allows a pattern whose read-past is unbounded; the per-stream cap
+                                 #   (an overlapping set's find: the cap on its pending match starts)
   max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes, at most 4 GiB − 1)
   results_per_call: 16           # results one step collects (default 1; the results area at most 2 GiB − 1)
   max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode; at most 65,536)
-  set_switch_window: 4KiB        # a set's find: how far one automaton may read ahead (default 4 KiB)
+  set_switch_window: 4KiB        # a set's find, not overlapping: how far one automaton may read ahead (default 4 KiB)
 ```
 
 Load errors, each naming the entry and line: an unknown setting; `true` or a
@@ -736,13 +737,16 @@ results area, 8 or 12 bytes a result — 8 per group for a `groups_func` — ove
 2 GiB − 1);
 `set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
 `max_input_buffer`, `results_per_call` without a find stream,
-`set_switch_window` outside a set's `find`); `streaming:` on a pattern with no
-`match_func`, `find_func` or `groups_func`; `overlapping: true`, `hints: [batch-find]`, or a
+`set_switch_window` outside a set's `find`, or on an `overlapping: true` one); `streaming:` on a pattern with no
+`match_func`, `find_func` or `groups_func`; `hints: [batch-find]`, or a
 set's `prefer-match` / `prefer-no-match` on a streaming entry; `anchor_literal:`
 where no export would scan for it. Compile errors: an automaton over
 `max_states`; a find stream whose state block and results area together pass
 2 GiB − 1; a pattern whose read-past is unbounded with no
-`unbounded_buffer`; `max_input_buffer` under K + 4 (K is what `compile
+`unbounded_buffer`; an overlapping streaming set with a member whose match can
+grow without bound and no `unbounded_buffer`, or an `unbounded_buffer` below
+what its members need at the least (16 bytes × (2 + 2 per member + 2 per
+member that can match empty in Unicode mode)); `max_input_buffer` under K + 4 (K is what `compile
 --verbose` reports as "reads up to K B past a match"); a streaming
 `groups_func` on a pattern with no capture group that can take part in a
 match. A `groups_func` on a streaming pattern streams; for a whole-input

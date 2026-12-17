@@ -264,6 +264,12 @@ var rows = []row{
 		spec: spec{Config: "cfg/stream_set.yaml", Fn: "stream-scan_all", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
 	{Name: `stream/set match_all`, Expect: linear, Why: "the anchored automata",
 		spec: spec{Config: "cfg/stream_set.yaml", Fn: "stream-match_all", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/set overlapping find {[a-z]+, a\w*z, [^\n]*z, foo[0-9]+}`, Expect: linear, Why: "every start pending in three members: starts in one state step as one",
+		spec: spec{Config: "cfg/stream_set_overlap.yaml", Set: "o", Fn: "stream-find", Gen: "rep:a", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `stream/set overlapping find, matches everywhere`, Expect: linear, Why: "a result at nearly every start: the emit queue",
+		spec: spec{Config: "cfg/stream_set_overlap.yaml", Set: "o", Fn: "stream-find", Gen: "rep:foo1 az ", Sizes: sz(16384, 32768, 65536)}},
+	{Name: `report/stream overlapping find past unbounded_buffer`, Expect: report, Why: "more pending starts than unbounded_buffer holds: the stream dies with its own error (-18)",
+		spec: spec{Config: "cfg/stream_set_overlap.yaml", Set: "small", Fn: "stream-find", Gen: "rep:a", Sizes: sz(16384)}},
 	{Name: `report/stream find past unbounded_buffer`, Expect: report, Why: "more kept bytes than unbounded_buffer: the stream dies with its own error (-15)",
 		spec: spec{Pattern: `a\w*z|a`, Fn: "stream-find", Stream: "{unbounded_buffer: 4KiB}", Gen: "rep:a", Sizes: sz(16384)}},
 

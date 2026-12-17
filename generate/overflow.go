@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 )
 
@@ -128,17 +129,40 @@ const outOfOrder = abi.OverlapCacheOutOfOrder
 
 // streamErrors is the one list of them: every generator takes the code, the
 // name in its language's style and the message from here.
-var streamErrors = []struct {
+type streamError struct {
 	name string // Rust's and the WIT's; ErrX in Go, RX_ERR_X in C and AS
 	code int32
 	msg  string
-}{
+}
+
+var streamErrors = []streamError{
 	{"StreamFinished", abi.StreamFinished, "regexped: the stream is finished: push or finish after finish"},
 	{"BelowFloor", abi.StreamBelowFloor, "regexped: rebase below the stream's floor (the keep count); nothing changed"},
 	{"PositionOverflow", abi.StreamPositionOverflow, "regexped: a stream position would pass 2^32 - 1 (2^32 - 2 on a groups stream); rebase to a lower position"},
 	{"UnboundedBufferCap", abi.StreamUnboundedBufferCap, "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
 	{"RebaseNotNow", abi.StreamRebaseNotNow, "regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte"},
 	{"AttemptTooOld", abi.StreamAttemptTooOld, "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
+	{"PendingStartsCap", abi.StreamPendingStartsCap, "regexped: the overlapping stream would hold more pending match starts than its unbounded_buffer allows; the stream is dead"},
+}
+
+// pendingStartsCap is the stream error only an overlapping set find stream
+// answers: a config without one does not name it (cfg.AnyOverlappingStream).
+// It is streamErrors' LAST entry.
+const pendingStartsCap = "PendingStartsCap"
+
+// streamErrorsOf is streamErrors as cfg's stubs name them: without
+// PendingStartsCap unless cfg has an overlapping set find stream.
+func streamErrorsOf(cfg config.BuildConfig) []streamError {
+	if cfg.AnyOverlappingStream() {
+		return streamErrors
+	}
+	var out []streamError
+	for _, e := range streamErrors {
+		if e.name != pendingStartsCap {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // streamStatusMsg is the message for a status streamErrors does not hold,

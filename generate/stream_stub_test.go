@@ -51,6 +51,11 @@ sets:
     match_all: sx_mall
     regexps: ['foo[0-9]+', 'b+', 'q[a-z]*@[a-z]+\.com']
     streaming: {results_per_call: 2}
+  - name: so
+    find: so_find
+    overlapping: true
+    regexps: ['fo+[0-9]', 'b+', 'q?[a-z]@']
+    streaming: {unbounded_buffer: 64KiB, results_per_call: 2}
 `
 
 // invokedU32 is the i32 `wasmtime --invoke` printed for line k, as a uint32.
@@ -101,6 +106,10 @@ const streamStubGroupsRe = `(?P<user>[a-z]+)@([a-z]+)(\.com)?`
 // The set sx's members, ids 5, 6, 7 (after the five patterns).
 var streamStubSet = []string{`foo[0-9]+`, `b+`, `q[a-z]*@[a-z]+\.com`}
 
+// The overlapping set so's members, ids 5, 6, 7 too (a set's own regexps are
+// numbered per set).
+var streamStubOverlapSet = []string{`fo+[0-9]`, `b+`, `q?[a-z]@`}
+
 func streamStubOps() []streamStubOp {
 	var ops []streamStubOp
 	for _, s := range []struct {
@@ -108,7 +117,7 @@ func streamStubOps() []streamStubOp {
 		find   bool
 	}{{"unb_find", `a\w*z|a`, true}, {"mail_find", `[a-z]+@[a-z]+\.com`, true}, {"abc_match", `ab+c`, false},
 		{"sx_find", "", true}, {"sx_any", "", false}, {"sx_all", "", false}, {"sx_many", "", false}, {"sx_mall", "", false},
-		{"pre_match", `a(?:b*c)?`, false}, {"grp_groups", streamStubGroupsRe, true}} {
+		{"pre_match", `a(?:b*c)?`, false}, {"grp_groups", streamStubGroupsRe, true}, {"so_find", "", true}} {
 		for i := range streamStubInputs {
 			for _, c := range streamStubChunks {
 				ops = append(ops, streamStubOp{s.fn, s.re, s.find, i, c, s.fn == "pre_match", s.fn == "grp_groups"})
@@ -149,6 +158,20 @@ func streamStubCheck(op streamStubOp, got uint32) (bool, string) {
 			for _, m := range regexp.MustCompile(p).FindAllStringIndex(x, -1) {
 				sum += diffMix(diffMix(diffMix(diffBasis, uint32(5+k)), uint32(m[0])), uint32(m[1]))
 				cnt++
+			}
+		}
+		w := diffMix(sum, uint32(cnt))
+		return got == w, fmt.Sprint(w)
+	case "so_find":
+		// Every start, each member's match from it (no member reads context).
+		sum, cnt := uint32(0), 0
+		for k, p := range streamStubOverlapSet {
+			re := regexp.MustCompile(`\A(?:` + p + `)`)
+			for st := 0; st <= len(x); st++ {
+				if m := re.FindStringIndex(x[st:]); m != nil {
+					sum += diffMix(diffMix(diffMix(diffBasis, uint32(5+k)), uint32(st)), uint32(st+m[1]))
+					cnt++
+				}
 			}
 		}
 		w := diffMix(sum, uint32(cnt))
@@ -320,8 +343,13 @@ fn grp(x: &[u8], c: usize) -> u32 {
 }
 fn mail(x: &[u8], c: usize) -> u32 { drive_find!(mail_find(), x, c) }
 
-fn sx(x: &[u8], c: usize) -> u32 {
-    let mut s = match sx_find() { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
+// A set's find stream: the results' hash summed, so their order does not
+// matter (an overlapping set's results come in no fixed order).
+macro_rules! drive_set {
+    ($open:expr, $x:expr, $c:expr) => {{
+    let x: &[u8] = $x;
+    let c: usize = $c;
+    let mut s = match $open { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
     let (mut sum, mut cnt, mut base, mut pushed, mut sent, mut fin) = (0u32, 0u32, 0usize, 0usize, 0usize, false);
     loop {
         match s.step() {
@@ -356,7 +384,10 @@ fn sx(x: &[u8], c: usize) -> u32 {
         }
     }
     mix(sum, cnt)
+    }};
 }
+fn sx(x: &[u8], c: usize) -> u32 { drive_set!(sx_find(), x, c) }
+fn so(x: &[u8], c: usize) -> u32 { drive_set!(so_find(), x, c) }
 
 // An id stream: a step after every push (the stream keeps what it found),
 // then finish and the rest. any: the id (NONE for none); else a sum.
@@ -473,7 +504,7 @@ fn pre(x: &[u8], c: usize) -> u32 {
 }
 
 fn main() {
-    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp] {
+    for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp, so] {
         for &(p, n) in INPUTS {
             let x = p.repeat(n).into_bytes();
             for &c in CHUNKS {
@@ -800,6 +831,42 @@ static unsigned sx_drive(size_t len, size_t c) {
     return r < 0 ? mix(BASIS, ERRV) : mix(sum, cnt);
 }
 
+static unsigned so_drive(size_t len, size_t c) {
+    rx_so_find_stream_t s;
+    rx_set_match_t m;
+    unsigned sum = 0, cnt = 0;
+    size_t base = 0, pushed = 0, sent = 0;
+    int fin = 0, r;
+    if (so_find_open(&s) != 0) return mix(BASIS, ERRV);
+    GIVE(so_find, s);
+    for (;;) {
+        r = so_find_step(&s, &m);
+        if (r < 0) break;
+        if (r == RX_STEP_DONE) break;
+        if (r == RX_STEP_MATCH) {
+            sum += mix(mix(mix(BASIS, (unsigned)m.pattern_id), (unsigned)(m.start + base)), (unsigned)(m.end + base));
+            cnt++;
+            continue;
+        }
+        size_t keep = (size_t)m.start;
+        if (fin || so_find_rebase(&s, keep) != 0) { r = -100; break; }
+        base = pushed - keep;
+        if (sent == len) {
+            if (so_find_finish(&s) != 0) { r = -100; break; }
+            fin = 1;
+            continue;
+        }
+        size_t n = len - sent < c ? len - sent : c;
+        int t = so_find_push(&s, x + sent, n);
+        if (t == RX_PUSH_COMPLETE) continue;
+        if (t < 0) { r = t; break; }
+        sent += (size_t)t;
+        pushed += (size_t)t;
+    }
+    so_find_close(&s);
+    return r < 0 ? mix(BASIS, ERRV) : mix(sum, cnt);
+}
+
 static unsigned grp_drive(size_t len, size_t c) {
     rx_grp_groups_stream_t s;
     rx_stream_group_t g[GRP_GROUPS_GROUPS];
@@ -1001,8 +1068,9 @@ unsigned line(int k) {
     case 6: return sx_many_drive(len, c);
     case 7: return sx_mall_drive(len, c);
     case 8: return pre_drive(len, c);
+    case 9: return grp_drive(len, c);
     }
-    return grp_drive(len, c);
+    return so_drive(len, c);
 }
 `, streamStubInputsLiteral("{", ", ", "}"))
 	return b.String()
@@ -1408,10 +1476,14 @@ func TestStreamStubSources(t *testing.T) {
 				}
 				src = append(src, c...)
 			}
-			names := []string{"abc_match", "pre_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "plain_pat", "plain_find"}
+			names := []string{"abc_match", "pre_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "so_find", "plain_pat", "plain_find"}
 			if k.st == "wit" {
-				names = []string{"abc-match", "pre-match", "prefix-push", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "plain-pat", "plain-find"}
+				names = []string{"abc-match", "pre-match", "prefix-push", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "so-find", "plain-pat", "plain-find"}
 			}
+			// The overlapping set's own error, named in every language.
+			names = append(names, map[string]string{"rust": "PendingStartsCap", "c": "RX_ERR_PENDING_STARTS_CAP",
+				"go": "ErrPendingStartsCap", "js": "pending match starts", "ts": "pending match starts",
+				"as": "RX_ERR_PENDING_STARTS_CAP", "wit": "pending-starts-cap"}[k.st])
 			for _, want := range names {
 				if !strings.Contains(string(src), want) {
 					t.Errorf("%s component %v %q: no %s", k.st, k.component, mem, want)
@@ -1427,7 +1499,7 @@ func TestStreamStubSources(t *testing.T) {
 	// One-shot streams with no find stream: the JS/TS runtime carries no find
 	// class and no buffer that grows (a config's tests running it need node).
 	for _, ts := range []bool{false, true} {
-		src := jsStreamShared(ts, false, true, true, false, false)
+		src := jsStreamShared(ts, false, true, true, false, false, false)
 		if !strings.Contains(src, "class _RxMatchStream") || strings.Contains(src, "// A find stream") ||
 			strings.Contains(src, "function _resize(") || !strings.Contains(src, "function _drop(") {
 			t.Errorf("ts %v: one-shot-only runtime:\n%s", ts, src)
@@ -1761,6 +1833,7 @@ func main() {
 		func(x []byte, c int) uint32 { s, err := sx_mall(); return driveIDs(s, err, x, c, false) },
 		pre,
 		grp,
+		func(x []byte, c int) uint32 { s, err := so_find(); return driveFind[SetMatch](s, err, x, c, setm, true) },
 	}
 	for _, f := range fs {
 		for _, in := range inputs {
@@ -1863,6 +1936,7 @@ const fs = [
     (x, c) => driveIDs(rx.sx_mall, x, c, false),
     pre,
     (x, c) => driveFind(rx.grp_groups, x, c, false),
+    (x, c) => driveFind(rx.so_find, x, c, true),
 ];
 const out = [];
 for (const f of fs) for (const [p, n] of inputs) for (const c of chunks) out.push(f(p.repeat(n), c));
@@ -1872,7 +1946,7 @@ console.log(out.join('\n'));
 
 // streamStubASDriver: line(k) answers operation k through the AS stub.
 func streamStubASDriver() string {
-	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall, grp_groups,
+	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall, grp_groups, so_find,
   STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE, GROUP_UNSET, GRP_GROUPS_GROUPS } from "./stubs";
 
 const BASIS: u32 = 2166136261;
@@ -1901,8 +1975,8 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
 // classes, so a macro-like copy per class.
 ` + func() string {
 		var b strings.Builder
-		for _, f := range []string{"unb_find", "mail_find", "sx_find"} {
-			set := f == "sx_find"
+		for _, f := range []string{"unb_find", "mail_find", "sx_find", "so_find"} {
+			set := f == "sx_find" || f == "so_find"
 			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
   const s = %[1]s();
   if (s == null) return mix(BASIS, ERRV);
@@ -2037,8 +2111,9 @@ function drive_pre_match(x: ArrayBuffer, c: i32): u32 {
     case 6: return drive_sx_many(x, c);
     case 7: return drive_sx_mall(x, c);
     case 8: return drive_pre_match(x, c);
+    case 9: return drive_grp_groups(x, c);
   }
-  return drive_grp_groups(x, c);
+  return drive_so_find(x, c);
 }
 `
 }

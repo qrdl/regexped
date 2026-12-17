@@ -1079,7 +1079,14 @@ func TestStreamSetShapes(t *testing.T) {
 		{Name: "wide", ScanAll: "wsl", MatchAll: "wml", Regexps: wide, Streaming: on},
 		{Name: "dead", Find: "xf", MatchAny: "xma", ScanAny: "xsa", Regexps: []string{`[^\x00-\x{10FFFF}]`, `\z\A[^\x00-\x{10FFFF}]`}, Streaming: on},
 		{Name: "one", Find: "of", Regexps: []string{`abc`}, Streaming: on},
+		// Overlapping: bounded members; unbounded ones beside an empty match
+		// (a late member) and a word boundary.
+		{Name: "ovb", Find: "obf", Overlapping: true, Regexps: []string{`abc`, `b[0-9]`}, Streaming: on},
+		{Name: "ovu", Find: "ouf", Overlapping: true, Regexps: []string{`b+`, `x*`, `\bq[a-z]@`}, Streaming: unb},
 	}
+	yes := true
+	sets = append(sets, config.SetConfig{Name: "ovw", Find: "owf", Overlapping: true, Unicode: &yes,
+		Regexps: []string{`x*`, `é+`, `\pL+!`}, Streaming: unb})
 	cfg := config.BuildConfig{Sets: sets}
 	rep := &Reporter{}
 	w, err := CompileModule(cfg, rep)
@@ -1097,12 +1104,21 @@ func TestStreamSetShapes(t *testing.T) {
 	if s := m["nf"].Stream; len(s.ArmFlags) != 2 {
 		t.Errorf("nf: arm flags %v", s.ArmFlags)
 	}
+	// A bounded overlapping find sizes its notes itself; an unbounded one
+	// takes unbounded_buffer.
+	if s := m["obf"].Stream; s.NotesMax == 0 || s.NotesMax >= 64<<10 {
+		t.Errorf("obf: notes %d", s.NotesMax)
+	}
+	if s := m["ouf"].Stream; s.NotesMax != 64<<10 {
+		t.Errorf("ouf: notes %d", s.NotesMax)
+	}
 	var out strings.Builder
 	if err := rep.Write(&out, VerboseFull, VerbosePlain); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{`Set "notes"`, "capabilities: find (streams)", "members side by side", "notes:", "set_switch_window: no effect (one automaton)",
-		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input"} {
+		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input",
+		"overlapping: 2 anchored member automata, pending starts 16 bytes each", "overlapping: 3 anchored member automata"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the report lacks %q:\n%s", want, out.String())
 		}
@@ -1127,6 +1143,20 @@ func TestStreamSetEmitErrors(t *testing.T) {
 		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Regexps: []string{`a\w*z|a`, `b+`}, Streaming: st}}}
 		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.want, err)
+		}
+	}
+	// Overlapping: a member that can keep starts pending for ever and no
+	// unbounded_buffer; an unbounded_buffer below the stream's own floor.
+	for _, c := range []struct {
+		st   config.StreamingConfig
+		want string
+	}{
+		{config.StreamingConfig{On: true}, "can keep an unbounded number of them"},
+		{config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "32").MaxInputBuffer}, "is below the"},
+	} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Overlapping: true, Regexps: []string{`abc`, `b+`}, Streaming: c.st}}}
+		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("overlapping %s: %v", c.want, err)
 		}
 	}
 }

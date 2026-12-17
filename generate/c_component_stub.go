@@ -153,7 +153,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 	// before every entry's part.
 	for _, re := range cfg.Patterns {
 		if re.Streaming.On && (re.MatchFunc != "" || re.FindFunc != "" || re.GroupsFunc != "") {
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreamble(cfg))
 			break
 		}
 	}
@@ -256,7 +256,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 		cb.WriteString(cComponentAllocator())
 	}
 	if cfg.AnyStreaming() {
-		cb.WriteString(cComponentStreamErr)
+		cb.WriteString(cComponentStreamErrOf(cfg))
 	}
 	for _, p := range cparts {
 		cb.WriteString(p)

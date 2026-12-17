@@ -452,14 +452,21 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 	if !cfg.AnyStreaming() {
 		return "    enum error-code { out-of-memory, malformed-cache, out-of-order }\n"
 	}
-	return "    /// The stream cases: stream-finished — push or finish after finish;\n" +
+	// pending-starts-cap only where an overlapping set find streams: the
+	// enum is the interface's type, and every other config keeps it.
+	psc, pscCase := ".\n", ""
+	if cfg.AnyOverlappingStream() {
+		psc = "; pending-starts-cap —\n    /// more pending match starts than unbounded_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
+		pscCase = ", pending-starts-cap"
+	}
+	doc := "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
 		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
 		"    /// lower); unbounded-buffer-cap — more kept bytes than unbounded_buffer\n" +
 		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
-		"    /// attempt alive for more than 2 GiB, the stream is dead.\n" +
-		"    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old }\n"
+		"    /// attempt alive for more than 2 GiB, the stream is dead" + psc
+	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + " }\n"
 }
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.

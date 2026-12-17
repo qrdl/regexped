@@ -26,11 +26,19 @@ import (
 // errors.
 func goStreamShared(cfg config.BuildConfig) string {
 	ns := func(n string) string { return namespaced(cfg, n) }
+	// The overlapping set find stream's own error, only where one is.
+	epscVar, epscCase := "", ""
+	if cfg.AnyOverlappingStream() {
+		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		epscVar = fmt.Sprintf("\t// %s: an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.\n\t%s = errors.New(%q)\n",
+			ns("ErrPendingStartsCap"), ns("ErrPendingStartsCap"), e.msg)
+		epscCase = fmt.Sprintf("\tcase %d:\n\t\treturn %s\n", e.code, ns("ErrPendingStartsCap"))
+	}
 	return streamErrorText("{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
 		"{STEPNEED}", ns("StepNeedInput"), "{STEPDONE}", ns("StepDone"), "{SPAN}", ns("StreamSpan"),
 		"{EFIN}", ns("ErrStreamFinished"), "{EFLOOR}", ns("ErrBelowFloor"), "{EPOS}", ns("ErrPositionOverflow"),
 		"{ECAP}", ns("ErrUnboundedBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
-		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd).Replace(`// {STEPKIND} is what a stream's Step yields.
+		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd, "{EPSCVAR}", epscVar, "{EPSCCASE}", epscCase).Replace(`// {STEPKIND} is what a stream's Step yields.
 type {STEPKIND} int
 
 const (
@@ -69,7 +77,7 @@ var (
 	{ENOW} = errors.New("{MSG:RebaseNotNow}")
 	// {EOLD}: a match attempt has been alive for more than 2 GiB. The stream is dead.
 	{EOLD} = errors.New("{MSG:AttemptTooOld}")
-	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
+{EPSCVAR}	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
 	{ESTATUS} = errors.New("{STATUS}")
 )
 
@@ -87,7 +95,7 @@ func rxStreamError(code int32) error {
 		return {ENOW}
 	case {CODE:AttemptTooOld}:
 		return {EOLD}
-	}
+{EPSCCASE}	}
 	return {ESTATUS}
 }
 
