@@ -6006,8 +6006,8 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 	// lLiveState: the state the liveness exit last tested. The exit's answer
 	// is a function of the state alone (validMask is fixed for the call), so
 	// it is tested only when the walk ENTERS a state: a run that stays in one
-	// state — the long walks, and every byte of a dense match — pays a compare
-	// instead of the table load. Declared last, in a group of its own, so the
+	// state with no wanted accept pays a compare instead of the table load
+	// (bytes where a wanted member accepts pay nothing; see the exit). Declared last, in a group of its own, so the
 	// locals above keep their indices.
 	lLiveState := lBulkChunk
 	if haveDominants {
@@ -6312,29 +6312,6 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 
 	b = append(b, 0x20, lScanPos, 0x20, paramLen, 0x4F, 0x0D, 0x01) // pos>=len: br $done
 
-	// Liveness exit: stop when no pattern this call
-	// still WANTS can accept from here.
-	//
-	// `find` records extents rather than a bitmask, so unlike the probe there
-	// is no "already seen" set to subtract — the test is purely reachability
-	// against validMask. It fires only because B′'s preflight has already
-	// written a never-again sentinel into the gate of every pattern that
-	// matches nowhere, which the gate pre-mask then keeps out of validMask;
-	// without that this is the reverted Candidate A, costing every byte and
-	// never firing.
-	if p.futureOff != 0 {
-		b = append(b, 0x20, lState, 0x20, lLiveState, 0x47, 0x04, 0x40) // if the state changed
-		b = append(b, 0x20, lState, 0x21, lLiveState)
-		b = append(b, 0x41)
-		b = utils.AppendSLEB128(b, p.futureOff)
-		b = append(b, 0x20, lState, 0x41, 0x03, 0x74, 0x6A)
-		b = appendTableLoad64(b, tableMemIdx)
-		b = append(b, 0xA7) // i32.wrap_i64 — a bucket holds at most 32 patterns
-		b = append(b, 0x20, paramValidMask, 0x71)
-		b = append(b, 0x45, 0x0D, 0x02) // eqz -> br $done
-		b = append(b, 0x0B)
-	}
-
 	// Zero-width pre-transition accept checks (before consuming current byte).
 	b = emitWBCheck(b)
 	b = emitNLCheck(b)
@@ -6352,20 +6329,51 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 	b = append(b, 0x20, lBitsScratch, 0x20, paramValidMask, 0x71, 0x21, lBitsScratch) // mask with validMask
 	b = append(b, 0x20, lResult, 0x20, lBits, 0x84, 0x21, lResult)
 	// Per-pattern: if bit k in midAccept, update endPos_k = scanPos+1
-	b = emitIfBitsSet(b, lBitsScratch, func(b []byte) []byte {
-		for k := range patternIDs {
-			if k >= 32 {
-				break
-			}
-			bit := uint32(1) << uint(k)
-			b = append(b, 0x20, lBitsScratch, 0x41)
-			b = utils.AppendSLEB128(b, int32(bit))
-			b = append(b, 0x71, 0x04, 0x40)                                   // if bit k fired
-			b = append(b, 0x20, lScanPos, 0x41, 0x01, 0x6A, 0x21, endPosK(k)) // endPos_k = scanPos+1
-			b = append(b, 0x0B)
+	b = append(b, 0x20, lBitsScratch, 0x04, 0x40) // if bitsLocal != 0
+	for k := range patternIDs {
+		if k >= 32 {
+			break
 		}
-		return b
-	})
+		bit := uint32(1) << uint(k)
+		b = append(b, 0x20, lBitsScratch, 0x41)
+		b = utils.AppendSLEB128(b, int32(bit))
+		b = append(b, 0x71, 0x04, 0x40)                                   // if bit k fired
+		b = append(b, 0x20, lScanPos, 0x41, 0x01, 0x6A, 0x21, endPosK(k)) // endPos_k = scanPos+1
+		b = append(b, 0x0B)
+	}
+	if p.futureOff != 0 {
+		// Liveness exit: stop when no pattern this call still WANTS can
+		// accept from the state just entered.
+		//
+		// `find` records extents rather than a bitmask, so unlike the probe
+		// there is no "already seen" set to subtract — the test is purely
+		// reachability against validMask. It fires only because B′'s
+		// preflight has already written a never-again sentinel into the gate
+		// of every pattern that matches nowhere, which the gate pre-mask then
+		// keeps out of validMask; without that this is the reverted
+		// Candidate A, costing every byte and never firing.
+		//
+		// Tested only in the ELSE of the accept bits: a state where a wanted
+		// member accepts has it in its future, so the exit cannot fire there,
+		// and a run of accepting bytes pays nothing. At the loop's top it cost
+		// every byte a state-change test (overlap-shape-3 +3.8%, all of it
+		// recovered here). An exit here has read the byte at lScanPos, so it
+		// moves past it first, as the loop would have before the top's test.
+		b = append(b, 0x05)                                             // else
+		b = append(b, 0x20, lState, 0x20, lLiveState, 0x47, 0x04, 0x40) // if the state changed
+		b = append(b, 0x20, lState, 0x21, lLiveState)
+		b = append(b, 0x41)
+		b = utils.AppendSLEB128(b, p.futureOff)
+		b = append(b, 0x20, lState, 0x41, 0x03, 0x74, 0x6A)
+		b = appendTableLoad64(b, tableMemIdx)
+		b = append(b, 0xA7) // i32.wrap_i64 — a bucket holds at most 32 patterns
+		b = append(b, 0x20, paramValidMask, 0x71)
+		b = append(b, 0x45, 0x04, 0x40) // eqz; if
+		b = append(b, 0x20, lScanPos, 0x41, 0x01, 0x6A, 0x21, lScanPos)
+		b = append(b, 0x0C, 0x04) // br $done: if / if / else / loop / done
+		b = append(b, 0x0B, 0x0B)
+	}
+	b = append(b, 0x0B) // end if
 
 	// Dominant-state SIMD bulk-skip dispatch.
 	// Mirrors emitMatchBulkSkipDispatch's mid-accept channel but operates on
@@ -8615,11 +8623,11 @@ func emitEofHandlerNotes(b []byte,
 			b = append(b, 0x4E)             // i32.ge_s
 			b = append(b, 0x0D, foundDepth) // br_if → $found
 		}
-		b = nc.emitFailHook(b)
 		if eofSkipSafe {
+			b = nc.emitFailHook(b)
 			b = append(b, 0x0C, outerDepth+1) // br → $no_match
 		} else {
-			b = emitFindSwitchCheck(b, posLocal, attemptStartLocal, sw)
+			b = emitFailAndSwitch(b, nc, posLocal, attemptStartLocal, sw)
 			b = append(b, 0x20, attemptStartLocal)
 			b = append(b, 0x41, 0x01)
 			b = append(b, 0x6A)
@@ -8666,8 +8674,8 @@ func emitDeadHandlerNotes(b []byte,
 			b = append(b, 0x4E)             // i32.ge_s
 			b = append(b, 0x0D, foundDepth) // br_if → $found
 		}
-		b = nc.emitFailHook(b)
 		if skipSafeOnDead {
+			b = nc.emitFailHook(b)
 			// attempt_start = pos + 1. Skips intermediate attempts
 			// from K+1..pos-1 since they would also die at pos (or earlier).
 			b = append(b, 0x20, posLocal)
@@ -8675,7 +8683,7 @@ func emitDeadHandlerNotes(b []byte,
 			b = append(b, 0x6A)
 			b = append(b, 0x21, attemptStartLocal)
 		} else {
-			b = emitFindSwitchCheck(b, posLocal, attemptStartLocal, sw)
+			b = emitFailAndSwitch(b, nc, posLocal, attemptStartLocal, sw)
 			b = append(b, 0x20, attemptStartLocal)
 			b = append(b, 0x41, 0x01)
 			b = append(b, 0x6A)

@@ -458,9 +458,7 @@ func (t resolvedTree) minMaxLen() (minLen, maxLen int) {
 				totMax = sMax
 			}
 		}
-		if totMin < 0 {
-			totMin = 0
-		}
+		// re.Sub is not empty and no min is negative, so totMin is a sub's.
 		return totMin, totMax
 
 	case syntax.OpCapture:

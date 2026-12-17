@@ -174,7 +174,10 @@ regexped/
 │   │                          #   at ~29 fuel/byte (1.6-4 where the forward pass sits in a
 │   │                          #   state looping on nearly every byte, which it crosses
 │   │                          #   with emitDominantBulkSkip; up to 52 on input that
-│   │                          #   enters and leaves that state every byte); the
+│   │                          #   enters and leaves that state every byte; the backward
+│   │                          #   pass crosses an accepting state left on ≤ 4 bytes,
+│   │                          #   `[^\n]*` reversed, 16 bytes a probe then a byte loop,
+│   │                          #   emitBackRunLoops: greedy-3 late ERROR −30%); the
 │   │                          #   per-position find is 1-8 on ordinary
 │   │                          #   text but QUADRATIC on runs that keep an attempt alive
 │   │                          #   (`a*b` over a×N). classifyFind decides at compile time:
@@ -186,7 +189,9 @@ regexped/
 │   │                          #   tripping at 4 × advanced + 64 (checked BEFORE adding the
 │   │                          #   current walk, so one long failed walk cannot trip it;
 │   │                          #   a failed walk of <= 32 bytes is not charged at all, which
-│   │                          #   took bt-find-prefix from +14.5% to +5.4% fuel) and
+│   │                          #   took bt-find-prefix from +14.5% to +5.4% fuel; ONE such
+│   │                          #   test serves the counter and the notes' waste charge,
+│   │                          #   emitFailAndSwitch: −4.9%) and
 │   │                          #   handing over through a -3 sentinel the dispatcher consumes.
 │   │                          #   A HINT never keeps today's find unswitched: a hinted body
 │   │                          #   takes the counter too, and a prefer-no-match body's
@@ -887,8 +892,10 @@ regexped/
 │   │                          #   cycle of states some member can no longer accept from stops
 │   │                          #   once no still-wanted member can accept. Not sparse buckets.
 │   │                          #   Every frontend and fallback buckets too (bucketLivenessExit),
-│   │                          #   tested only when the walk ENTERS a new state: on every byte
-│   │                          #   it cost overlap-shape-3 +10.5%, on a state change +3.8%
+│   │                          #   tested only when the walk ENTERS a new state, and only
+│   │                          #   where no wanted member accepts (the else of the accept
+│   │                          #   bits): on every byte it cost overlap-shape-3 +10.5%, on
+│   │                          #   a state change +3.8%, now nothing on accepting bytes
 │   ├── region.go              # Set table-region allocation: the sequential blocks CompileSet lays out
 │   ├── set_anchored_union.go  # The ANCHORED union automaton serving match_any / match_all
 │   ├── set_bt.go              # Backtracking as the set fallback engine for members over max_dfa_states
@@ -2387,7 +2394,7 @@ compile — only to merge; a `component` build cannot finish without wasm-tools.
 
 ---
 
-**Last Updated:** 2026-12-15
+**Last Updated:** 2026-12-17
 **CLI commands:** `generate` (stubs, including `stub_type: wit`; the language is `stub_type`, else the extension of the path written — `-o`, else `stub_file`, generate.ForOutput), `compile` (a module, or a component + sibling `.wit` under `wasm_format: component`; makes the output directory), `merge` (`-o -` through a temp file), `check` (everything, nothing written, silent unless a report flag is given), `help [<command>]`, `--version` (debug.ReadBuildInfo). The config load also checks UTF-8 and every regexp's syntax at its line (config.checkUTF8 / checkRegexpSyntax). The report is `--verbose[=brief|full]` with `--verbose-format=plain|json` on `compile` and `check` (`compile/report.go`), to STDOUT — so `compile -o -` with either flag is a usage error. Set-composition diagnostics are its full level's set section. `--diag-json` was REMOVED (a usage error naming the replacement): its `CmdWriteDiagJSON` RE-RAN `CompileSet` rather than reading the real compile, and omitted the set's `LikelyMode` until 2026-09-02, reporting the NEUTRAL frontend whatever `hints:` said.
 **Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/streaming_perf.md` (streams against the whole-input exports, in fuel), `docs/memory.md` (the memory model of the three output kinds)
 **Set capabilities:** `match_any` / `match_all` (anchored, whole input, over dedicated non-leftmost-first automata), `scan_any` / `scan_all` (non-anchored; `scan_any` returns a bare pattern id and NO position, which is what lets it compile to a single union-automaton pass — 27 fuel/byte against 78; that pass serves any literal-less set up to 256 ids, in a narrow i64-accumulator form to 64 and a wide per-state-row form above it), `find` (positions and extents; gated per-pattern non-overlapping by default, `overlapping: true` for every-start enumeration — one signature, both take the gate array). Batching is `hints: [batch-find]` on the set, not a capability.

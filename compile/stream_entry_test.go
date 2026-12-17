@@ -417,6 +417,29 @@ func TestStreamSetProductOpsEOF(t *testing.T) {
 	}
 }
 
+// TestStreamProductSkipDeadPair: a product of `\Aab` and `\Acd` dies on
+// the byte after an exit byte that is not the member's second, so the pair
+// set is refused and the skip probes the exit set alone.
+func TestStreamProductSkipDeadPair(t *testing.T) {
+	cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "sf", Regexps: []string{`\Aab`, `\Acd`},
+		Streaming: config.StreamingConfig{On: true}}}}
+	ss, err := buildStreamSet(cfg, cfg.Sets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss.findProducts) == 0 {
+		t.Fatal("no product")
+	}
+	for _, p := range ss.findProducts {
+		if _, sk := planProductSkip(p); sk != nil && sk.pair {
+			t.Error("a pair probe over a product that dies")
+		}
+	}
+	if _, _, err := CompileFile(cfg, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func buildExistAutoTest(t *testing.T, p string) (*existAuto, resolvedProg) {
 	t.Helper()
 	pg, ok := streamProgFor(p, false)

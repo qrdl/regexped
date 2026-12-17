@@ -4116,6 +4116,21 @@ var findStrategyShapes = []struct {
 	// DFA branch starting with a literal): its specialised body carries no
 	// counter, so where its failed walks are unbounded it must not be used.
 	{`ab?c|x[a-z]*Y`, "x", "xY", nil},
+	// The backward pass's RUN LOOP (emitBackRunLoops): `[^\n]*` read backward
+	// crosses its run 16 bytes a probe, then byte by byte where fewer than 16
+	// are left above the floor; every start position puts the floor at every
+	// offset of a run. Exits at each lane of a chunk, runs of 0-40 bytes,
+	// several exit bytes, and a run reaching the input's start.
+	{`[^\n]*ERROR`, "ab", "ERROR", []string{
+		"ERROR\nERROR\nxERROR",
+		strings.Repeat("x", 15) + "\n" + strings.Repeat("y", 16) + "ERROR" + strings.Repeat("z", 17) + "\nERROR",
+		strings.Repeat("q", 40) + "\n" + strings.Repeat("r", 31) + "\n" + strings.Repeat("s", 33) + "ERROR",
+		"\n" + strings.Repeat("t", 47) + "ERROR\n",
+	}},
+	{`[^\n\r\t]*ERR`, "ab", "ERR", []string{
+		strings.Repeat("x", 20) + "\r" + strings.Repeat("y", 9) + "\t" + strings.Repeat("z", 18) + "ERR",
+		"\t\r\n" + strings.Repeat("w", 64) + "ERR\rERR",
+	}},
 }
 
 // TestFindStrategiesMatchGo drives every find strategy — today's find, the

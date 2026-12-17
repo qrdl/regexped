@@ -3412,6 +3412,7 @@ func TestUnicodeCharLoopSkipsValidate(t *testing.T) {
 	for _, pat := range []string{
 		`\p{Cyrillic}+`, `\pL+`, `\p{Han}+`, `[\x{0400}-\x{047F}]+`, `x\p{Cyrillic}*,`, `\pL{3,}1`,
 		`[\x{0800}-\x{FFFF}]+`, `[\x{40000}-\x{FFFFF}]+`, `\pL+=\pL+`, `(?m:\pL+$)`,
+		`[a-zа-я]+`, `(?m)[а-я]+$`, // partial leads (charLoopPairs) with ASCII members, and with a (?m)$ accept
 	} {
 		for _, e := range []config.PatternEntry{{Name: "p", Regexp: pat, FindFunc: "f"}, {Name: "p", Regexp: pat, MatchFunc: "m"}} {
 			rep := &Reporter{}
@@ -3425,13 +3426,13 @@ func TestUnicodeCharLoopSkipsValidate(t *testing.T) {
 			rep.End()
 			var sb strings.Builder
 			rep.Render(&sb)
-			// The note comes from the emitter (dominantInfo.emitted). Two of
-			// these finds run no skip — their literal-anchored and
+			// The note comes from the emitter (dominantInfo.emitted). Three of
+			// these finds run no skip. The first two's literal-anchored and
 			// start-anywhere bodies over 16-bit tables do not take one:
 			// measured 39.8 and 53.6 fuel/byte over a 32 KB Cyrillic run
 			// against 4.3 for their match bodies — and the layout-based note
-			// used to say they did.
-			noFindSkip := pat == `\pL{3,}1` || pat == `(?m:\pL+$)`
+			// used to say they did. `(?m)[а-я]+$`'s find is a Teddy prefix scan.
+			noFindSkip := pat == `\pL{3,}1` || pat == `(?m:\pL+$)` || pat == `(?m)[а-я]+$`
 			if e.FindFunc != "" && strings.Contains(sb.String(), "SIMD bulk skip") == noFindSkip {
 				t.Errorf("%s: find skip reported %v, want %v:\n%s", pat, !noFindSkip, noFindSkip, sb.String())
 			}
@@ -4619,6 +4620,11 @@ func TestLitAltACShapes(t *testing.T) {
 		t.Errorf("3,000 words: not the compressed Aho-Corasick find:\n%s", b.String())
 	}
 	keywords := `(?:abc|bcd|cde|def|efg|fgh|ghi|hij|ijk)`
+	var trie []string // 4,500 literals of 23 bytes, no shared tail: over 65,536 nodes
+	for i := 0; i < 4500; i++ {
+		trie = append(trie, fmt.Sprintf("%c%c%c%s", 'a'+i%26, 'a'+(i/26)%26, 'a'+(i/676)%26, strings.Repeat("z", 20)))
+	}
+	bigTrie := strings.Join(trie, "|")
 	for _, c := range []struct {
 		pat    string
 		budget int
@@ -4629,6 +4635,8 @@ func TestLitAltACShapes(t *testing.T) {
 		{`(?:a.c|bcd|cde|def|efg|fgh|ghi|hij|ijk)`, litAltACBudget, false},
 		{keywords, 1, false},
 		{`(?:abc|abd|abe)`, litAltACBudget, false}, // one first byte
+		{`(?:abc|bcd|cde|def|efg|fgh|ghi|hij|[a-z][a-z][a-z][a-z])`, litAltACBudget, false}, // a branch of 26^4 literals
+		{bigTrie, litAltACBudget, false}, // a trie over acMaxNodes
 	} {
 		rp, err := resolvePattern(c.pat, nil, &CompileOptions{})
 		if err != nil {

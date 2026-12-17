@@ -384,7 +384,11 @@ byte that can begin or continue a match, as in `a*b`, `.*foo\d` or
 with the SIMD bulk skip the ordinary DFA bodies use, at 1.6-4 instructions per
 byte; input that enters and leaves the state on every byte costs up to 52
 instead (`ERROR\w*y|WARN\w*z` over ` E`×N). A pattern opening with a word-class
-repeat (`\w+@\w+`) has no such state on prose and stays at 29. The passes for
+repeat (`\w+@\w+`) has no such state on prose and stays at 29. The backward
+pass crosses a long match the same way where the reversed pattern loops in an
+accepting state that few bytes leave (`[^\n]*` read backward): 16 bytes at a
+time to the nearest exit byte, about 1.4 instructions per byte against 31,
+and a byte loop under 16 bytes. The passes for
 a pattern with an assertion cost 34-45. It also walks each match twice, where
 the ordinary find costs 1-8 on text its SIMD skip can leap over — so it is not
 a replacement. The compiler picks per pattern, at compile time:

@@ -2026,3 +2026,36 @@ func TestPrefixScanCharProbe(t *testing.T) {
 		}
 	}
 }
+
+// TestBackwardRunLoopWhereItApplies: the start-anywhere backward pass takes a
+// run loop (emitBackRunLoops, and its v128 local) where the reversed pattern
+// loops in an accepting state left on at most maxBackRunExits bytes, and only
+// there. Five such states take the first maxForwardBulkSkipStates (the
+// state limit raised so the forward pass builds).
+func TestBackwardRunLoopWhereItApplies(t *testing.T) {
+	for pat, want := range map[string]bool{
+		`[^\n]*ERROR`:     true,
+		`[^\n\r\t]*ERR`:   true,
+		`[^\n\r\t\f\v]*E`: false, // five exits
+		`[a-z]+@`:         false, // the loop is left on 230 bytes
+		`ERROR[^\n]*`:     false, // the loop is not reached backward from an accept
+		`[^\n]*A1|[^\r]*B1|[^\t]*C1|[^ ]*D1|[^,]*E1`: true,
+	} {
+		opts := CompileOptions{ForceByteMode: true, MaxDFAStates: 60000}
+		rp, err := resolvePattern(pat, nil, &opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sa, ok := buildStartAnywherePasses(rp, opts, 0, align8, nil)
+		if !ok {
+			t.Fatalf("%s: no start-anywhere passes", pat)
+		}
+		_, n, err := utils.DecodeULEB128(sa.revBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sa.revBody[n] == 2; got != want { // local groups: i32s, then the v128
+			t.Errorf("%s: backward run loop %v, want %v", pat, got, want)
+		}
+	}
+}

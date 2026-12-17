@@ -823,6 +823,22 @@ func TestStreamPrefix(t *testing.T) {
 // nearest; none of one byte, none at the start, none a match can avoid or
 // reach after a loop.
 func TestStreamInnerLiteral(t *testing.T) {
+	// literalByte on instructions no corpus pattern hands it in this shape.
+	fold := uint32(syntax.FoldCase)
+	for _, c := range []struct {
+		in       syntax.Inst
+		b        byte
+		fold, ok bool
+	}{
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{'a', 'b'}, Arg: fold}, 0, false, false},     // folded, a range
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{'s', 's', 0x17F, 0x17F}}, 's', false, true}, // U+017F is no byte
+		{syntax.Inst{Op: syntax.InstRune1, Rune: []rune{0x100}}, 0, false, false},                  // above 0xFF
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{0xE9}, Arg: fold}, 0, false, false},         // a fold the scan does not know
+	} {
+		if b, f, ok := literalByte(&c.in); b != c.b || f != c.fold || ok != c.ok {
+			t.Errorf("literalByte(%v %q): %q %v %v, want %q %v %v", c.in.Op, c.in.Rune, b, f, ok, c.b, c.fold, c.ok)
+		}
+	}
 	for _, c := range []struct {
 		re, lit, fold string // fold: "x" per folded byte, "." per exact one
 		lead          int32
@@ -1087,6 +1103,10 @@ func TestStreamSetShapes(t *testing.T) {
 	yes := true
 	sets = append(sets, config.SetConfig{Name: "ovw", Find: "owf", Overlapping: true, Unicode: &yes,
 		Regexps: []string{`x*`, `é+`, `\pL+!`}, Streaming: unb})
+	// The idle skip's probe: with the byte after a stop byte where few bytes
+	// follow a start (xyz, qrs), alone where nearly any byte does (e[^q]x).
+	sets = append(sets, config.SetConfig{Name: "ovp", Find: "opf", Overlapping: true, Regexps: []string{`xyz`, `qrs`}, Streaming: on},
+		config.SetConfig{Name: "ovs", Find: "osf", Overlapping: true, Regexps: []string{`e[^q]x`, `t[^q]y`}, Streaming: on})
 	cfg := config.BuildConfig{Sets: sets}
 	rep := &Reporter{}
 	w, err := CompileModule(cfg, rep)
@@ -1118,7 +1138,8 @@ func TestStreamSetShapes(t *testing.T) {
 	}
 	for _, want := range []string{`Set "notes"`, "capabilities: find (streams)", "members side by side", "notes:", "set_switch_window: no effect (one automaton)",
 		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input",
-		"overlapping: 2 anchored member automata, pending starts 16 bytes each", "overlapping: 3 anchored member automata"} {
+		"overlapping: 2 anchored member automata, pending starts 16 bytes each", "overlapping: 3 anchored member automata",
+		"to the 2 bytes a member can start on followed by one of", "to the 2 bytes a member can start on (SIMD probe)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the report lacks %q:\n%s", want, out.String())
 		}
@@ -1157,6 +1178,21 @@ func TestStreamSetEmitErrors(t *testing.T) {
 		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Overlapping: true, Regexps: []string{`abc`, `b+`}, Streaming: c.st}}}
 		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("overlapping %s: %v", c.want, err)
+		}
+	}
+	// Two such members are named together; a member over max_states is named
+	// with the automaton it could not build.
+	for _, c := range []struct {
+		regexps []string
+		st      config.StreamingConfig
+		want    string
+	}{
+		{[]string{`a[a-z]*`, `b[0-9]*`}, config.StreamingConfig{On: true}, "members regexps[0]"},
+		{[]string{`[a-z]{3}x`, `q`}, config.StreamingConfig{On: true, MaxStates: 2}, "its streaming overlapping find automaton"},
+	} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Overlapping: true, Regexps: c.regexps, Streaming: c.st}}}
+		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("overlapping %v: %v, want %q", c.regexps, err, c.want)
 		}
 	}
 }
