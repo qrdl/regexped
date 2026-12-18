@@ -30,7 +30,8 @@ import (
 //	@0  I's address   @4  I's capacity   @8  the bytes I holds
 //	@12 N's address   @16 N's capacity   @20 dead: the error-code + 1, 0 alive
 //	@24 A, then B 8-aligned after it; a find stream's next result area
-//	    (16 bytes) 8-aligned after B
+//	    (16 bytes) 8-aligned after B; a groups stream's lowered results
+//	    after that (streamGroupsAreaBytes)
 //
 // A stream that could not get memory for its notes is DEAD (E11 (b)): every
 // later call answers out-of-memory. A push that cannot grow I answers
@@ -51,20 +52,20 @@ const (
 
 // The stream cases of the WIT error-code, after the three every interface
 // has (generate/wit.go): out-of-memory 0, malformed-cache 1, out-of-order 2,
-// then stream-finished 3 … attempt-too-old 8 — abi.StreamFinished (−12) …
-// abi.StreamAttemptTooOld (−17) in order.
+// then stream-finished 3 … pending-starts-cap 9 — abi.StreamFinished (−12) …
+// abi.StreamPendingStartsCap (−18) in order.
 const (
 	errCodeOutOfMemory  = 0
 	errCodeStreamFirst  = 3
 	streamCodeFirst     = abi.StreamFinished
-	streamCodeLast      = abi.StreamAttemptTooOld
+	streamCodeLast      = abi.StreamPendingStartsCap
 	streamFindStepAreaB = 16
 )
 
 func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // bounded by checkStreamLayout
 func (e *streamExport) repBytes() int32 {
 	if !e.oneShot {
-		return e.nextAreaOff() + streamFindStepAreaB
+		return e.groupsAreaOff() + int32(streamGroupsAreaBytes(e.size)) //nolint:gosec // bounded by checkStreamLayout
 	}
 	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // bounded by checkStreamLayout
 }
@@ -74,6 +75,21 @@ func (e *streamExport) repBytes() int32 {
 // and its ok discriminant always written).
 func (e *streamExport) nextAreaOff() int32 {
 	return (e.bOff() + int32(e.size.OutBytes) + 7) &^ 7 //nolint:gosec // bounded by checkStreamLayout
+}
+
+// groupsAreaOff is where a groups stream's next lowers its results: the
+// list of results — (address, length) of each one's groups, 8 bytes — then
+// each one's groups, option<tuple<u32, u32>> of 12 bytes (@0 the option, @4
+// start, @8 end).
+func (e *streamExport) groupsAreaOff() int32 { return e.nextAreaOff() + streamFindStepAreaB }
+
+// streamGroupsAreaBytes is a groups stream's lowered results' bytes in a
+// component (groupsAreaOff); 0 for every other stream.
+func streamGroupsAreaBytes(sz StreamSize) int64 {
+	if sz.Groups == 0 {
+		return 0
+	}
+	return int64(sz.ResultsPerCall) * (8 + 12*int64(sz.Groups))
 }
 
 // coreFn is the absolute index of the export's k-th core function.
@@ -799,16 +815,101 @@ func (c *streamComp) next() []byte {
 	w.get(lSz)
 	errOut(w, lArea, 4, lT)
 	w.end()
-	// Results: their list is B's entries where they are (the same layout).
+	// Results: a find stream's list is B's entries where they are (the same
+	// layout); a groups stream's is lowered into its area.
 	w.get(lArea)
 	w.i32(0)
 	w.op(0x3A, 0x00, 0x04)
 	w.get(lArea)
-	b()
+	if e.size.Groups > 0 {
+		c.lowerGroups(w, lR)
+	} else {
+		b()
+	}
 	w.b = st32(w.b, 8)
 	w.get(lArea)
 	w.get(lR)
 	w.b = st32(w.b, 12)
 	w.get(lArea)
 	return w.endBody()
+}
+
+// lowerGroups lowers the lr results in B into the groups area
+// (groupsAreaOff) and pushes the list's address: for each result, its
+// groups as options — none where the start is abi.StreamGroupNone.
+func (c *streamComp) lowerGroups(w *wbuf, lr uint32) {
+	const pRep = 0
+	e := c.e
+	groups := int32(e.size.Groups)                              //nolint:gosec // a small count
+	inner := e.groupsAreaOff() + 8*int32(e.size.ResultsPerCall) //nolint:gosec // bounded by checkStreamLayout
+	var lK, lSrc, lDst, lG, lV uint32
+	w.i32s(&lK, &lSrc, &lDst, &lG, &lV)
+	w.get(pRep)
+	w.i32(e.bOff())
+	w.op(0x6A)
+	w.set(lSrc)
+	w.get(pRep)
+	w.i32(inner)
+	w.op(0x6A)
+	w.set(lDst)
+	w.i32(0)
+	w.set(lK)
+	brk := w.block()
+	l := w.loop()
+	w.get(lK)
+	w.get(lr)
+	w.op(0x4F) // ge_u
+	w.brIf(brk)
+	// The result's list entry: its groups' address and count.
+	w.get(pRep)
+	w.get(lK)
+	w.i32(3)
+	w.op(0x74, 0x6A) // shl; add
+	w.tee(lV)
+	w.get(lDst)
+	w.b = st32(w.b, e.groupsAreaOff())
+	w.get(lV)
+	w.i32(groups)
+	w.b = st32(w.b, uint32(e.groupsAreaOff()+4)) //nolint:gosec // bounded by checkStreamLayout
+	w.i32(0)
+	w.set(lG)
+	gbrk := w.block()
+	gl := w.loop()
+	w.get(lG)
+	w.i32(groups)
+	w.op(0x46)
+	w.brIf(gbrk)
+	w.get(lDst)
+	w.get(lSrc)
+	w.b = ld32(w.b, 0)
+	w.tee(lV)
+	w.i32(-1)
+	w.op(0x47)             // ne: the group took part
+	w.op(0x3A, 0x00, 0x00) // i32.store8
+	w.get(lDst)
+	w.get(lV)
+	w.b = st32(w.b, 4)
+	w.get(lDst)
+	w.get(lSrc)
+	w.b = ld32(w.b, 4)
+	w.b = st32(w.b, 8)
+	for _, x := range [][2]uint32{{lSrc, 8}, {lDst, 12}, {lG, 1}} {
+		w.get(x[0])
+		w.i32(int32(x[1])) //nolint:gosec // small
+		w.op(0x6A)
+		w.set(x[0])
+	}
+	w.br(gl)
+	w.end()
+	w.end()
+	w.get(lK)
+	w.i32(1)
+	w.op(0x6A)
+	w.set(lK)
+	w.br(l)
+	w.end()
+	w.end()
+	w.get(pRep)
+	w.i32(e.groupsAreaOff())
+	w.op(0x6A)
 }

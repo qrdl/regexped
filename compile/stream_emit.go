@@ -72,7 +72,10 @@ const smMaxSkips = 8
 type patternStream struct {
 	match matchStream     // a streaming match_func, nil without one
 	find  *streamFindEmit // a streaming find_func, nil without one
-	set   *setStreams     // a streaming set's exports (stream_set_emit.go)
+	// groups: a streaming groups_func, nil without one — a find stream
+	// whose results carry the capture groups (streamFindEmit.groups).
+	groups *streamFindEmit
+	set    *setStreams // a streaming set's exports (stream_set_emit.go)
 }
 
 // streamMatchEmit is a streaming match_func: its tables, laid out, and what
@@ -129,6 +132,9 @@ type StreamSize struct {
 	// the match is decided, and a push that answers nothing writes the KEEP
 	// COUNT to out (rebase's floor), which step's NEED INPUT carries.
 	Prefix bool
+	// Groups: a groups_func stream's group count, group 0 included (Answer
+	// StreamAnswerGroups); 0 for every other stream.
+	Groups int
 }
 
 // StreamAnswer is what a stream's out holds.
@@ -145,6 +151,10 @@ const (
 	StreamAnswerIDs
 	// StreamAnswerSetFind: a set find's {id, start, end} entries.
 	StreamAnswerSetFind
+	// StreamAnswerGroups: a groups_func stream's entries, each Groups ×
+	// {start, end} (abi.StreamGroupsEntryBytes), abi.StreamGroupNone for a
+	// group that took no part.
+	StreamAnswerGroups
 )
 
 // size is the match_func stream's StreamSize.
@@ -237,7 +247,7 @@ func skipStatesFirst(a *anchoredAuto) (*anchoredAuto, [][]byte) {
 }
 
 // The function slots a pattern's streams add, laid out after every other:
-// match_func's, then find_func's.
+// match_func's, then find_func's, then groups_func's.
 func (p *compiledPattern) streamSlots() []funcSlotKind {
 	if p.stream == nil {
 		return nil
@@ -247,6 +257,9 @@ func (p *compiledPattern) streamSlots() []funcSlotKind {
 		out = append(out, slotStreamMatchOpen, slotStreamMatchPush, slotStreamMatchFinish, slotStreamMatchRebase)
 	}
 	if p.stream.find != nil {
+		out = append(out, streamFindSlots...)
+	}
+	if p.stream.groups != nil {
 		out = append(out, streamFindSlots...)
 	}
 	if st := p.stream.set; st != nil {
@@ -291,6 +304,9 @@ func (p *compiledPattern) streamList() []streamExport {
 	if f := p.stream.find; f != nil {
 		add("find_func", f.export, f.size(), len(streamFindSlots))
 	}
+	if f := p.stream.groups; f != nil {
+		add("groups_func", f.export, f.size(), len(streamFindSlots))
+	}
 	if st := p.stream.set; st != nil {
 		for _, e := range st.oneShots {
 			add(e.field, e.export, e.size(), 3)
@@ -309,7 +325,7 @@ func (p *compiledPattern) streamList() []streamExport {
 // component adapter a signed one — so it must not pass
 // config.MaxStreamLayoutBytes.
 func streamLayoutBytes(sz StreamSize) int64 {
-	n := int64(srA) + (int64(sz.StateBytes)+7)&^7 + (int64(sz.OutBytes)+7)&^7 + streamFindStepAreaB
+	n := int64(srA) + (int64(sz.StateBytes)+7)&^7 + (int64(sz.OutBytes)+7)&^7 + streamFindStepAreaB + streamGroupsAreaBytes(sz)
 	return n + 8*((int64(sz.IDSpace)+63)/64)
 }
 
@@ -350,7 +366,7 @@ func streamTypesFor(patterns []*compiledPattern) streamTypes {
 	for _, p := range patterns {
 		if p.stream != nil {
 			t.oneShotPush = t.oneShotPush || p.stream.match != nil
-			t.find = t.find || p.stream.find != nil
+			t.find = t.find || p.stream.find != nil || p.stream.groups != nil
 			if st := p.stream.set; st != nil {
 				t.oneShotPush = t.oneShotPush || len(st.oneShots) > 0
 				t.find = t.find || st.find != nil
@@ -373,6 +389,9 @@ func (p *compiledPattern) appendStreamBodies(cs []byte, tableMemIdx, base int) [
 		cs = appendCodeEntry(cs, m.rebaseBody())
 	}
 	if f := p.stream.find; f != nil {
+		cs = f.appendBodies(cs, tableMemIdx)
+	}
+	if f := p.stream.groups; f != nil {
 		cs = f.appendBodies(cs, tableMemIdx)
 	}
 	if st := p.stream.set; st != nil {
@@ -718,29 +737,37 @@ func (p *compiledPattern) addStreamMatch(re config.PatternEntry, rp resolvedPatt
 	return nil
 }
 
-// addStreamFind gives p re's streaming find_func, its tables laid out after
-// p's, and records it in rep's open pattern.
-func (p *compiledPattern) addStreamFind(re config.PatternEntry, rp resolvedPattern, rep *Reporter) error {
+// addStreamFind gives p re's streaming find_func — groups_func when groups —
+// its tables laid out after p's, and records it in rep's open pattern.
+func (p *compiledPattern) addStreamFind(re config.PatternEntry, rp resolvedPattern, rep *Reporter, groups bool) error {
 	t, err := rp.parse() // a stream-only entry: nothing before parsed it
 	if err != nil {
 		return err
 	}
 	pg, _ := compileProg(t) // syntax.Compile never fails (see detectUnicodeRune)
-	f, seg, end, err := buildStreamFindEmit(re, pg, (p.tableEnd+3)&^3)
+	of, auto := "find_func", "find, leftmost-first"
+	if groups {
+		of, auto = "groups_func", "find, leftmost-first, capture registers"
+	}
+	f, seg, end, err := buildStreamFindEmit(re, pg, (p.tableEnd+3)&^3, groups)
 	if err != nil {
 		return err
 	}
 	if p.stream == nil {
 		p.stream = &patternStream{}
 	}
-	p.stream.find = f
+	if groups {
+		p.stream.groups = f
+	} else {
+		p.stream.find = f
+	}
 	p.dataBytes = append(p.dataBytes, seg...)
 	p.dataSegCount++
 	p.tableEnd = end
 	if rep != nil && rep.cur != nil {
 		sz := f.size()
-		rep.cur.Streams = append(rep.cur.Streams, ReportStream{Export: f.export, Of: "find_func", Shape: "find",
-			Automaton: "find, leftmost-first", States: len(f.auto.states), Classes: f.auto.nclass(),
+		rep.cur.Streams = append(rep.cur.Streams, ReportStream{Export: f.export, Of: of, Shape: "find",
+			Automaton: auto, States: len(f.auto.states), Classes: f.auto.nclass(),
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: f.readPast, InputMin: sz.InputMin,
 			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
 			Unbounded:      f.unbounded, NotesRecordBytes: int(f.recBytes), NotesMaxBytes: sz.NotesMax,

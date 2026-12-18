@@ -209,4 +209,8 @@ func TestStreamCodesAreDistinct(t *testing.T) {
 	if StreamOutMinBytes < StreamMatchEndBytes {
 		t.Errorf("the answer area (%d) cannot hold an end (%d)", StreamOutMinBytes, StreamMatchEndBytes)
 	}
+	// A groups_func result with only group 0 is a find result.
+	if StreamGroupsEntryBytes(1) != StreamFindEntryBytes || StreamGroupsEntryBytes(3) != 24 {
+		t.Errorf("groups entries: %d, %d", StreamGroupsEntryBytes(1), StreamGroupsEntryBytes(3))
+	}
 }

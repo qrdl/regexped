@@ -310,7 +310,7 @@ export instead of the whole-input function — the same API in a module build an
 a component build:
 
 ```rust
-pub fn error_lines() -> Result<ErrorLinesStream>   // find_func; also a set's find
+pub fn error_lines() -> Result<ErrorLinesStream>   // find_func; also groups_func, a set's find
 pub fn word() -> Result<WordStream>                // match_func; also scan_*/match_*
 
 impl ErrorLinesStream {
@@ -324,6 +324,7 @@ impl ErrorLinesStream {
 | Export | Type | `step` yields |
 |---|---|---|
 | `find_func` | `<Func>Stream` | `Step<(usize, usize)>`: a match's (start, end) |
+| `groups_func` | `<Func>Stream` | `Step<Vec<Option<Span>>>`: every group of a match, as the whole-input iterator's item (index 0 the match, `None` for a group that took no part; the `<func>_count` / `<func>_<name>` constants index it) |
 | set `find` | `<Find>Stream` | `Step<SetMatch>` |
 | `match_func` | `<Func>Stream` | `Step<usize>`: the input's end, after `finish` |
 | `match_func` with `match_prefix` | `<Func>Stream` | `Step<usize>`: the match's end, once decided |
@@ -337,7 +338,8 @@ free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,
 `StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
-`RebaseNotNow`, `AttemptTooOld`. A synchronous loop is
+`RebaseNotNow`, `AttemptTooOld`, and — only in a config with an overlapping
+streaming set — `PendingStartsCap`. A synchronous loop is
 [stream-errors](../examples/wasmtime/rust/stream-errors); an async one, with
 `futures`, [secrets-stream](../examples/node/secrets-stream).
 

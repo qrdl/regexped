@@ -293,15 +293,18 @@ An entry with [`streaming:`](streaming.md) gets a STREAM opener per
 streamable export instead of the whole-input function:
 
 ```js
-const s = error_lines();      // find_func; also a set's find, match_func, scan_*/match_*
+const s = error_lines();      // find_func; also groups_func, a set's find, match_func, scan_*/match_*
 s.push(chunk)                 // string | Uint8Array → units or bytes taken, or PUSH_COMPLETE
 s.step()                      // { kind: STEP_MATCH, start, end } | { kind: STEP_NEED_INPUT, keep } | { kind: STEP_DONE }
 s.finish()
-s.rebase(y)                   // find streams and match_func only
+s.rebase(y)                   // find streams (find_func, groups_func, a set's find) and match_func only
 s.close()                     // MANDATORY — or `using s = error_lines()`
 ```
 
-A set's `find` step adds `id`; `match_func`'s gives `end`; `scan_*` and
+A set's `find` step adds `id`; a `groups_func`'s gives `groups` in place of
+`start` and `end` — the whole-input generator's item: `groups[i]` is
+`[start, end]`, `null` for a group that took no part, group 0 the match, and
+`<func>_indices` names them; `match_func`'s gives `end`; `scan_*` and
 `match_*` give `id`. A `match_func` with [`match_prefix: true`](cli.md#match_prefix--a-match-from-the-first-byte) streams the same way, but its answer — the match's end — comes from the push that decides it, and its NEED INPUT carries a keep count too: rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-the-first-byte)). `push` returns how much it took — fewer than the chunk
 when the input buffer is at `max_input_buffer`: step, then push the rest — or
 `PUSH_COMPLETE` once nothing more can be reported. Errors are THROWN, with a

@@ -695,7 +695,10 @@ type compiledPattern struct {
 	saFwdBody     []byte
 	saRevBody     []byte
 	switchN       int32
-	backStampP1   int32
+	// switchChargeAll: the literal-anchored bodies' counter charges every
+	// failed walk (switchChargesEveryWalk).
+	switchChargeAll bool
+	backStampP1     int32
 	// saBT is what a switch hands over to when the start-anywhere find cannot
 	// be built for the pattern (an empty-width assertion, or an automaton over
 	// the limits): the Backtracking find, linear per call, laid out in
@@ -1580,20 +1583,35 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	body := re
 	streamMatch := re.Streaming.On && re.MatchFunc != ""
 	streamFind := re.StreamsFind()
+	streamGroups := re.StreamsGroups()
 	if streamMatch {
 		body.MatchFunc = ""
 	}
 	if streamFind {
 		body.FindFunc = ""
 	}
+	if streamGroups {
+		body.GroupsFunc = ""
+	}
 	p, err := compilePatternBody(body, tableBase, forceGroupsEngine, buildOpts, &rp)
 	if err == nil && p != nil && streamMatch {
 		err = p.addStreamMatch(re, rp, buildOpts.report())
 	}
 	if err == nil && p != nil && streamFind {
-		err = p.addStreamFind(re, rp, buildOpts.report())
+		err = p.addStreamFind(re, rp, buildOpts.report(), false)
 	}
-	if err == nil && p != nil && (streamMatch || streamFind) {
+	if err == nil && p != nil && streamGroups {
+		// The whole-input groups_func's refusal, on the same program.
+		if t, perr := rp.parse(); perr == nil {
+			if mp, _ := compileProg(t); mp.prog.NumCap <= 2 {
+				err = fmt.Errorf("groups_func %q: %w", re.GroupsFunc, ErrNoCaptureGroup)
+			}
+		}
+		if err == nil {
+			err = p.addStreamFind(re, rp, buildOpts.report(), true)
+		}
+	}
+	if err == nil && p != nil && (streamMatch || streamFind || streamGroups) {
 		err = p.checkStreamLayout(re.Owner())
 	}
 	if tl := (*btTooLarge)(nil); body.FindFunc == "" && errors.As(err, &tl) {
@@ -1613,7 +1631,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 			rep.Reason("failed — " + err.Error())
 		case body.MatchFunc != "" || body.FindFunc != "" || body.GroupsFunc != "":
 			rep.Reason("specialised body — no general engine (literal-chain family)")
-		case streamMatch || streamFind:
+		case streamMatch || streamFind || streamGroups:
 			rep.Reason("streaming only — no whole-input export")
 		default:
 			rep.Reason("none — set member only, or declares no *_func")
@@ -1624,7 +1642,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	}
 	p.label = re.DisplayName()
 	p.startRule = startRuleFor(rp)
-	if re.GroupsFunc != "" {
+	if body.GroupsFunc != "" {
 		p.declGroups = declaredGroups(re.Regexp)
 	}
 	// What a search keeps in the caller's block, and the tables the pattern
@@ -2969,6 +2987,7 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 					}
 					if sw.buildSwitchHandover(rp, utils.PageAlign(l.tableEnd), table, patMandLit, buildOpts, handoverNotesReq(notesAt, buildOpts)) {
 						l.switchN = switchNFor(buildOpts)
+						l.switchChargeAll = switchChargesEveryWalk(why)
 						if sw.saNotes != nil && l.notes != nil {
 							// One record per position holds both automata's rows.
 							l.notes.stride = sw.saNotes.stride
@@ -3034,6 +3053,7 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 					sw = &compiledPattern{}
 					if sw.buildSwitchHandover(rp, utils.PageAlign(p.tableEnd), table, patMandLit, buildOpts, handoverNotesReq(p.notes.bytesPerPos(), buildOpts)) {
 						p.switchN = switchNFor(buildOpts)
+						p.switchChargeAll = switchChargesEveryWalk(why)
 						if sw.saNotes != nil {
 							if p.notes == nil {
 								p.notes = &notesPlan{search: buildOpts.globals.SearchRef()}

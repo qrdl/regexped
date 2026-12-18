@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/utils"
@@ -17,6 +18,14 @@ import (
 // The match function body is not stored here — it is built at assemble time
 // (when function-table indices are known) by emitSetMatchFnFinal.
 type compiledSet struct {
+	// triggerIDs: the split members whose literal prefix stays in the buckets
+	// as a TRIGGER (set_split.go "Triggers"); trigDone, per such id, the
+	// global the kept `scan_any` walk marks its member's search run in, and
+	// trigHitIdx the hidden trigHit function that search is, by id.
+	triggerIDs map[int]bool
+	trigDone   map[int]uint32
+	trigHitIdx map[int]int
+
 	// err is a member that fits no engine (setFailure): the set does not
 	// compile. Every caller of CompileSet that builds a module checks it.
 	err error
@@ -876,9 +885,13 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	if len(spec.Patterns) > 0 {
 		diag.Mode = spec.Patterns[0].rp.modeName() // one mode for the whole set
 	}
-	// full is the whole set; spec, from here on, is what the buckets serve.
+	// full is the whole set; spec, from here on, is what the buckets serve —
+	// with a trigger member's pseudo-member in its place (set_split.go
+	// "Triggers"). keptNT is spec without them: what a union automaton serves.
 	full := spec
-	spec = keptSpec(full, splitIndices(split))
+	keptNT := keptSpec(full, splitIndices(split))
+	spec = keptNT
+	trig := triggerPseudos(full, split, prefixPool, suffixPool)
 	// A split BATCHING set gets no answer cache: its batch entry serves the
 	// cache itself, without calling the worker the merge lives in, so a
 	// cache would answer for the kept members alone.
@@ -894,6 +907,16 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	// escape — so it returns a COUNT and leaves the matching GLOBAL ids in the
 	// bucket's scratch, which emitRecordSparseProbe reads back.
 	opts.AllowSparseAccept = true
+	if len(trig) > 0 {
+		// A trial packing decides whether the triggers fit; packing is
+		// compile time only.
+		ts := keptSpecTrig(full, splitIndices(split), trig)
+		if triggersFit(ts, trig, binPack(ts.Patterns, opts, &SetDiag{}), opts) {
+			spec = ts
+		} else {
+			trig = nil
+		}
+	}
 	// Only find and the scan pair read these buckets: the anchored pair has a
 	// packing of its own (compileAnchoredBuckets / the anchored union), so a
 	// set declaring neither gets none — their tables were 34,282 of a
@@ -928,6 +951,9 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	globalIDOf := make(map[*PatternInfo]int, len(full.Patterns))
 	for k, sp := range full.Patterns {
 		globalIDOf[sp] = full.PatternIDs[k]
+	}
+	for k, sp := range spec.Patterns { // a trigger's pseudo-member is in spec only
+		globalIDOf[sp] = spec.PatternIDs[k]
 	}
 	patternIDs := make([][]int, len(buckets))
 	for bi, b := range buckets {
@@ -973,7 +999,7 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	// directly builds no scan machinery in its buckets at all.
 	// A sparse bucket that can walk for ever is the scan pair's case for the
 	// counter and its union automaton too (a scan is one call).
-	scanPlan := planScanUnion(full, spec, splitIndices(split), buckets, nonLinear || anySparseCycle(buckets), anyBTSplit(split))
+	scanPlan := planScanUnion(full, keptNT, splitIndices(split), buckets, nonLinear || anySparseCycle(buckets), anyBTSplit(split))
 	if scanPlan.direct {
 		spec.ScanAny, spec.ScanAll = "", ""
 	}
@@ -1108,9 +1134,21 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	for bi := range anyProbeIdx {
 		anyProbeIdx[bi] = -1
 	}
+	// A bucket holding a trigger's pseudo-member stops at no first hit: the
+	// pseudo accepts at its literal's end, before the kept members beside it
+	// can, and a trigger the member's own search then refuses would leave
+	// those members' bits unread.
+	holdsTrigger := func(bkt *bucket) bool {
+		for _, p := range bkt.patterns {
+			if p.trigger {
+				return true
+			}
+		}
+		return false
+	}
 	if needScanProbes && needBothProbes {
 		for bi, bkt := range buckets {
-			if len(bkt.patterns) > 1 {
+			if len(bkt.patterns) > 1 && !holdsTrigger(bkt) {
 				anyProbeIdx[bi] = len(scanProbeAnyBodies)
 				scanProbeAnyBodies = append(scanProbeAnyBodies, nil)
 			}
@@ -1183,7 +1221,7 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 			ctr = sparseCtr
 		}
 		gen := func(base int32, g *moduleGlobals) (suffixArtifacts, []byte, int, int32) {
-			return genSuffixWASMWalkEndCtr(ctr, walkEndGlobal, bkt.suffixDFA, int64(base), opts.TableMemIdx, patternIDs[bi], prefixFixedLens[bi], opts.LikelyMode, unicodeSet, needScanProbes, gatedFind, g, needBothProbes && anyProbeIdx[bi] >= 0, soleFirstHit, needLiveness, spec.suffixNeedsSkip(), !noSweep && (wantsWalkExtent(spec, buckets, bi) || wholeSet != nil), scanPlan.counter,
+			return genSuffixWASMWalkEndCtr(ctr, walkEndGlobal, bkt.suffixDFA, int64(base), opts.TableMemIdx, patternIDs[bi], prefixFixedLens[bi], opts.LikelyMode, unicodeSet, needScanProbes, gatedFind, g, needBothProbes && anyProbeIdx[bi] >= 0, soleFirstHit && !holdsTrigger(bkt), needLiveness, spec.suffixNeedsSkip(), !noSweep && (wantsWalkExtent(spec, buckets, bi) || wholeSet != nil), scanPlan.counter,
 				bucketLivenessExit(bkt))
 		}
 		var (
@@ -1996,7 +2034,21 @@ func compileSetWith(spec SetSpec, prefixPool, suffixPool *dfaPool, opts CompileS
 	// The scan pair's own union automaton, and the split members' two passes.
 	// Both after every region above, for the reason the union DFA is.
 	cs.buildScanUnion(scanPlan, ra, opts)
+	if len(trig) > 0 {
+		cs.triggerIDs = map[int]bool{}
+		for idx := range trig {
+			cs.triggerIDs[full.PatternIDs[idx]] = true
+			diag.TriggerMembers = append(diag.TriggerMembers, full.PatternIDs[idx])
+		}
+		sort.Ints(diag.TriggerMembers)
+	}
 	cs.buildSplitMembers(full, split, ra, opts)
+	if len(cs.trigHitMembers()) > 0 {
+		cs.trigDone = map[int]uint32{}
+		for _, k := range cs.trigHitMembers() {
+			cs.trigDone[cs.split[k].id] = uint32(opts.globals.Alloc()) //nolint:gosec // a global index
+		}
+	}
 
 	// First-byte eligibility tables, laid out after every other
 	// region for the same reason the union DFA is: whatever is built last must
@@ -3331,6 +3383,14 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 				splitRev[i] = -1 // one function answers start and end
 			}
 		}
+		// The kept `scan_any` walk calls a trigger member's trigHit.
+		cs.trigHitIdx = nil
+		for j, k := range cs.trigHitMembers() {
+			if cs.trigHitIdx == nil {
+				cs.trigHitIdx = map[int]int{}
+			}
+			cs.trigHitIdx[cs.split[k].id] = base + cs.trigHitFnOffset(j)
+		}
 		keptIdx := func(kind setCapKind) int {
 			if kind == capFind && cs.keptCache != nil {
 				// The kept members' own set's cache-reading `find`.
@@ -3465,6 +3525,9 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		}
 		if cs.progSweep != nil {
 			cs_bytes = append(cs_bytes, cs.emitSweepFnBody(tableMemIdx)...)
+		}
+		for _, k := range cs.trigHitMembers() {
+			cs_bytes = append(cs_bytes, emitTrigHitBody(cs, k, splitFwd, splitRev)...)
 		}
 	}
 	opts.owners.mark(len(cs_bytes), "")

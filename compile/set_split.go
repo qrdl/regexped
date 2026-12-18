@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"regexp/syntax"
 	"sort"
 
+	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 	"github.com/qrdl/regexped/internal/utils"
 )
@@ -214,7 +216,11 @@ func budgetSplit(cands []splitCand, pats []*PatternInfo, opts CompileSetOptions,
 
 // keptSpec is spec without the members at the split indices. It keeps the
 // full set's pattern count and id space, which size the caller's buffers.
-func keptSpec(full SetSpec, split []int) SetSpec {
+func keptSpec(full SetSpec, split []int) SetSpec { return keptSpecTrig(full, split, nil) }
+
+// keptSpecTrig is keptSpec with each split member that has a TRIGGER
+// (triggerPseudos) replaced by its pseudo-member, under the member's id.
+func keptSpecTrig(full SetSpec, split []int, trig map[int]*PatternInfo) SetSpec {
 	if len(split) == 0 {
 		return full
 	}
@@ -225,7 +231,10 @@ func keptSpec(full SetSpec, split []int) SetSpec {
 		skip[i] = true
 	}
 	for i, p := range full.Patterns {
-		if !skip[i] {
+		if t := trig[i]; t != nil {
+			out.Patterns = append(out.Patterns, t)
+			out.PatternIDs = append(out.PatternIDs, full.PatternIDs[i])
+		} else if !skip[i] {
 			out.Patterns = append(out.Patterns, p)
 			out.PatternIDs = append(out.PatternIDs, full.PatternIDs[i])
 		}
@@ -236,6 +245,153 @@ func keptSpec(full SetSpec, split []int) SetSpec {
 			if id+1 > out.IDSpaceSize {
 				out.IDSpaceSize = id + 1
 			}
+		}
+	}
+	return out
+}
+
+// ── Triggers ──────────────────────────────────────────────────────────────
+//
+// A split member every match of which BEGINS with an ASCII literal of 2+
+// bytes (`eyJ` of a JWT pattern) keeps that literal in the buckets, as a
+// pseudo-member under the member's own id: a TRIGGER. The literal frontend
+// finds it in the pass it makes for the kept members anyway, and the member's
+// own search runs only from where the trigger is — a split member's search
+// otherwise reads the whole input on its own, once per drive, whatever the
+// buckets saw. The trigger is never an answer: the merges take it out.
+//
+//   - `find` (and its batch worker): a kept answer is a position; a trigger
+//     tuple there is taken out and becomes the member's lower bound; a kept
+//     answer without one proves the member cannot start before the position
+//     after it; no kept answer at all, that it cannot match.
+//   - `scan_any`: the kept walk, at the trigger's first hit, runs the member's
+//     search once (trigHit, a hidden function) and answers its id on a match.
+//   - `scan_all`: the trigger's bit runs the member's search, and is cleared.
+//
+// Measured on a ten-member secrets set over 100 KB: no secret −13.8% fuel for
+// `find`, an early JWT −99.3% for `scan_any`; input dense in `eyJ` without a
+// JWT +35% to +51%, a kept call per trigger hit.
+
+// triggerPseudos is the pseudo-members of the split members that take a
+// trigger, by their index in full.Patterns. None for an overlapping set (its
+// merge reads no kept position), and none unless a kept member has a literal
+// of its own: the trigger rides a literal frontend's pass, which a set with
+// no such member would not make.
+func triggerPseudos(full SetSpec, split []splitCand, prefixPool, suffixPool *dfaPool) map[int]*PatternInfo {
+	if len(split) == 0 || full.Overlapping {
+		return nil
+	}
+	isSplit := make(map[int]bool, len(split))
+	for _, c := range split {
+		isSplit[c.idx] = true
+	}
+	litKept := false
+	for i, p := range full.Patterns {
+		if !isSplit[i] && p.mandLit != nil && p.splittable {
+			litKept = true
+			break
+		}
+	}
+	if !litKept {
+		return nil
+	}
+	var out map[int]*PatternInfo
+	for _, c := range split {
+		p := full.Patterns[c.idx]
+		ml := p.mandLit
+		if ml == nil || ml.minOff != 0 || ml.maxOff != 0 || len(ml.bytes) < 2 || !asciiBytes(ml.bytes) {
+			continue
+		}
+		u := p.rp.unicode()
+		ent := config.PatternEntry{Regexp: regexp.QuoteMeta(string(ml.bytes))}
+		rp, err := resolvePattern(ent.Regexp, &u, &CompileOptions{ByteMode: p.byteMode})
+		if err != nil {
+			continue
+		}
+		pi, err := analyzeSetMember(ent, rp, prefixPool, suffixPool)
+		if err != nil || pi.mandLit == nil || !pi.splittable {
+			continue
+		}
+		pi.globalID, pi.name, pi.trigger = p.globalID, p.name, true
+		if out == nil {
+			out = map[int]*PatternInfo{}
+		}
+		out[c.idx] = pi
+	}
+	return out
+}
+
+// asciiBytes reports whether every byte is below 0x80.
+func asciiBytes(bs []byte) bool {
+	for _, x := range bs {
+		if x >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// triggersFit reports whether the buckets packed with the pseudo-members
+// serve them as triggers: each in a literal bucket that is not sparse, a
+// literal frontend over them, and no sparse counter they would bring.
+func triggersFit(spec SetSpec, trig map[int]*PatternInfo, buckets []*bucket, opts CompileSetOptions) bool {
+	pseudo := make(map[*PatternInfo]bool, len(trig))
+	for _, t := range trig {
+		pseudo[t] = true
+	}
+	var lits [][]byte
+	seen := map[string]bool{}
+	placed := 0
+	for _, b := range buckets {
+		if !b.isFallback && b.literal != "" && !seen[b.literal] {
+			seen[b.literal] = true
+			lits = append(lits, []byte(b.literal))
+		}
+		for _, p := range b.patterns {
+			if pseudo[p] {
+				if b.isFallback || b.sparse || b.btFallback != nil {
+					return false
+				}
+				placed++
+			}
+		}
+	}
+	if placed != len(trig) {
+		return false
+	}
+	if spec.gated() && !opts.noSparseCounter && !opts.noCache && anySparseCycle(buckets) {
+		return false
+	}
+	unicodeSet := len(spec.Patterns) > 0 && spec.Patterns[0].rp.unicode()
+	fe := chooseLiteralFrontend(lits, unicodeSet)
+	if opts.forceFrontend && len(lits) > 0 {
+		fe = opts.ForceFrontend
+	}
+	return fe != frontendScalar
+}
+
+// isTrigger reports whether id is a trigger member's.
+func (cs *compiledSet) isTrigger(id int) bool { return cs.triggerIDs[id] }
+
+// trigScan reports whether kind's kept body is the bucket walk that sees the
+// triggers. A union automaton is built without them, and the two-phase and
+// counter-switched bodies are not counted on to see them: there the merge
+// runs the member as it would with no trigger.
+func (cs *compiledSet) trigScan(kind setCapKind) bool {
+	return len(cs.triggerIDs) > 0 && cs.capName(kind) != "" && !cs.scanUnionDirect &&
+		!cs.usesUnionScan(kind) && !cs.usesTwoPhaseScan(kind) && !cs.scanSwitch(kind)
+}
+
+// trigHitMembers is the split members, by index, whose trigger the kept
+// `scan_any` walk answers through a hidden trigHit function, in layout order.
+func (cs *compiledSet) trigHitMembers() []int {
+	if !cs.trigScan(capScanAny) || cs.keptFnOffset(capScanAny) < 0 {
+		return nil
+	}
+	var out []int
+	for k, sm := range cs.split {
+		if cs.isTrigger(sm.id) {
+			out = append(out, k)
 		}
 	}
 	return out
@@ -1190,7 +1346,13 @@ func (cs *compiledSet) extraFnCount() int {
 	if cs.progSweep != nil {
 		n++ // the program sweep's one function (program_sweep.go)
 	}
-	return n
+	return n + len(cs.trigHitMembers())
+}
+
+// trigHitFnOffset is the j-th trigHit function, after every other function
+// this file adds.
+func (cs *compiledSet) trigHitFnOffset(j int) int {
+	return cs.extraFnBaseOffset() + cs.extraFnCount() - len(cs.trigHitMembers()) + j
 }
 
 // sweepFnOffset is the program sweep's function, after every split member's
@@ -1230,6 +1392,9 @@ func (cs *compiledSet) extraFnTypes() []byte {
 	}
 	if cs.progSweep != nil {
 		out = append(out, setTypeI32x5ToI32)
+	}
+	for range cs.trigHitMembers() {
+		out = append(out, setTypeI32x3ToI32)
 	}
 	return out
 }
@@ -1292,6 +1457,19 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 	if fast {
 		lMin = a.I32() // the smallest split member lower bound
 	}
+	// The triggers (see "Triggers"): the members that have one, by index.
+	var trigK []int
+	if gated && keptIdx >= 0 && cs.keptCache == nil && cs.progSweep == nil && cs.sparseCtr == nil {
+		for k, sm := range cs.split {
+			if cs.isTrigger(sm.id) {
+				trigK = append(trigK, k)
+			}
+		}
+	}
+	var lTw, lTi, lTa byte
+	if len(trigK) > 0 {
+		lTw, lTi, lTa = a.I32(), a.I32(), a.I32()
+	}
 	// The members' search blocks, and the search global's value at entry,
 	// restored after every member call: the global belongs to whoever calls
 	// the module next. Byte-indexed, so allocated before the per-member
@@ -1348,6 +1526,12 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 		for k := 0; k < m; k++ {
 			lLb[k], lSk[k], lTk[k], lDone[k] = mslot{local: a.I32W()}, mslot{local: a.I32W()}, mslot{local: a.I32W()}, mslot{local: a.I32W()}
 		}
+	}
+	// Per trigger: whether the kept answer held its tuple, and its gate
+	// while a kept call runs without it.
+	lTf, lTsv := make([]mslot, len(trigK)), make([]mslot, len(trigK))
+	for j := range trigK {
+		lTf[j], lTsv[j] = mslot{local: a.I32W()}, mslot{local: a.I32W()}
 	}
 	// A Backtracking member's search answers one i64: (start << 32) | end.
 	var lR64 mslot
@@ -1430,6 +1614,117 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 		b = append(b, 0x20, lIdx, 0x41, 0x01, 0x6A, 0x21, lIdx)
 		b = append(b, 0x0C, 0x00, 0x0B, 0x0B)
 		return b
+	}
+
+	isTrig := func(id int) bool { return len(trigK) > 0 && cs.isTrigger(id) }
+	// trigger runs after a kept call that answered r (lR), 0 <= r <= cap,
+	// all of its tuples at the kept position. With r = 0 there is no trigger
+	// from K on, so a trigger member not yet run cannot match. Otherwise its
+	// trigger's tuple is taken out of the answer and becomes its lower bound;
+	// none there proves it cannot start before the position after. A member
+	// already run keeps its own answer's gate. An answer of triggers alone
+	// says no other kept member starts up to the position: the kept body
+	// runs again, past it.
+	trigger := func(b []byte) []byte {
+		b = append(b, 0x20, lR, 0x45, 0x04, 0x40) // r == 0: if
+		for _, k := range trigK {
+			b = append(lw(b, 0x20, lDone[k]), 0x45, 0x04, 0x40)
+			b = lw(append(b, 0x41, 0x01), 0x21, lDone[k])
+			b = storeGate(b, cs.split[k].id, func(b []byte) []byte { return append(b, 0x20, lDead) })
+			b = append(b, 0x0B)
+		}
+		b = append(b, 0x05)
+		b = append(b, 0x23)
+		b = utils.AppendULEB128(b, uint32(cs.keptPosGlobal)) //nolint:gosec // a global index
+		b = append(b, 0x21, lTa)
+		for j := range trigK {
+			b = lw(append(b, 0x41, 0x00), 0x21, lTf[j])
+		}
+		// Compact the answer: every tuple but a trigger's, in order.
+		b = append(b, 0x41, 0x00, 0x21, lTw, 0x41, 0x00, 0x21, lTi)
+		b = append(b, 0x02, 0x40, 0x03, 0x40)
+		b = append(b, 0x20, lTi, 0x20, lR, 0x4F, 0x0D, 0x01) // i >= r: out
+		b = append(b, 0x20, pOut, 0x20, lTi, 0x41, abi.SetMatchTupleBytes, 0x6C, 0x6A, 0x28, 0x02, 0x00, 0x21, lTmp)
+		for j, k := range trigK {
+			b = append(b, 0x20, lTmp, 0x41)
+			b = utils.AppendSLEB128(b, int32(cs.split[k].id)) //nolint:gosec // a pattern id
+			b = append(b, 0x46, 0x04, 0x40)
+			b = lw(append(b, 0x41, 0x01), 0x21, lTf[j])
+			b = append(b, 0x05)
+		}
+		for off := byte(0); off < abi.SetMatchTupleBytes; off += 4 {
+			b = append(b, 0x20, pOut, 0x20, lTw, 0x41, abi.SetMatchTupleBytes, 0x6C, 0x6A)
+			b = append(b, 0x20, pOut, 0x20, lTi, 0x41, abi.SetMatchTupleBytes, 0x6C, 0x6A, 0x28, 0x02, off)
+			b = append(b, 0x36, 0x02, off)
+		}
+		b = append(b, 0x20, lTw, 0x41, 0x01, 0x6A, 0x21, lTw)
+		for range trigK {
+			b = append(b, 0x0B)
+		}
+		b = append(b, 0x20, lTi, 0x41, 0x01, 0x6A, 0x21, lTi, 0x0C, 0x00, 0x0B, 0x0B)
+		b = append(b, 0x20, lTw, 0x21, lR)
+		b = append(b, 0x20, lTa, 0x41, 0x01, 0x6A, 0x22, lTi, 0x41, 0x01, 0x74, 0x21, lTw) // i = T+1, w = 2(T+1)
+		for j, k := range trigK {
+			t := cs.split[k].id
+			b = lw(b, 0x20, lDone[k])
+			b = append(b, 0x04, 0x40) // already run: if
+			b = lw(b, 0x20, lTf[j])
+			b = append(b, 0x04, 0x40)
+			b = storeGate(b, t, func(b []byte) []byte {
+				b = append(lw(b, 0x20, lSk[k]), 0x41, 0x01, 0x74)
+				b = append(b, 0x20, lDead)
+				return append(lw(b, 0x20, lSk[k]), 0x41, 0x7F, 0x47, 0x1B) // sk != -1 ? 2sk : dead
+			})
+			b = append(b, 0x0B)
+			b = append(b, 0x05)
+			b = lw(b, 0x20, lTf[j])
+			b = append(b, 0x04, 0x40) // its trigger at T: the bound is T
+			b = storeGate(b, t, func(b []byte) []byte { return append(b, 0x20, lTa, 0x41, 0x01, 0x74) })
+			b = lw(append(b, 0x20, lTa), 0x21, lLb[k])
+			b = append(b, 0x05) // none up to T: the bound is past it
+			b = append(lw(b, 0x20, lLb[k]), 0x20, lTi, 0x49, 0x04, 0x40)
+			b = lw(append(b, 0x20, lTi), 0x21, lLb[k])
+			b = append(b, 0x0B)
+			b = raiseGate(b, t, lTw)
+			b = append(b, 0x0B, 0x0B)
+		}
+		b = append(b, 0x20, lR, 0x45, 0x04, 0x40) // triggers alone: if
+		b = append(b, 0x41, 0x00, 0x21, lKeptDone, 0x20, lTi, 0x21, lK)
+		for _, id := range keptIDs {
+			if !isTrig(id) {
+				b = raiseGate(b, id, lTw)
+			}
+		}
+		b = append(b, 0x0B)
+		b = append(b, 0x0B) // r == 0 else
+		return b
+	}
+	// keptCall calls the kept body from K, leaving its answer in lR, marking
+	// it run, and passing an error on. With triggers its first call is
+	// TRANSACTIONAL (no gate recorded unless the position fits): a position
+	// over the buffer is asked again with every trigger's gate dead — its
+	// tuple must not count — and the trigger members keep their bounds.
+	keptCall := func(b []byte, call func(b []byte, first bool) []byte) []byte {
+		b = call(b, len(trigK) > 0)
+		b = append(b, 0x22, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // error: pass it on
+		b = append(b, 0x41, 0x01, 0x21, lKeptDone)
+		if len(trigK) == 0 {
+			return b
+		}
+		b = append(b, 0x20, lR, 0x20, pCap, 0x4A, 0x04, 0x40) // r > cap: if
+		for j, k := range trigK {
+			b = lw(loadGate(b, cs.split[k].id), 0x21, lTsv[j])
+			b = storeGate(b, cs.split[k].id, func(b []byte) []byte { return append(b, 0x20, lDead) })
+		}
+		b = call(b, false)
+		b = append(b, 0x21, lR)
+		for j, k := range trigK {
+			b = storeGate(b, cs.split[k].id, func(b []byte) []byte { return lw(b, 0x20, lTsv[j]) })
+		}
+		b = append(b, 0x20, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B)
+		b = append(b, 0x05)
+		b = trigger(b)
+		return append(b, 0x0B)
 	}
 
 	var b []byte
@@ -1547,10 +1842,18 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 			b = append(lw(b, 0x20, lLb[k]), 0x21, lMin, 0x0B)
 		}
 		b = append(b, 0x20, lK, 0x20, lMin, 0x4D, 0x04, 0x40) // K <= min: if
-		b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, lK, 0x20, pDesc, 0x20, pOut, 0x20, pCap, 0x10)
-		b = utils.AppendULEB128(b, uint32(keptIdx))                                 //nolint:gosec // a function index
-		b = append(b, 0x22, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // error: pass it on
-		b = append(b, 0x41, 0x01, 0x21, lKeptDone)
+		b = keptCall(b, func(b []byte, _ bool) []byte {
+			b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, lK, 0x20, pDesc, 0x20, pOut, 0x20, pCap, 0x10)
+			return utils.AppendULEB128(b, uint32(keptIdx)) //nolint:gosec // a function index
+		})
+		if len(trigK) > 0 {
+			// The triggers moved bounds: the smallest again.
+			b = append(b, 0x41, 0x7F, 0x21, lMin)
+			for k := range cs.split {
+				b = append(lw(b, 0x20, lLb[k]), 0x20, lMin, 0x49, 0x04, 0x40)
+				b = append(lw(b, 0x20, lLb[k]), 0x21, lMin, 0x0B)
+			}
+		}
 		b = append(b, 0x20, lR, 0x04, 0x40) // a match: S is its start
 		b = append(b, 0x23)
 		b = utils.AppendULEB128(b, uint32(cs.keptPosGlobal)) //nolint:gosec // a global index
@@ -1618,8 +1921,20 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 			b = append(b, 0x05) // else: resuming inside the position
 			b = keptWorker(b, func(b []byte) []byte { return append(b, 0x20, pMode) })
 			b = append(b, 0x0B)
+		case worker && len(trigK) > 0:
+			// The transactional first call is batch_mode 0.
+			b = keptCall(b, func(b []byte, first bool) []byte {
+				return keptWorker(b, func(b []byte) []byte {
+					if first {
+						return append(b, 0x41, 0x00)
+					}
+					return append(b, 0x20, pMode)
+				})
+			})
 		case worker:
 			b = keptWorker(b, func(b []byte) []byte { return append(b, 0x20, pMode) })
+		case len(trigK) > 0:
+			b = keptCall(b, func(b []byte, _ bool) []byte { return keptWorker(b, func(b []byte) []byte { return b }) })
 		default:
 			// With a kept-members set (keptCacheSet) this is its
 			// cache-reading `find`, which takes the descriptor this wrapper
@@ -1637,8 +1952,10 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 			b = append(b, 0x0F, 0x0B)
 			b = append(b, 0x20, lR)
 		}
-		b = append(b, 0x22, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // error: pass it on
-		b = append(b, 0x41, 0x01, 0x21, lKeptDone)
+		if len(trigK) == 0 {
+			b = append(b, 0x22, lR, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B) // error: pass it on
+			b = append(b, 0x41, 0x01, 0x21, lKeptDone)
+		}
 		b = append(b, 0x20, lR, 0x04, 0x40)
 		b = append(b, 0x23)
 		b = utils.AppendULEB128(b, uint32(cs.keptPosGlobal)) //nolint:gosec // a global index
@@ -1784,6 +2101,9 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 	if kept {
 		b = append(b, 0x20, lKeptDone, 0x20, lR, 0x45, 0x71, 0x04, 0x40) // processed, no match
 		for _, id := range keptIDs {
+			if isTrig(id) {
+				continue // the member's own gate (trigger)
+			}
 			b = storeGate(b, id, func(b []byte) []byte { return append(b, 0x20, lDead) })
 		}
 		b = append(b, 0x0B)
@@ -1794,6 +2114,9 @@ func emitSplitFindBody(cs *compiledSet, keptIdx int, fwd, rev []int, worker bool
 			b = undoKept(b, lV)
 		}
 		for _, id := range keptIDs {
+			if isTrig(id) {
+				continue
+			}
 			b = raiseGate(b, id, lV)
 		}
 		b = append(b, 0x0B)
@@ -1921,19 +2244,27 @@ func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd, rev [
 	if cs.splitBlocks() {
 		lSaved = a.I32()
 	}
+	// The triggers (see "Triggers"): which members have one, and for the
+	// `_all` form which of them the kept body saw (bit j, j-th trigger).
+	var trigK []int
+	if keptIdx >= 0 {
+		for k, sm := range cs.split {
+			if cs.isTrigger(sm.id) {
+				trigK = append(trigK, k)
+			}
+		}
+	}
+	trigSeen := cs.trigScan(kind)
+	var lSeen byte
+	if kind == capScanAll && len(trigK) > 0 {
+		lSeen = a.I64()
+	}
 	var b []byte
 	b = a.EmitDecls(b)
 	if cs.splitBlocks() {
 		b = append(b, 0x23)
 		b = utils.AppendULEB128(b, cs.splitSearch)
 		b = append(b, 0x21, lSaved)
-	}
-	noBlock := func(b []byte, k int) []byte {
-		if !cs.split[k].hasBlock() {
-			return b
-		}
-		b = append(b, 0x41, 0x00, 0x24)
-		return utils.AppendULEB128(b, cs.splitSearch)
 	}
 	callKept := func(b []byte) []byte {
 		for i := uint32(0); i < nparams; i++ {
@@ -1942,64 +2273,42 @@ func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd, rev [
 		b = append(b, 0x10)
 		return utils.AppendULEB128(b, uint32(keptIdx)) //nolint:gosec // a function index
 	}
-	fwdHit := func(b []byte, k int) []byte {
-		if cs.split[k].bt != nil {
-			// The Backtracking find from off; its "gave up" error is the
-			// capability's answer.
-			b = append(b, 0x20, pOff)
-			b = emitFindFromSetFromStack(b)
-			b = noBlock(b, k)
-			b = append(b, 0x20, pPtr, 0x20, pLen, 0x10)
-			b = utils.AppendULEB128(b, uint32(fwd[k])) //nolint:gosec // a function index
-			b = cs.emitRestoreSearch(b, k, lSaved)
-			b = append(b, 0x22, lR64, 0x42, 0x7F, 0x53, 0x04, 0x40, 0x20, lR64)
-			if kind == capScanAll && !wide {
-				b = append(b, 0x0F, 0x0B) // the i64 answer as it is
-			} else {
-				b = append(b, 0xA7, 0x0F, 0x0B)
+	h := splitHit{cs: cs, fwd: fwd, rev: rev, pPtr: pPtr, pLen: pLen, pOff: pOff,
+		lR64: lR64, lSaved: lSaved, i64Ret: kind == capScanAll && !wide}
+	fwdHit := h.emit
+	trigIdx := func(k int) int {
+		for j, t := range trigK {
+			if t == k {
+				return j
 			}
-			return append(b, 0x20, lR64, 0x42, 0x00, 0x59) // >= 0
 		}
-		if cs.split[k].suffix {
-			// The suffix find (the merge's search): the backward pass from the
-			// end down to off; none at or past the end.
-			b = append(b, 0x20, pOff, 0x20, pLen, 0x4F)
-			b = append(b, 0x04, 0x7F, 0x41, 0x7F, 0x05) // off >= len: -1 else
-			b = append(b, 0x20, pOff)
-			b = emitFindFromSetFromStack(b)
-			if cs.split[k].ctx {
-				b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, pLen)
-			} else {
-				b = append(b, 0x20, pPtr, 0x20, pLen, 0x41, 0x01, 0x6B)
-			}
-			b = append(b, 0x10)
-			b = utils.AppendULEB128(b, uint32(rev[k])) //nolint:gosec // a function index
-			b = append(b, 0x0B)
-			return append(b, 0x41, 0x00, 0x4E) // >= 0
-		}
-		if cs.split[k].ctx {
-			b = append(b, 0x20, pOff)
-			b = emitFindFromSetFromStack(b)
-			b = noBlock(b, k)
-			b = append(b, 0x20, pPtr, 0x20, pLen, 0x10)
-			b = utils.AppendULEB128(b, uint32(fwd[k])) //nolint:gosec // a function index
-			b = cs.emitRestoreSearch(b, k, lSaved)
-			return append(b, 0x41, 0x00, 0x4E) // >= 0
-		}
-		b = noBlock(b, k)
-		b = append(b, 0x20, pPtr, 0x20, pOff, 0x6A, 0x20, pLen, 0x20, pOff, 0x6B, 0x10)
-		b = utils.AppendULEB128(b, uint32(fwd[k])) //nolint:gosec // a function index
-		b = cs.emitRestoreSearch(b, k, lSaved)
-		return append(b, 0x41, 0x00, 0x4E) // >= 0
+		return -1
+	}
+	// seenGuard opens an `if` on the j-th trigger having been seen.
+	seenGuard := func(b []byte, j int) []byte {
+		b = append(b, 0x20, lSeen, 0x42)
+		b = utils.AppendSLEB128_64(b, int64(1)<<uint(j))
+		return append(b, 0x83, 0x50, 0x45, 0x04, 0x40) // and, eqz, eqz: if
 	}
 	switch {
 	case kind == capScanAny:
 		if keptIdx >= 0 {
+			if trigSeen {
+				// The kept walk runs a trigger member once a call, at its
+				// first hit (emitSetAnyIDTrig): it has not run yet.
+				for _, k := range trigK {
+					b = append(b, 0x41, 0x00, 0x24)
+					b = utils.AppendULEB128(b, cs.trigDone[cs.split[k].id])
+				}
+			}
 			b = callKept(b)
 			b = append(b, 0x22, lR, 0x41, 0x7F, 0x47, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B)
 		}
 		b = append(b, 0x20, pOff, 0x20, pLen, 0x4B, 0x04, 0x40, 0x41, 0x7F, 0x0F, 0x0B)
 		for k, sm := range cs.split {
+			if trigSeen && trigIdx(k) >= 0 {
+				continue // the kept walk answered for it
+			}
 			b = fwdHit(b, k)
 			b = append(b, 0x04, 0x40, 0x41)
 			b = utils.AppendSLEB128(b, int32(sm.id)) //nolint:gosec // a pattern id
@@ -2013,13 +2322,33 @@ func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd, rev [
 			b = append(b, 0x42, 0x00)
 		}
 		b = append(b, 0x21, lAcc)
+		// A trigger's bit is not an answer: taken out, and remembered.
+		for j, k := range trigK {
+			bit := int64(1) << uint(cs.split[k].id)
+			b = append(b, 0x20, lAcc, 0x42)
+			b = utils.AppendSLEB128_64(b, bit)
+			b = append(b, 0x83, 0x50, 0x45, 0x04, 0x40) // bit set: if
+			b = append(b, 0x20, lAcc, 0x42)
+			b = utils.AppendSLEB128_64(b, ^bit)
+			b = append(b, 0x83, 0x21, lAcc)
+			b = append(b, 0x20, lSeen, 0x42)
+			b = utils.AppendSLEB128_64(b, int64(1)<<uint(j))
+			b = append(b, 0x84, 0x21, lSeen, 0x0B)
+		}
 		b = append(b, 0x20, pOff, 0x20, pLen, 0x4B, 0x04, 0x40, 0x20, lAcc, 0x0F, 0x0B)
 		// Every id is below 64 here: a larger one makes the set wideAll.
 		for k, sm := range cs.split {
+			j := trigIdx(k)
+			if trigSeen && j >= 0 {
+				b = seenGuard(b, j)
+			}
 			b = fwdHit(b, k)
 			b = append(b, 0x04, 0x40, 0x20, lAcc, 0x42)
 			b = utils.AppendSLEB128_64(b, int64(1)<<uint(sm.id))
 			b = append(b, 0x84, 0x21, lAcc, 0x0B)
+			if trigSeen && j >= 0 {
+				b = append(b, 0x0B)
+			}
 		}
 		b = append(b, 0x20, lAcc)
 	default:
@@ -2029,17 +2358,144 @@ func emitSplitScanBody(cs *compiledSet, kind setCapKind, keptIdx int, fwd, rev [
 		} else {
 			b = append(b, 0x41, 0x00, 0x21, lR)
 		}
+		// A trigger's bit is not an answer: cleared, uncounted, remembered.
+		for j, k := range trigK {
+			id := cs.split[k].id
+			byteOff, bit := int32(id/8), int32(1)<<uint(id%8) //nolint:gosec // a small id
+			b = append(b, 0x20, pOut, 0x2D, 0x00)
+			b = utils.AppendULEB128(b, uint32(byteOff)) //nolint:gosec // a small offset
+			b = append(b, 0x41)
+			b = utils.AppendSLEB128(b, bit)
+			b = append(b, 0x71, 0x04, 0x40) // bit set: if
+			b = append(b, 0x20, pOut, 0x20, pOut, 0x2D, 0x00)
+			b = utils.AppendULEB128(b, uint32(byteOff)) //nolint:gosec // a small offset
+			b = append(b, 0x41)
+			b = utils.AppendSLEB128(b, ^bit)
+			b = append(b, 0x71, 0x3A, 0x00)
+			b = utils.AppendULEB128(b, uint32(byteOff)) //nolint:gosec // a small offset
+			b = append(b, 0x20, lR, 0x41, 0x01, 0x6B, 0x21, lR)
+			b = append(b, 0x20, lSeen, 0x42)
+			b = utils.AppendSLEB128_64(b, int64(1)<<uint(j))
+			b = append(b, 0x84, 0x21, lSeen, 0x0B)
+		}
 		b = append(b, 0x20, pOff, 0x20, pLen, 0x4B, 0x04, 0x40, 0x20, lR, 0x0F, 0x0B)
 		for k, sm := range cs.split {
+			j := trigIdx(k)
+			if trigSeen && j >= 0 {
+				b = seenGuard(b, j)
+			}
 			b = fwdHit(b, k)
 			b = append(b, 0x04, 0x40, 0x41)
 			b = utils.AppendSLEB128(b, int32(sm.id)) //nolint:gosec // a pattern id
 			b = append(b, 0x21, lID)
 			b = emitWideBitmapSet(b, pOut, lID, lR)
 			b = append(b, 0x0B)
+			if trigSeen && j >= 0 {
+				b = append(b, 0x0B)
+			}
 		}
 		b = append(b, 0x20, lR)
 	}
+	b = append(b, 0x0B)
+	return append(utils.AppendULEB128(nil, uint32(len(b))), b...)
+}
+
+// splitHit emits split member k's search from off over (ptr, len), leaving 1
+// (a match) or 0 on the stack. A Backtracking member's "gave up" error is
+// returned from the function at once — as the i64 it is when i64Ret, wrapped
+// to i32 otherwise.
+type splitHit struct {
+	cs           *compiledSet
+	fwd, rev     []int
+	pPtr, pLen   byte
+	pOff         byte
+	lR64, lSaved byte
+	i64Ret       bool
+}
+
+// noBlock clears the search global for member k's call: a scan keeps no
+// search across calls.
+func (h splitHit) noBlock(b []byte, k int) []byte {
+	if !h.cs.split[k].hasBlock() {
+		return b
+	}
+	b = append(b, 0x41, 0x00, 0x24)
+	return utils.AppendULEB128(b, h.cs.splitSearch)
+}
+
+func (h splitHit) emit(b []byte, k int) []byte {
+	cs, pPtr, pLen, pOff, lR64 := h.cs, h.pPtr, h.pLen, h.pOff, h.lR64
+	if cs.split[k].bt != nil {
+		// The Backtracking find from off; its "gave up" error is the
+		// capability's answer.
+		b = append(b, 0x20, pOff)
+		b = emitFindFromSetFromStack(b)
+		b = h.noBlock(b, k)
+		b = append(b, 0x20, pPtr, 0x20, pLen, 0x10)
+		b = utils.AppendULEB128(b, uint32(h.fwd[k])) //nolint:gosec // a function index
+		b = cs.emitRestoreSearch(b, k, h.lSaved)
+		b = append(b, 0x22, lR64, 0x42, 0x7F, 0x53, 0x04, 0x40, 0x20, lR64)
+		if h.i64Ret {
+			b = append(b, 0x0F, 0x0B) // the i64 answer as it is
+		} else {
+			b = append(b, 0xA7, 0x0F, 0x0B)
+		}
+		return append(b, 0x20, lR64, 0x42, 0x00, 0x59) // >= 0
+	}
+	if cs.split[k].suffix {
+		// The suffix find (the merge's search): the backward pass from the
+		// end down to off; none at or past the end.
+		b = append(b, 0x20, pOff, 0x20, pLen, 0x4F)
+		b = append(b, 0x04, 0x7F, 0x41, 0x7F, 0x05) // off >= len: -1 else
+		b = append(b, 0x20, pOff)
+		b = emitFindFromSetFromStack(b)
+		if cs.split[k].ctx {
+			b = append(b, 0x20, pPtr, 0x20, pLen, 0x20, pLen)
+		} else {
+			b = append(b, 0x20, pPtr, 0x20, pLen, 0x41, 0x01, 0x6B)
+		}
+		b = append(b, 0x10)
+		b = utils.AppendULEB128(b, uint32(h.rev[k])) //nolint:gosec // a function index
+		b = append(b, 0x0B)
+		return append(b, 0x41, 0x00, 0x4E) // >= 0
+	}
+	if cs.split[k].ctx {
+		b = append(b, 0x20, pOff)
+		b = emitFindFromSetFromStack(b)
+		b = h.noBlock(b, k)
+		b = append(b, 0x20, pPtr, 0x20, pLen, 0x10)
+		b = utils.AppendULEB128(b, uint32(h.fwd[k])) //nolint:gosec // a function index
+		b = cs.emitRestoreSearch(b, k, h.lSaved)
+		return append(b, 0x41, 0x00, 0x4E) // >= 0
+	}
+	b = h.noBlock(b, k)
+	b = append(b, 0x20, pPtr, 0x20, pOff, 0x6A, 0x20, pLen, 0x20, pOff, 0x6B, 0x10)
+	b = utils.AppendULEB128(b, uint32(h.fwd[k])) //nolint:gosec // a function index
+	b = cs.emitRestoreSearch(b, k, h.lSaved)
+	return append(b, 0x41, 0x00, 0x4E) // >= 0
+}
+
+// emitTrigHitBody is the hidden trigHit function of split member k:
+// (ptr, len, off) → 1 when the member matches at or after off, 0 when not,
+// or its search's negative error. The kept `scan_any` walk calls it at the
+// member's trigger (emitSetAnyIDTrig).
+func emitTrigHitBody(cs *compiledSet, k int, fwd, rev []int) []byte {
+	a := newLocalAlloc(3)
+	var lR64, lSaved byte
+	if cs.split[k].bt != nil {
+		lR64 = a.I64()
+	}
+	if cs.splitBlocks() {
+		lSaved = a.I32()
+	}
+	b := a.EmitDecls(nil)
+	if cs.splitBlocks() {
+		b = append(b, 0x23)
+		b = utils.AppendULEB128(b, cs.splitSearch)
+		b = append(b, 0x21, lSaved)
+	}
+	h := splitHit{cs: cs, fwd: fwd, rev: rev, pPtr: 0, pLen: 1, pOff: 2, lR64: lR64, lSaved: lSaved}
+	b = h.emit(b, k)
 	b = append(b, 0x0B)
 	return append(utils.AppendULEB128(nil, uint32(len(b))), b...)
 }

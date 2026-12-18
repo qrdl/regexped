@@ -483,8 +483,9 @@ func planProductSkip(p *streamProduct) (*streamProduct, *productSkip) {
 type ssfSub struct {
 	prod   *sfProductEmit
 	side   *streamFindEmit
-	off    uint32 // its block's offset in the state block
-	blk    int    // its block's bytes (the window limit follows)
+	ovl    *sfOverlapEmit // an overlapping find's one automaton (stream_set_overlap.go)
+	off    uint32         // its block's offset in the state block
+	blk    int            // its block's bytes (the window limit follows)
 	posOff uint32
 	flOff  uint32
 	ftOff  uint32
@@ -529,6 +530,19 @@ func buildSetFindEmit(sc config.SetConfig, ss *streamSet, ids []uint32, idSpace 
 		return o
 	}
 	k := 1 // read-past of a product member
+	if ss.overlap != nil {
+		o, d, end, err := buildOverlapEmit(ss.overlap, ids, ss.overlapLabels, owner, st, at)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		data = append(data, d...)
+		at = (end + 3) &^ 3
+		for int32(len(data)) < at-int32(tableBase) { //nolint:gosec // a table size
+			data = append(data, 0)
+		}
+		f.notes = o.notes
+		f.subs = append(f.subs, ssfSub{ovl: o, off: place(o.blockBytes()), blk: o.blockBytes(), posOff: ovPos, flOff: ovFlags, ftOff: ovFatal})
+	}
 	for _, p := range ss.findProducts {
 		pids := make([]uint32, len(p.members))
 		for i, m := range p.members {
@@ -612,6 +626,10 @@ func (f *setFindEmit) appendBodies(cs []byte, memIdx, base int) []byte {
 	for _, s := range f.subs {
 		if s.side != nil {
 			cs = s.side.appendBodies(cs, memIdx)
+			continue
+		}
+		if s.ovl != nil {
+			cs = s.ovl.appendBodies(cs, memIdx)
 			continue
 		}
 		cs = appendCodeEntry(cs, s.prod.openBody())

@@ -738,7 +738,7 @@ func gatedOracleFrom(pats []string, input string, from int) []setMatch {
 			if s < 0 {
 				break
 			}
-			if !(s == e && s == prevEnd) {
+			if s != e || s != prevEnd {
 				out = append(out, setMatch{PatternID: k, Start: s, End: e})
 				prevEnd = e
 			}
@@ -2169,7 +2169,7 @@ func TestSparseMemberCharSkipMatchesGo(t *testing.T) {
 		var sb strings.Builder
 		sb.WriteString(strings.Repeat("x", rng.Intn(16))) // shifts the chunks against the characters
 		for r := rng.Intn(5) + 1; r > 0; r-- {
-			sb.WriteString(fmt.Sprintf("union%sk%02d%s", []string{" ", "\t", "  "}[rng.Intn(3)], rng.Intn(40), tail(rng.Intn(120)+1)))
+			fmt.Fprintf(&sb, "union%sk%02d%s", []string{" ", "\t", "  "}[rng.Intn(3)], rng.Intn(40), tail(rng.Intn(120)+1))
 			if rng.Intn(4) > 0 {
 				sb.WriteString("; ")
 			}
@@ -2342,9 +2342,9 @@ func TestSetCharLoopSkipMatchesGo(t *testing.T) {
 			n := []int{1, 2, 3, rng.Intn(40) + 1}[rng.Intn(4)]
 			switch rng.Intn(3) {
 			case 0:
-				sb.WriteString(fmt.Sprintf("ключ%d=%s; ", rng.Intn(8), word(n)))
+				fmt.Fprintf(&sb, "ключ%d=%s; ", rng.Intn(8), word(n))
 			case 1:
-				sb.WriteString(fmt.Sprintf("val:%s=%s ", word(n), []string{"ab", word(rng.Intn(5) + 1), "ж"}[rng.Intn(3)]))
+				fmt.Fprintf(&sb, "val:%s=%s ", word(n), []string{"ab", word(rng.Intn(5) + 1), "ж"}[rng.Intn(3)])
 			default:
 				sb.WriteString(word(n) + " ")
 			}
@@ -5482,6 +5482,11 @@ var splitCases = [][]string{
 	// member and kept ones — and with `\b` on either side.
 	{`foo[0-9]+`, `[a-z]+\.(?:exe|dll)$`, `a\w*z`, `admin[a-z]*@example\.com$`},
 	{`foo[0-9]+`, `\b[a-z]+\.(?:exe|dll)$`, `a\w*z\b`, `admin[a-z]*@example\.com$`},
+	// TRIGGERS: split members whose every match begins with a literal of
+	// two bytes or more keep it in the buckets (set_split.go "Triggers") —
+	// two of them in one set, and a trigger whose literal kept members share.
+	{`foo[a-z]+bar`, `fo[a-z]+X`, `ob`},
+	{`ey[a-zJ]+\.`, `eyJ`, `J\.`},
 	splitMany(),
 }
 
@@ -5504,6 +5509,7 @@ var splitInputs = []string{
 	"xyabcdefghijkac7X foo", "abfooabfooaqwertyuiopac1X", "zzabcdefghijc5X foo zabcdefghijc5X",
 	"run setup.exe", "foo12 ax.dll", "admin@example.com", "adminx@example.com x", "azfoo1 abz.exe",
 	"a.dll", "foo9 adminq@example.com", "x.exe.dll", "foo1foo2 azaz",
+	"foofoobar", "fooaX fobar foobazbar", "obfoob fooobX", "eyJab.eyJ.", "eyJeyJa.J.ey", "eyeyJ.eyab.",
 }
 
 // splitDiag compiles pats as a gated set and returns its split member ids.
@@ -5688,6 +5694,169 @@ func TestSetSplitBatchAgainstOracle(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestSetTriggersAgainstOracle drives sets with TRIGGERS (set_split.go
+// "Triggers") over inputs built from the members' own pieces, so triggers,
+// near-misses and matches crowd each other: gated `find` from several offsets
+// and as a whole drive with undersized probes (the overflow re-call), its
+// batch entry at capacities 1, P and 64, and the scan pair — the narrow and
+// the wide `_all` form — against Go. Then the trigger's purpose, in fuel:
+// `scan_any` over 64 KiB with a JWT at the start reads little of the rest.
+func TestSetTriggersAgainstOracle(t *testing.T) {
+	secrets := []string{`AKIA[0-9A-Z]{16}`, `aws_secret_access_key\s*=\s*[0-9a-zA-Z/+]{40}`, `ghp_[0-9a-zA-Z]{36}`,
+		`gho_[0-9a-zA-Z]{36}`, `ghu_[0-9a-zA-Z]{36}`, `eyJ[0-9a-zA-Z_\-]{20,}\.[0-9a-zA-Z_\-]{20,}\.`,
+		`xox[baprs]-[0-9a-zA-Z\-]{10,}`, `sk_live_[0-9a-zA-Z]{24,}`, `sk_test_[0-9a-zA-Z]{24,}`, `AIza[0-9A-Za-z\-_]{35}`}
+	var wide []string // 70 members: the wide `_all` form without a Backtracking member
+	for i := 0; i < 68; i++ {
+		wide = append(wide, fmt.Sprintf("k%02dq", i))
+	}
+	wide = append(wide, `eyJ[a-z]+\.[a-z]+\.`, `foo[a-z]+bar`)
+	// Triggers past bucket bit 0, beside kept members of their own bucket
+	// that accept AFTER the trigger's literal (re2test's SparseLit block).
+	keyed := []string{`key=[^ ]+(?: [^\n]*)?`, `key=[^;]+;`, `key=\w+\b`, `key=[a-z]+\B`, `key=[^\n]*$`,
+		`key=[a-z]*[0-9]`, `key=(?:ab)+c`, `key=[^z]{3,}z`, `key=\d+`, `key=[a-z]+=[^&]*&`}
+	for i := 0; i < 30; i++ {
+		keyed = append(keyed, fmt.Sprintf("key=[a-z]+%dq", i))
+	}
+	sets := [][]string{
+		secrets,
+		{`foo[a-z]+bar`, `xy`, `ba`, `eyJ[a-z]+\.[a-z]+\.`, `[0-9]+z`},
+		{`eyJ[a-zJ]+\.`, `ey`, `J\.`},
+		{`foo[a-z]+bar`, `fo[a-z]+X`, `ob`, `eyJ[a-z]*\.`},
+		// Kept members that rarely match: `scan_any` answers by a trigger.
+		{`eyJ[a-zA-Z]{20,}\.[a-zA-Z]{20,}\.`, `xyzw`, `qqqq`},
+		wide,
+		keyed,
+	}
+	toks := []string{"foo", "bar", "eyJ", "ey", "J", "a", "b", "q", ".", ".", "x", "y", "z", "1", "ba", "\n",
+		"key=", "key=", ";", " ", "=", "&", "7q", "ab", "c",
+		"AKIA", "ABCDEFGHIJKLMNOP", "fo", "X", "ob", "k07q", "abcdefghijklmnopqrstuvw",
+		"eyJabcdefghijklmnopqrstuvw.abcdefghijklmnopqrstuvw.", "eyJabcdefghijklmnopqrstuvw.abc."}
+	rng := rand.New(rand.NewSource(7))
+	for si, pats := range sets {
+		entries := make([]config.PatternEntry, len(pats))
+		for i, p := range pats {
+			entries[i] = config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: p}
+		}
+		_, _, diags, err := compile.CompileFileDiag(config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+			Name: "s", Find: "f", ScanAny: "sa", ScanAll: "sl", Patterns: config.PatternSelector{All: true},
+		}}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags[0].TriggerMembers) == 0 {
+			t.Fatalf("set %d: no trigger (split %v); the test would not reach one", si, diags[0].SplitMembers)
+		}
+		// `scan_any` without `scan_all`: its probes are the first-hit ones.
+		names := make([]string, len(pats))
+		for i := range names {
+			names[i] = entries[i].Name
+		}
+		anyW, _, _, err := compile.CompileFileDiag(config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{{
+			Name: "s", ScanAny: "cap_scan_any", Patterns: config.PatternSelector{Names: names},
+		}}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; n < 120; n++ {
+			var sb strings.Builder
+			for sb.Len() < 1+rng.Intn(160) {
+				sb.WriteString(toks[rng.Intn(len(toks))])
+			}
+			in := sb.String()
+			r := newCapRunner(t, pats, in, false)
+			got := driveGatedCaps(t, r, in)
+			want := gatedOracle(pats, in)
+			sortMatches(got)
+			sortMatches(want)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("set %d over %q: gated find %v, want %v", si, in, got, want)
+			}
+			for _, from := range []int{0, rng.Intn(len(in) + 1), rng.Intn(len(in) + 1)} {
+				f := int32(from)
+				wantAll := oracleScanAll(pats, in, from, nil)
+				gotAny := int(r.call(t, "cap_scan_any", r.inBase, int32(len(in)), f).(int32))
+				if (gotAny < 0) != (len(wantAll) == 0) || (gotAny >= 0 && !containsInt(wantAll, gotAny)) {
+					t.Fatalf("set %d over %q: scan_any(from=%d) = %d, want one of %v", si, in, from, gotAny, wantAll)
+				}
+				if gotAll := r.allIDs(t, "cap_scan_all", r.inBase, int32(len(in)), f); !eqIDs(append([]int(nil), wantAll...), gotAll) {
+					t.Fatalf("set %d over %q: scan_all(from=%d) = %v, want %v", si, in, from, gotAll, wantAll)
+				}
+			}
+			r.Close()
+			ar := newCapRunnerFrom(t, anyW, pats, in)
+			for _, from := range []int{0, rng.Intn(len(in) + 1)} {
+				wantAll := oracleScanAll(pats, in, from, nil)
+				gotAny := int(ar.call(t, "cap_scan_any", ar.inBase, int32(len(in)), int32(from)).(int32))
+				if (gotAny < 0) != (len(wantAll) == 0) || (gotAny >= 0 && !containsInt(wantAll, gotAny)) {
+					t.Fatalf("set %d over %q: scan_any alone (from=%d) = %d, want one of %v", si, in, from, gotAny, wantAll)
+				}
+			}
+			ar.Close()
+			br := newBatchRunner(t, pats, in, false)
+			for _, c := range []int32{1, int32(len(pats)), 64} {
+				got := br.drive(t, c, false)
+				sortMatches(got)
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Fatalf("set %d over %q: batch cap %d %v, want %v", si, in, c, got, want)
+				}
+			}
+			br.release()
+		}
+	}
+
+	// The fuel: scan_any finds the JWT at the start and stops.
+	cfg := wasmtime.NewConfig()
+	cfg.SetConsumeFuel(true)
+	cfg.SetWasmSIMD(true)
+	engine := wasmtime.NewEngineWithConfig(cfg)
+	w, _, err := compileCaps(secrets, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := wasmtime.NewModule(engine, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+	dataTop, err := utils.ParseDataSectionBytes(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := "eyJhbGciOiJIUzI1NiIsInR5cCI6.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6.x " +
+		strings.Repeat("the quick brown fox jumps over the lazy dog\n", 65536/44)
+	st := wasmtime.NewStore(engine)
+	defer st.Close()
+	st.SetFuel(1 << 62)
+	inst, err := wasmtime.NewInstance(st, mod, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := inst.GetExport(st, "memory").Memory()
+	const page = 65536
+	inBase := int32((dataTop + page - 1) / page * page)
+	top := inBase + int32((len(in)+page-1)/page*page)
+	if need := uint64(top+page) / page; need > mem.Size(st) {
+		if _, err := mem.Grow(st, need-mem.Size(st)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copy(mem.UnsafeData(st)[inBase:], in)
+	if err := setScratchBase(st, inst, top); err != nil {
+		t.Fatal(err)
+	}
+	v, err := inst.GetFunc(st, "cap_scan_any").Call(st, inBase, int32(len(in)), int32(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.(int32) != 5 {
+		t.Fatalf("scan_any = %d, want 5 (the JWT)", v.(int32))
+	}
+	left, _ := st.GetFuel()
+	if used := uint64(1<<62) - left; used > uint64(len(in)) {
+		t.Errorf("scan_any with a JWT at the start used %d fuel over %d bytes: the trigger did not stop the walk", used, len(in))
 	}
 }
 

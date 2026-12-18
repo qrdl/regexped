@@ -16,7 +16,7 @@ YAML Config → Parse Patterns → Select Engine → Compile → Generate WASM �
   config/      compile/        compile/       compile/    compile/       generate/       merge/
 ```
 
-**Streams.** `streaming:` on a `patterns:` or `sets:` entry turns its streamable exports — a pattern's `match_func` and `find_func`, every set capability — into STREAMS (`docs/streaming.md`): the input pushed in chunks, each match reported as soon as it is decided. Two ABI shapes: ONE-SHOT (`match_func`, `scan_*`, `match_*`: push scans the chunk in place, answers kept by the stub until step) and FIND (`find_func`, a set's `find`: push copies into an input buffer the CALLER owns, next reads it). Automata in `compile/stream_auto.go` (a determinized Pike VM with start registers), emitters in `compile/stream_*emit*.go` and `stream_set_*.go`, component resources in `compile/component_stream.go`, stubs in `generate/*_stream.go`. In a module build the STUB holds a stream's memory and the module allocates nothing; a component holds its own. An unbounded read-past needs `unbounded_buffer:` (the per-stream cap) and keeps NOTES that keep it linear.
+**Streams.** `streaming:` on a `patterns:` or `sets:` entry turns its streamable exports — a pattern's `match_func`, `find_func` and `groups_func`, every set capability — into STREAMS (`docs/streaming.md`): the input pushed in chunks, each match reported as soon as it is decided. Two ABI shapes: ONE-SHOT (`match_func`, `scan_*`, `match_*`: push scans the chunk in place, answers kept by the stub until step) and FIND (`find_func`, `groups_func`, a set's `find`: push copies into an input buffer the CALLER owns, next reads it). A streaming `groups_func` is the find automaton with capture slots carried per thread as registers (`buildStreamGroups`): a result is 8 bytes per group, `abi.StreamGroupNone` for one that took no part, positions stop at 2³² − 2; to keep a whole-input groups search beside a stream, a config puts it on an entry without `streaming:`. Automata in `compile/stream_auto.go` (a determinized Pike VM with start registers), emitters in `compile/stream_*emit*.go` and `stream_set_*.go`, component resources in `compile/component_stream.go`, stubs in `generate/*_stream.go`. In a module build the STUB holds a stream's memory and the module allocates nothing; a component holds its own. An unbounded read-past needs `unbounded_buffer:` (the per-stream cap) and keeps NOTES that keep it linear. An OVERLAPPING set's `find` streams too (`compile/stream_set_overlap.go`): one anchored automaton per member started at every byte it can begin on, starts in one state stepped as one group, each PENDING start a 16-byte node in the notes — `unbounded_buffer:` caps them when a member's match can grow without bound (a compile error without it), past it −18 `pending-starts-cap`; results come in NO order, not even per member; no `set_switch_window`.
 
 When `cfg.Sets` is non-empty, `CompileFile` (in `compile/set_emit.go`) replaces the bare `Compile` path: per-pattern bodies are emitted as before, then one function per declared set capability is appended (bucket dispatch built from `compile/set.go`, `compile/set_emit.go`, `compile/aho_corasick.go`). A set declares any of five capabilities — `match_any`/`match_all` (anchored, whole input), `scan_any`/`scan_all` (non-anchored, take an `offset`), and `find` (the only one reporting positions and extents) — and the compiler emits only the machinery those need. A set's MEMBERS are the top-level `patterns:` it selects (`all`, or a list of names) plus bare `regexps:` of its own, private to it; `config.SetConfig.Members` is the ONE member list (compiler, stub generators and harnesses all read it), and a top-level member's id is its index in `patterns:` while a set's own regexps take ids after every top-level pattern, numbered PER SET. Two members of one set that compile to the same Go program (captures stripped, simplified) are a load error (`config.EquivalentMembers`) — at config LOAD only, like the identifier rules, so a config built in code (re2test's corpus chunks hold equivalent patterns side by side) still compiles them. `find`'s default body is per-pattern non-overlapping, matching Go `FindAllIndex`'s rule via a caller-owned gate array; `overlapping: true` selects the every-start-position enumeration instead. BOTH take a scratch descriptor — a magic word, the gate array's address, and the answer cache (`internal/abi`) — and have the SAME signature: the overlapping body records no gates and uses the array as the per-drive home of a "matches nowhere" preflight verdict, which is what retires a never-dying pattern from `validMask` and stops one overlapping call being quadratic. Batching (`compile/set_batch.go`) is requested with `hints: [batch-find]` on the set rather than declared: it adds a second entry point beside `find` that fills the caller's buffer with several consecutive positions per call, resumed through an opaque i64 cursor. BOTH entries are driven by ONE shared per-position worker, so a batching set carries one set of bucket code rather than two, and `find` forwards into it with the batch-only argument zeroed. The OVERLAPPING answer cache (`compile/set_overlap_ckpt.go`, shared half in `set_overlap_dp.go`) is read by both entries and needs no hint: an overlapping set whose shape qualifies emits the sweep whether or not it batches, and `find` becomes a wrapper so the cache can be read before the walk and the drive's work counter charged after it. It is CHECKPOINTED — linear in the input up to a 64 MiB budget and the square root of it above, where storing every answer would grow too large — and EVERY generated stub hands one over, sizing it from a sweep-column width `generate` learns by recompiling the set — LAZILY: the 48-byte header alone, its lazy word set, and the region allocated (fallibly where the language allows) only when the module asks for it with `-7` / the batch entry's reserved cursor `0xFFFFFFFB`, at the call where the drive would sweep; the component's `next` does the same. C is the one exception: its header needs no libc, so the cache is enabled only where `<stdlib.h>` can be included; a `-nostdlib` build with a sysroot on its include path passes `-DRX_SET_CACHE=0`, and a build without the cache walks unless the caller hands over a buffer of `<find>_cache_bytes(len)` bytes with `<find>_set_cache` — and likewise per-search notes and Backtracking memos, through `<func>_notes_bytes` / `<func>_set_notes` on every find, groups and set iterator. `match:`, `scan:` and `find_batch:` are RETIRED config keys and are load errors. A member that is not PROVABLY LINEAR in the set's bodies (`compile/set_split.go`) is split out to its own linear search — its start-anywhere find, or the Backtracking find where that cannot be built — behind merge wrappers, or covered by a work counter where the answer cache or a union automaton makes one enough (an overlapping set the cache serves also carries a no-cache companion, split, for drives with no usable cache; an overlapping set that splits keeps the cache for its KEPT members through an internal set, and gives each split member a PROGRAM SWEEP, `compile/program_sweep.go`); a set whose members are all provably linear compiles exactly as before. A standalone module keeps a DEFAULT search state of its own for callers that hand none over (`compile/default_search.go`). An overlapping set whose buckets the sweep cannot run over directly (literal or several buckets) is swept over a WHOLE-SET automaton of its own, when its walks can nest (arbitrarily many alive at once). See `docs/sets.md` for the user-facing contract. Set stubs are generated by `generate/set_stub.go`.
 
@@ -174,7 +174,10 @@ regexped/
 │   │                          #   at ~29 fuel/byte (1.6-4 where the forward pass sits in a
 │   │                          #   state looping on nearly every byte, which it crosses
 │   │                          #   with emitDominantBulkSkip; up to 52 on input that
-│   │                          #   enters and leaves that state every byte); the
+│   │                          #   enters and leaves that state every byte; the backward
+│   │                          #   pass crosses an accepting state left on ≤ 4 bytes,
+│   │                          #   `[^\n]*` reversed, 16 bytes a probe then a byte loop,
+│   │                          #   emitBackRunLoops: greedy-3 late ERROR −30%); the
 │   │                          #   per-position find is 1-8 on ordinary
 │   │                          #   text but QUADRATIC on runs that keep an attempt alive
 │   │                          #   (`a*b` over a×N). classifyFind decides at compile time:
@@ -186,7 +189,12 @@ regexped/
 │   │                          #   tripping at 4 × advanced + 64 (checked BEFORE adding the
 │   │                          #   current walk, so one long failed walk cannot trip it;
 │   │                          #   a failed walk of <= 32 bytes is not charged at all, which
-│   │                          #   took bt-find-prefix from +14.5% to +5.4% fuel) and
+│   │                          #   took bt-find-prefix from +14.5% to +5.4% fuel; ONE such
+│   │                          #   test serves the counter and the notes' waste charge,
+│   │                          #   emitFailAndSwitch: −4.9%; a LEADING REPEAT CROSSING
+│   │                          #   SPACES charges every failed walk, switchChargesEveryWalk:
+│   │                          #   `[^\n]*ERROR` over 30 B lines 498 → 1.58 fuel/byte, JSON
+│   │                          #   `[^"]*"` unchanged, 3 B lines 79 → 118) and
 │   │                          #   handing over through a -3 sentinel the dispatcher consumes.
 │   │                          #   A HINT never keeps today's find unswitched: a hinted body
 │   │                          #   takes the counter too, and a prefer-no-match body's
@@ -416,6 +424,23 @@ regexped/
 │   │                          #   or a quiet step into an idle state (taken, then the skip). A naive
 │   │                          #   turn, one test per 8 bytes, walked idle stretches: +9% to +72%.
 │   │                          #   csv match_any/match_all 25.0 → 15.4 fuel/byte, log scans −16%
+│   ├── stream_set_overlap.go  # An OVERLAPPING set's find stream: the set find's ONE sub (sfOverlapEmit;
+│   │                          #   stream_set_find.go keeps the set header and exports). Per member the
+│   │                          #   anchored automaton (buildStreamOverlap, start state per previous-byte
+│   │                          #   kind), started where it can begin — and only where the NEXT byte keeps
+│   │                          #   it alive or it records on the first: a row of start lists per (kind,
+│   │                          #   byte) by the next byte, the end, or nothing pushed yet (a start that
+│   │                          #   dies a byte later unseen was ~300 fuel; log set 16.1× → 4.2× the
+│   │                          #   whole-input overlapping find, secrets 19.5× → 1.7×) — with a SIMD idle
+│   │                          #   skip probing the stop byte AND the byte after it (pairProbe), its live
+│   │                          #   starts GROUPED by state (merged by
+│   │                          #   a stamp), a group's starts a circular list of 16-byte nodes in N {start,
+│   │                          #   next, end, next bucket}; a free list, an emit queue drained into out.
+│   │                          #   Nodes hold INTERNAL positions (reported = internal + delta), so rebase
+│   │                          #   moves three words. Bounded members: N sized by the compiler; unbounded:
+│   │                          #   unbounded_buffer is N's cap, −18 past it. Unicode mode: LATE members (an
+│   │                          #   empty match before a continuation byte) and a UTF-8 decoder. Class maps
+│   │                          #   u16 (over 64 classes a × 4 byte overflowed)
 │   ├── stream_set_find.go     # A SET's find stream: lockstep PRODUCTS (bounded read-past) and
 │   │                          #   SIDE-BY-SIDE members (the pattern find emitter in set mode,
 │   │                          #   sfSetMode: 12-byte {id, start, end} results, its walk stopped at a
@@ -733,6 +758,20 @@ regexped/
 │   │                          #   is finished on the path that began it), zeroing the gate array once
 │   │                          #   (header ready = -2) when it switches mid-drive. A set
 │   │                          #   whose members are all provably linear compiles as before.
+│   │                          #   TRIGGERS: a split member whose every match begins with
+│   │                          #   an ASCII literal of 2+ bytes (mandLit at offset 0), beside a
+│   │                          #   kept literal member, keeps that literal in the buckets as a
+│   │                          #   pseudo-member under its id (triggerPseudos; none overlapping,
+│   │                          #   none where a trial packing puts it in a fallback/sparse bucket,
+│   │                          #   brings a sparse counter or a scalar frontend — triggersFit).
+│   │                          #   `find`: the kept answer's trigger tuple is taken out and is
+│   │                          #   the member's lower bound; the first kept call is transactional
+│   │                          #   and asked again with the trigger gates dead when it overflows.
+│   │                          #   scan_any: the kept walk calls a hidden trigHit at the first hit
+│   │                          #   (emitSetAnyIDTrig); scan_all: the bit runs the member. Unions
+│   │                          #   are built without them (trigScan). Secrets set, 100 KB, no
+│   │                          #   secret −13.8% fuel; scan_any, early JWT −99.3%; `eyJ ` repeated
+│   │                          #   +35% / +51% (scan pair)
 │   │                          #   A split member with notes keeps its OWN search block,
 │   │                          #   named by the scratch descriptor's SECOND form (magic RXFB,
 │   │                          #   fifth field blocks_ptr; abi.FindScratchMagicBlocks) —
@@ -870,8 +909,10 @@ regexped/
 │   │                          #   cycle of states some member can no longer accept from stops
 │   │                          #   once no still-wanted member can accept. Not sparse buckets.
 │   │                          #   Every frontend and fallback buckets too (bucketLivenessExit),
-│   │                          #   tested only when the walk ENTERS a new state: on every byte
-│   │                          #   it cost overlap-shape-3 +10.5%, on a state change +3.8%
+│   │                          #   tested only when the walk ENTERS a new state, and only
+│   │                          #   where no wanted member accepts (the else of the accept
+│   │                          #   bits): on every byte it cost overlap-shape-3 +10.5%, on
+│   │                          #   a state change +3.8%, now nothing on accepting bytes
 │   ├── region.go              # Set table-region allocation: the sequential blocks CompileSet lays out
 │   ├── set_anchored_union.go  # The ANCHORED union automaton serving match_any / match_all
 │   ├── set_bt.go              # Backtracking as the set fallback engine for members over max_dfa_states
@@ -1796,7 +1837,8 @@ search global at 0 (no counter, no notes). `tools/fuzz`'s `TestFindFrom*` and
 
 ### Streams (`make -C tools/re2test stream …`, in `make test`)
 
-`-stream` compiles every corpus pattern's match_func and find_func again as
+`-stream` compiles every corpus pattern's match_func, find_func and (with
+captures) groups_func again as
 STREAMING entries and drives them through `internal/streamstub` — the whole
 input, every cut into two chunks, 1-byte chunks, empty chunks, the state block
 moved and the caller's buffer overwritten between calls, rebase at every push
@@ -1807,8 +1849,11 @@ automaton, and by the row's every-match column (the corpus's, the high-byte
 twin's, or Go's FindAll under `--all-matches`, which the stream targets pass)
 — the interpreter shares the automaton's construction, so alone it cannot see
 an error in it. The run prints how many rows had the column.
-`stream`: 5,205,664 rows per leg; `stream-unicode`: 5,205,327 rows and the
-Unicode variants' 5,636,520; `stream-custom`; `setcaps-stream` /
+A groups stream's second judge is Go's FindAllSubmatchIndex (the row's
+every-match column, extents only, where Go cannot state the groups: invalid
+UTF-8 in Unicode mode). `stream`: 5,205,664 rows per leg (groups 334,152);
+`stream-unicode`: 5,205,327 rows and the Unicode variants' 5,636,520 (groups
+334,152 and 2,004,912); `stream-custom`; `setcaps-stream` /
 `setcaps-unicode-stream` (`--sets -stream`, every set chunk as one streaming
 set with all five capabilities): 9,287 and 9,133 rows — 0 failures. CI runs
 each target as its own step, in four jobs after the build job and only on a
@@ -2087,7 +2132,7 @@ drive: fuel at doubling input sizes, whose ratio is ×2 when the drive is linear
 when it is quadratic. Fuel is exact, so the verdict does not depend on machine load.
 
 `make adversary` runs the table twice, in byte mode and in Unicode mode
-(`adversary-unicode`, every compile `-unicode`: 94 rows, 0 failed; the 11 `stream/` rows drive streams).
+(`adversary-unicode`, every compile `-unicode`: 99 rows, 0 failed; the 16 stream rows — 14 `stream/`, 2 `report/stream` — drive streams).
 `rows.go` is the table: rows expected LINEAR fail the run when the last ratio exceeds
 2.5, or when a ratio RISES past 2.1 (a quadratic share climbs; fixed costs only fade),
 and a row marked `Arms` fails when its drive never armed or tripped at the largest size;
@@ -2366,7 +2411,7 @@ compile — only to merge; a `component` build cannot finish without wasm-tools.
 
 ---
 
-**Last Updated:** 2026-12-06
+**Last Updated:** 2026-12-17
 **CLI commands:** `generate` (stubs, including `stub_type: wit`; the language is `stub_type`, else the extension of the path written — `-o`, else `stub_file`, generate.ForOutput), `compile` (a module, or a component + sibling `.wit` under `wasm_format: component`; makes the output directory), `merge` (`-o -` through a temp file), `check` (everything, nothing written, silent unless a report flag is given), `help [<command>]`, `--version` (debug.ReadBuildInfo). The config load also checks UTF-8 and every regexp's syntax at its line (config.checkUTF8 / checkRegexpSyntax). The report is `--verbose[=brief|full]` with `--verbose-format=plain|json` on `compile` and `check` (`compile/report.go`), to STDOUT — so `compile -o -` with either flag is a usage error. Set-composition diagnostics are its full level's set section. `--diag-json` was REMOVED (a usage error naming the replacement): its `CmdWriteDiagJSON` RE-RAN `CompileSet` rather than reading the real compile, and omitted the set's `LikelyMode` until 2026-09-02, reporting the NEUTRAL frontend whatever `hints:` said.
 **Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/streaming_perf.md` (streams against the whole-input exports, in fuel), `docs/memory.md` (the memory model of the three output kinds)
 **Set capabilities:** `match_any` / `match_all` (anchored, whole input, over dedicated non-leftmost-first automata), `scan_any` / `scan_all` (non-anchored; `scan_any` returns a bare pattern id and NO position, which is what lets it compile to a single union-automaton pass — 27 fuel/byte against 78; that pass serves any literal-less set up to 256 ids, in a narrow i64-accumulator form to 64 and a wide per-state-row form above it), `find` (positions and extents; gated per-pattern non-overlapping by default, `overlapping: true` for every-start enumeration — one signature, both take the gate array). Batching is `hints: [batch-find]` on the set, not a capability.

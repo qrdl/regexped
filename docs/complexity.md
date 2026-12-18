@@ -90,6 +90,11 @@ ordinary find costs 1-8 on text it can skip, so the compiler picks per pattern:
   the call hands over to the start-anywhere find. A failed walk of 32 bytes or
   fewer is not charged, and the counter is checked before a walk is added, so
   one long failed walk does not trip it. Ordinary text never trips it: 0-6%.
+  A pattern opening with a repeat of a class holding the space byte
+  (`[^\n]*ERROR`) charges every failed walk, however short: its walks end at
+  the next line, so over short lines none passed 32 bytes and the switch never
+  handed over (30-byte lines without ERROR: 498 instructions per byte, now
+  1.6).
   A literal-anchored find on a ONE-byte literal is the exception: it always
   takes the switch, and charges EVERY failed candidate its walk plus 40, since
   what it guards against is many short failed candidates of a common byte.
@@ -204,7 +209,11 @@ so neither is searched again before the drive reaches it. A split member that
 keeps notes or a Backtracking budget gets its own search block. Measured at
 64 KB on single-shape and mixed sets: on ordinary text a split member's `find`
 ranges from 17× faster to 14× slower than the bucket's; on the runs that were
-quadratic it is 19,000-66,000× faster.
+quadratic it is 19,000-66,000× faster. A **triggered** member (one whose
+matches all begin with a literal the buckets look for) is searched only from
+its literal's next occurrence: a bucket answer of that literal alone makes the
+merge call the buckets again past it, so each such call reads input the last
+one did not.
 
 **The scan pair.** `scan_any` / `scan_all` over a literal frontend carry a
 work counter over the probes' walks that hands the call to a start-anywhere
@@ -306,6 +315,15 @@ the same two questions apply: does it re-read, and what does it keep.
   automaton reads at most `set_switch_window` bytes ahead of the one furthest
   behind, so the bytes the set must keep for the slowest stay bounded by it
   plus the side-by-side members' read-past.
+- **An overlapping set's find stream** reads every byte once and re-reads
+  nothing. Each member's automaton runs from every start it can begin on, but
+  starts in the same state step as ONE: a byte costs at most one step per
+  state of each member, however many starts are pending, and a pending start
+  is touched again only when its match is reported or it dies. What grows
+  with the input is the number of pending starts — a member whose match can
+  grow without bound (`b+` over `b`×N) keeps N — at 16 bytes each, capped by
+  `unbounded_buffer`: past it the stream answers pending-starts-cap and is
+  dead ([streaming.md](streaming.md#overlapping-sets-pending-starts)).
 - **The caller's keep count is not bounded by regexped.** The bytes a caller
   keeps to print a match — a line never ended, a quote never closed — grow up
   to 2 GiB on adversarial input, past which the stream answers
@@ -332,6 +350,7 @@ cannot have it.
 | default state (standalone, raw callers) | what a stub would allocate | grown on first use, reused, regrown to at least twice the size only when a drive needs more |
 | a find stream's input buffer | up to `max_input_buffer`; else the largest chunk pushed plus the kept bytes (≤ K, or ≤ `unbounded_buffer`) | per open stream, held by the stub (a component: by itself) |
 | a find stream's notes | about ⌈rows / 8⌉ per kept byte | once the stream arms |
+| an overlapping set's find stream's notes | 16 bytes per pending start per member, up to `unbounded_buffer` (sized by the compiler when every member's match is bounded) | as starts become pending |
 
 - **Call-time growth.** The fallback's memory and every frame stack are placed
   at a scratch base and grown with `memory.grow` when they do not fit — nothing

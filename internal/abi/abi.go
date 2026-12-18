@@ -424,8 +424,10 @@ const (
 	// StreamBelowFloor: `rebase(y)` with y below the stream's floor; nothing
 	// changed.
 	StreamBelowFloor = -13
-	// StreamPositionOverflow: a push whose bytes would take a position past
-	// 2³² − 1; nothing taken. Rebase first.
+	// StreamPositionOverflow: a position past the stream's limit, 2³² − 1
+	// (2³² − 2 on a groups_func stream): a push whose bytes would pass it,
+	// nothing taken (rebase first), or a groups stream's rebase(2³² − 1),
+	// nothing changed (use a lower y).
 	StreamPositionOverflow = -14
 	// StreamUnboundedBufferCap: a `find` stream would keep more bytes than its
 	// unbounded_buffer allows. FATAL: the stream is dead.
@@ -437,6 +439,10 @@ const (
 	// than 2³¹ bytes (its keep count would pass 2 GiB), answered by next in
 	// place of NEED INPUT. FATAL: the stream is dead.
 	StreamAttemptTooOld = -17
+	// StreamPendingStartsCap: an overlapping set `find` stream would hold
+	// more pending match starts than its unbounded_buffer allows (the
+	// memory they take, 16 bytes each). FATAL: the stream is dead.
+	StreamPendingStartsCap = -18
 )
 
 // A `find` stream's next (<f>_next(a, i, n, n_size, out, cap) -> i32): n ≥ 1
@@ -452,6 +458,10 @@ const (
 	// StreamSetFindEntryBytes is one set `find` result in out: id, start, end
 	// (u32).
 	StreamSetFindEntryBytes = 12
+	// StreamGroupNone is a `groups_func` stream's slot of a group that took
+	// no part in the match (its start and its end); a groups stream's
+	// positions stop at StreamGroupNone − 1.
+	StreamGroupNone = 0xFFFFFFFF
 	// StreamFindFlagsOff is the offset of a `find` stream's flags word in its
 	// state block, and StreamFindArmed the flag that arms its notes. Only a
 	// harness writes it, after open, to have notes from the first byte (the
@@ -459,6 +469,11 @@ const (
 	StreamFindFlagsOff = 32
 	StreamFindArmed    = 8
 )
+
+// StreamGroupsEntryBytes is one `groups_func` stream result in out for a
+// pattern of groups groups (group 0 included): each group's start and end
+// (u32), StreamGroupNone for a group that took no part.
+func StreamGroupsEntryBytes(groups int) int { return 8 * groups }
 
 // StreamMatchEndBytes is a match_func stream's answer in `out`: its end, a
 // u32. A stream's answer area is at least StreamOutMinBytes.

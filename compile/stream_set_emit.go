@@ -207,10 +207,33 @@ func existSrc(p *existProduct) ssProductSrc {
 		src.idle = append(src.idle, int32(si)) //nolint:gosec // under 2^16
 	}
 	src.groups = groups
-	if len(p.autos) == 1 {
+	if len(p.autos) == 1 && innerResumable(p.autos[0], groups) {
 		src.inner = p.autos[0].innerLiteral()
 	}
 	return src
+}
+
+// innerResumable reports whether a one-member product's inner-literal scan
+// can resume after a hit. It resumes in the idle state of the byte before,
+// or — where the member has none of that kind, every such byte starting an
+// attempt the scan proved doomed — in the state it is in. Not where the
+// member's state of that kind is DEAD: `^a?ey` after its first byte can
+// never be found, and a resume in another state reported it found in
+// "aaey".
+func innerResumable(a *existAuto, groups map[string]*[4]int32) bool {
+	for _, g := range groups {
+		for k, s := range g {
+			if s >= 0 {
+				continue
+			}
+			for si, st := range a.states {
+				if a.dead[si] && len(st.pcs) == 0 && !st.pend && st.u8 == u8None && int(st.ctx) == k {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func anchoredSrc(p *anchoredProduct) ssProductSrc {

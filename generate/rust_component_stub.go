@@ -80,7 +80,7 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 			if !re.Streaming.On {
 				continue
 			}
-			for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+			for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 				if x[1] != "" {
 					inner += genRustComponentStream("matcher", x[0], x[1], names[x[1]], sizes[x[1]].Stream)
 				}
@@ -165,7 +165,7 @@ world %s {
 
 	errs := rustErrorPreamble()
 	if cfg.AnyStreaming() {
-		errs = rustStreamErrorPreamble(false)
+		errs = rustStreamErrorPreamble(false, cfg)
 	}
 	b.WriteString(wrapRustModule(errs+inner, cfg.RustModuleName()))
 	return b.String(), nil
@@ -219,8 +219,16 @@ func genRustComponentInner(cfg config.BuildConfig, names map[string]string) (str
 	var b strings.Builder
 	for _, re := range cfg.Patterns {
 		if re.Streaming.On {
-			// Its match_func and find_func are streams, written after.
-			re.MatchFunc, re.FindFunc = "", ""
+			// Its match_func, find_func and groups_func are streams, written
+			// after; a groups stream's index constants here.
+			if re.GroupsFunc != "" {
+				numGroups, namedGroups, err := extractGroupInfo(re.Regexp)
+				if err != nil {
+					return "", fmt.Errorf("regexp %q: %w", re.Written(), err)
+				}
+				b.WriteString(genRustGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups))
+			}
+			re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 		}
 		if re.MatchFunc != "" {
 			b.WriteString(genRustComponentMatch(re.MatchFunc, rustWitFuncName(names[re.MatchFunc])))

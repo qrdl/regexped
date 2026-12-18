@@ -94,7 +94,7 @@ sets:
 func TestStreamingStreamedExports(t *testing.T) {
 	on := StreamingConfig{On: true}
 	p := PatternEntry{Regexp: "a", MatchFunc: "m", FindFunc: "f", GroupsFunc: "g", Streaming: on}
-	want := []SetCapability{{"match_func", "m"}, {"find_func", "f"}}
+	want := []SetCapability{{"match_func", "m"}, {"find_func", "f"}, {"groups_func", "g"}}
 	if got := p.StreamedExports(); !reflect.DeepEqual(got, want) {
 		t.Errorf("pattern: got %v, want %v", got, want)
 	}
@@ -112,6 +112,22 @@ func TestStreamingStreamedExports(t *testing.T) {
 	cfgS := BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}, Sets: []SetConfig{s}}
 	if !cfgP.AnyStreaming() || !cfgS.AnyStreaming() || (BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}}).AnyStreaming() {
 		t.Error("AnyStreaming wrong")
+	}
+	// Only a streaming overlapping find answers pending-starts-cap.
+	ov := SetConfig{Name: "o", Find: "f", Overlapping: true, Streaming: on}
+	for _, c := range []struct {
+		set  SetConfig
+		want bool
+	}{
+		{ov, true},
+		{SetConfig{Name: "o", Find: "f", Overlapping: true}, false},                   // not streaming
+		{SetConfig{Name: "o", Find: "f", Streaming: on}, false},                       // not overlapping
+		{SetConfig{Name: "o", ScanAny: "a", Overlapping: true, Streaming: on}, false}, // no find
+	} {
+		cfg := BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}, Sets: []SetConfig{s, c.set}}
+		if got := cfg.AnyOverlappingStream(); got != c.want {
+			t.Errorf("AnyOverlappingStream(%+v) = %v, want %v", c.set, got, c.want)
+		}
 	}
 }
 
@@ -146,7 +162,10 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"set_switch_window 0", pat("    find_func: f\n", "\n      set_switch_window: 0"), "at least 1 byte"},
 		{"set_switch_window not a size", pat("    find_func: f\n", "\n      set_switch_window: y"), "is not a size"},
 
-		{"nothing to stream", pat("    groups_func: g\n", " true"), "nothing to stream"},
+		{"nothing to stream", pat("    name: n\n", " true"), "nothing to stream"},
+		{"groups_func unbounded_buffer is fine, match_func's is not", pat("    groups_func: g\n  - regexp: b\n    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func or groups_func"},
+		{"groups_func prefer-match", pat("    groups_func: g\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
+		{"anchor_literal on a streaming groups_func", pat("    groups_func: g\n    anchor_literal: a\n", " true"), "anchor_literal cannot act"},
 		{"match_func unbounded_buffer", pat("    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func"},
 		{"match_func max_input_buffer", pat("    match_func: m\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find_func"},
 		{"match_func results_per_call", pat("    match_func: m\n", "\n      results_per_call: 2"), "results_per_call acts only on a streaming find_func"},
@@ -158,7 +177,7 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"anchor_literal, streaming set only", "patterns:\n  - regexp: 'xa+'\n    name: a\n    match_func: m\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 			"anchor_literal cannot act"},
 
-		{"set overlapping", set("    find: sf\n    overlapping: true\n", " true"), "overlapping: true does not stream"},
+		{"set overlapping set_switch_window", set("    find: sf\n    overlapping: true\n", "\n      set_switch_window: 1KB"), "set_switch_window cannot act on an overlapping find"},
 		{"set prefer-match", set("    find: sf\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
 		{"set batch-find", set("    find: sf\n    hints: [batch-find]\n", " true"), `"batch-find" cannot act`},
 		{"set no find unbounded_buffer", set("    scan_any: sa\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find"},
@@ -183,14 +202,17 @@ func TestStreamingLoadErrors(t *testing.T) {
 // TestStreamingSettingsThatCanAct: the settings that still act somewhere load.
 func TestStreamingSettingsThatCanAct(t *testing.T) {
 	for _, src := range []string{
-		// Hints and anchor_literal act on a groups_func, which does not stream.
-		"patterns:\n  - regexp: 'x(a)+'\n    find_func: f\n    groups_func: g\n    hints: [prefer-match, batch-find]\n    anchor_literal: x\n    streaming: true\n",
+		// A groups_func stream takes the find stream's settings.
+		"patterns:\n  - regexp: 'x(a)+'\n    groups_func: g\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
 		// anchor_literal acts in a set that does not stream.
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\n    streaming: true\nsets:\n  - name: s\n    find: sf\n    patterns: all\n",
 		// A pattern that does not stream keeps its anchor_literal beside a streaming set.
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 		// Every find setting on a set's find; a set's own regexps are no pattern's.
 		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    scan_any: sa\n    regexps: ['b+']\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      set_switch_window: 1KB\n      max_states: 100\n",
+		// An overlapping find streams, its unbounded_buffer the cap on its
+		// pending match starts.
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    overlapping: true\n    patterns: all\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
 		// A match_func stream with max_states, the one setting it takes.
 		"patterns:\n  - regexp: 'a+'\n    match_func: m\n    streaming:\n      max_states: 100\n",
 		// max_states and max_input_buffer at their most.
@@ -210,19 +232,25 @@ func TestStreamingSettingsThatCanAct(t *testing.T) {
 // TestValidateStreamingWithoutFile: with no file, or a file the path is not
 // in, the errors are plain.
 func TestValidateStreamingWithoutFile(t *testing.T) {
-	cfg := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a)", GroupsFunc: "g", Streaming: StreamingConfig{On: true}}}}
+	cfg := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a)", Name: "n", Streaming: StreamingConfig{On: true}}}}
 	for _, raw := range [][]byte{nil, []byte("a: ["), []byte("other: 1\n")} {
 		err := validateStreaming(raw, cfg)
 		if err == nil || lineNumbered.MatchString(err.Error()) || !strings.Contains(err.Error(), "nothing to stream") {
 			t.Errorf("raw %q: got %v", raw, err)
 		}
 	}
+	// A regexp that does not parse is refused elsewhere: the results area is
+	// then sized for group 0 alone.
+	bad := &BuildConfig{Patterns: []PatternEntry{{Regexp: "(a", GroupsFunc: "g", Streaming: StreamingConfig{On: true}}}}
+	if err := validateStreaming(nil, bad); err != nil {
+		t.Errorf("a regexp that does not parse: %v", err)
+	}
 }
 
 // TestStreamExportNames: the module exports of each kind of stream.
 func TestStreamExportNames(t *testing.T) {
 	find := []string{"f_open", "f_discardable", "f_push", "f_next", "f_finish", "f_rebase"}
-	for _, field := range []string{"find_func", "find"} {
+	for _, field := range []string{"find_func", "groups_func", "find"} {
 		if !IsFindStreamField(field) {
 			t.Errorf("%s is not a find stream", field)
 		}
@@ -284,8 +312,9 @@ func TestStreamNameCollisions(t *testing.T) {
 			t.Errorf("%s: got %v, want an error containing %q", c.name, err, c.want)
 		}
 	}
-	// groups_func does not stream: it derives no stream names.
-	if _, err := loadCfgSrc(t, "stub_type: go\nimport_module: mod\npatterns:\n  - regexp: '(a)'\n    groups_func: g\n  - regexp: b\n    match_func: gStream\n"); err != nil {
-		t.Errorf("groups_func reserved a stream name: %v", err)
+	// groups_func streams too: it derives the find stream's names.
+	if _, err := loadCfgSrc(t, "stub_type: go\nimport_module: mod\npatterns:\n  - regexp: '(a)'\n    groups_func: g\n  - regexp: b\n    match_func: gStream\n"); err == nil ||
+		!strings.Contains(err.Error(), "collides with the stream type the go generator declares") {
+		t.Errorf("groups_func reserved no stream name: %v", err)
 	}
 }

@@ -23,6 +23,7 @@ doc: inputs
 	go run . -md -config cases/log.yaml     -input inputs/log.txt      -input inputs/log-quiet.txt
 	go run . -md -config cases/csv.yaml     -input inputs/csv.txt      -input inputs/csv-broken.txt
 	go run . -md -config cases/secrets.yaml -input inputs/secrets.txt  -input inputs/text.txt
+	go run . -md -config cases/groups.yaml  -input inputs/log.txt      -input inputs/csv.txt
 	go run . -md -config cases/unbounded-64k.yaml -input inputs/contacts.txt -input inputs/contacts-rules.txt
 	go run . -md -config cases/unbounded-1m.yaml  -input inputs/contacts.txt -input inputs/contacts-rules.txt
 

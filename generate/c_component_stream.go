@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 )
 
@@ -30,16 +31,26 @@ static int rx_stream_err_(unsigned char code) {
     case 5: return RX_ERR_POSITION_OVERFLOW;
     case 6: return RX_ERR_UNBOUNDED_BUFFER_CAP;
     case 7: return RX_ERR_REBASE_NOT_NOW;
-    default: return RX_ERR_ATTEMPT_TOO_OLD;
+{PSC}    default: return RX_ERR_ATTEMPT_TOO_OLD;
     }
 }
 
 `
 
+// cComponentStreamErrOf is cComponentStreamErr for cfg: the overlapping set
+// find stream's case only where the WIT has it.
+func cComponentStreamErrOf(cfg config.BuildConfig) string {
+	psc := ""
+	if cfg.AnyOverlappingStream() {
+		psc = "    case 9: return RX_ERR_PENDING_STARTS_CAP;\n"
+	}
+	return strings.Replace(cComponentStreamErr, "{PSC}", psc, 1)
+}
+
 // cComponentStreamListed reports whether a stream's resource returns a list
 // (lowered into the consumer's memory through cabi_realloc).
 func cComponentStreamListed(field string) bool {
-	return field == "find_func" || field == "find" || field == "scan_all" || field == "match_all"
+	return config.IsFindStreamField(field) || field == "scan_all" || field == "match_all"
 }
 
 // genCComponentStream is one streaming export's .c body; field is the config
@@ -56,18 +67,18 @@ extern int %snew(void);
 `, module, kebab, ffi)
 	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
 		"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
-	if field == "find_func" || field == "find" {
+	if config.IsFindStreamField(field) {
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".next", ffi+"next", "int handle, unsigned char *ret"))
 	}
 	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".finish", ffi+"finish", "int handle, unsigned char *ret"))
-	if field == "find_func" || field == "find" || field == "match_func" {
+	if config.IsFindStreamField(field) || field == "match_func" {
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".rebase", ffi+"rebase",
 			"int handle, unsigned int origin, unsigned char *ret"))
 	}
 	b.WriteString(cComponentImportDecl(module, "[resource-drop]"+kebab, ffi+"drop", "int handle"))
 	switch field {
-	case "find_func", "find":
-		b.WriteString(r.Replace(cComponentFindStream(field == "find", sz)))
+	case "find_func", "groups_func", "find":
+		b.WriteString(r.Replace(cComponentFindStream(f, field == "find", sz)))
 	case "match_func":
 		b.WriteString(r.Replace(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...)))
 	default:
@@ -306,7 +317,7 @@ int {F}_step({T} *s, int *id) {
 }
 
 // cComponentFindStream is a find stream (a pattern's, or a set's when set).
-func cComponentFindStream(set bool, sz *compile.StreamSize) string {
+func cComponentFindStream(f string, set bool, sz *compile.StreamSize) string {
 	entry, mtype := 2, "rx_match_t"
 	first := "    m->start = (size_t)s->b[0];\n    m->end = (size_t)s->b[1];"
 	kth := "        m->start = (size_t)s->b[2 * s->at];\n        m->end = (size_t)s->b[2 * s->at + 1];"
@@ -315,11 +326,31 @@ func cComponentFindStream(set bool, sz *compile.StreamSize) string {
 		first = "    m->pattern_id = (int)s->b[0];\n    m->start = (size_t)s->b[1];\n    m->end = (size_t)s->b[2];"
 		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
 	}
+	stepDecl := mtype + " *m"
+	copyB := "    for (unsigned int k = 0; k < count * {ENTRY}; k++) s->b[k] = rx_cabi_u32(raw + 4 * k);"
+	if sz.Groups > 0 {
+		// A groups stream: list<list<option<tuple<u32, u32>>>> — an outer
+		// entry is (ptr, len), an inner one @0 disc, @4 start, @8 end — into
+		// the module stub's B layout, so the rest is its code.
+		entry = 2 * sz.Groups
+		stepDecl = "rx_stream_group_t m[static " + toUpperIdent(f) + "_GROUPS]"
+		first, kth = cStreamGroupsCopy(sz.Groups, "0", "    "), cStreamGroupsCopy(sz.Groups, "s->at", "")
+		copyB = fmt.Sprintf(`    for (unsigned int k = 0; k < count; k++) {
+        const unsigned char *g = (const unsigned char *)(size_t)rx_cabi_u32(raw + 8 * k);
+        unsigned int glen = rx_cabi_u32(raw + 8 * k + 4);
+        for (unsigned int j = 0; j < %[1]d; j++) {
+            int set = j < glen && g[12 * j] != 0;
+            s->b[%[2]d * k + 2 * j] = set ? rx_cabi_u32(g + 12 * j + 4) : 0x%[3]Xu;
+            s->b[%[2]d * k + 2 * j + 1] = set ? rx_cabi_u32(g + 12 * j + 8) : 0x%[3]Xu;
+        }
+    }`, sz.Groups, entry, abi.StreamGroupNone)
+	}
 	limit := "0x7FFFFFFFu"
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0x7FFFFFFF))
 	}
-	return strings.NewReplacer("{RES}", fmt.Sprint(sz.ResultsPerCall), "{ENTRY}", fmt.Sprint(entry), "{MT}", mtype,
+	return strings.NewReplacer("{RES}", fmt.Sprint(sz.ResultsPerCall), "{ENTRY}", fmt.Sprint(entry), "{STEPDECL}", stepDecl,
+		"{COPY}", strings.ReplaceAll(copyB, "{ENTRY}", fmt.Sprint(entry)),
 		"{FIRSTM}", first, "{KTHM}", kth, "{LIMIT}", limit,
 		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax)).Replace(`size_t {F}_input_min(void) { return {INMIN}; }
 size_t {F}_notes_max(void) { return {NOTESMAX}; }
@@ -381,7 +412,7 @@ int {F}_finish({T} *s) {
     return 0;
 }
 
-` + cComponentStreamRebase + `int {F}_step({T} *s, {MT} *m) {
+` + cComponentStreamRebase + `int {F}_step({T} *s, {STEPDECL}) {
     if (s->at < s->batch) {
 {KTHM}
         s->at++;
@@ -415,7 +446,7 @@ int {F}_finish({T} *s) {
     RX_CABI_EXPECT_OURS(mark, count);
     if (count > {RES}) count = {RES};
     const unsigned char *raw = (const unsigned char *)(size_t)rx_cabi_u32(area + 8);
-    for (unsigned int k = 0; k < count * {ENTRY}; k++) s->b[k] = rx_cabi_u32(raw + 4 * k);
+{COPY}
     regexped_cabi_release(mark);
     if (count == 0) {
         m->start = 0;

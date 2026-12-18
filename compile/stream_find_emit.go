@@ -82,6 +82,9 @@ type sfCode struct {
 	// skip: the next state has a loop skip (stream_loop_skip.go), this one's
 	// index + 1: the plain walk crosses its run right after the byte.
 	skip int32
+	// recCaps: a groups stream's record's capture slots 2… (registers,
+	// sfFreshReg, capUnset).
+	recCaps []int32
 }
 
 func (c sfCode) key() string { return fmt.Sprint(c) }
@@ -90,6 +93,11 @@ func (c sfCode) key() string { return fmt.Sprint(c) }
 // bodies need.
 type streamFindEmit struct {
 	export string
+	// groups: a GROUPS stream (groups_func), its declared group count, group
+	// 0 included; 0 for a find stream. Its automaton carries the capture
+	// slots (buildStreamGroups), a result is groups × {start, end}, and a
+	// position stops at streamGroupsMaxPos.
+	groups int
 	pend   bool   // a state holds a pending start (Unicode mode)
 	prefix []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
 	// lead: prefix is an INNER literal (stream_innerlit.go) with at most
@@ -218,21 +226,44 @@ func (f *streamFindEmit) stateOf(s int32) int32 {
 	return s
 }
 
+// capOff is where a groups stream keeps the recorded match's capture slots
+// in its state block, 4 bytes each, after the registers.
+func (f *streamFindEmit) capOff() uint32 {
+	return uint32(sfbRegs + 4*f.auto.maxRegs) //nolint:gosec // a small offset
+}
+
 func (f *streamFindEmit) notesBase() uint32 {
-	return uint32(sfbRegs+4*f.auto.maxRegs+7) &^ 7 //nolint:gosec // a small offset
+	return (f.capOff() + uint32(4*f.auto.nslots) + 7) &^ 7 //nolint:gosec // a small offset
 }
 
 func (f *streamFindEmit) blockBytes() int {
 	if f.unbounded {
 		return int(f.notesBase()) + sfnBytes
 	}
-	return sfbRegs + 4*f.auto.maxRegs
+	return int(f.capOff()) + 4*f.auto.nslots
 }
+
+// entryBytes is one result's bytes in out: {start, end}, a groups stream's
+// for each group.
+func (f *streamFindEmit) entryBytes() int {
+	if f.groups > 0 {
+		return abi.StreamGroupsEntryBytes(f.groups)
+	}
+	return abi.StreamFindEntryBytes
+}
+
+// streamGroupsMaxPos is the largest position a groups stream takes: a slot
+// of 2^32 − 1 is a group that took no part. pushBody and rebaseBody both
+// refuse a position above it.
+const streamGroupsMaxPos = 0xFFFFFFFE
 
 // size is the find stream's StreamSize.
 func (f *streamFindEmit) size() StreamSize {
-	sz := StreamSize{StateBytes: f.blockBytes(), OutBytes: f.perCall * abi.StreamFindEntryBytes,
-		ResultsPerCall: f.perCall, InputMin: f.readPast + 4, MaxInputBuffer: f.limit}
+	sz := StreamSize{StateBytes: f.blockBytes(), OutBytes: f.perCall * f.entryBytes(),
+		ResultsPerCall: f.perCall, InputMin: f.readPast + 4, MaxInputBuffer: f.limit, Groups: f.groups}
+	if f.groups > 0 {
+		sz.Answer = StreamAnswerGroups
+	}
 	if f.unbounded {
 		sz.NotesMax = int64(f.recBytes) * int64(f.maxRecs)
 	}
@@ -251,25 +282,38 @@ func notesRecs(keptCap uint64, recBytes int) (minRecs, maxRecs uint32) {
 	return min(8, maxRecs), maxRecs
 }
 
-// buildStreamFindEmit builds re's streaming find over rp and lays its tables
-// out from tableBase: the emit, its data segment, and one past the tables.
-func buildStreamFindEmit(re config.PatternEntry, rp resolvedProg, tableBase int64) (*streamFindEmit, []byte, int64, error) {
+// buildStreamFindEmit builds re's streaming find over rp — its groups_func
+// when groups: the find automaton carrying the capture slots — and lays its
+// tables out from tableBase: the emit, its data segment, and one past the
+// tables.
+func buildStreamFindEmit(re config.PatternEntry, rp resolvedProg, tableBase int64, groups bool) (*streamFindEmit, []byte, int64, error) {
 	owner := re.Owner()
 	limit, err := streamMaxStates(owner, re.Streaming, rp.unicode())
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	d, err := buildStreamFind(rp, limit, false)
+	name, what, ngroups := re.FindFunc, "its streaming find automaton", 0
+	var d *streamAuto
+	if groups {
+		name, what, ngroups = re.GroupsFunc, "its streaming groups automaton", declaredGroups(re.Regexp)
+		d, err = buildStreamGroups(rp, limit, ngroups)
+	} else {
+		d, err = buildStreamFind(rp, limit, false)
+	}
 	if err != nil {
-		return nil, nil, 0, streamLimitError(owner, "its streaming find automaton", limit)
+		if groups {
+			return nil, nil, 0, streamGroupsLimitError(owner, limit)
+		}
+		return nil, nil, 0, streamLimitError(owner, what, limit)
 	}
 	if _, err := checkReadPast(d, owner, "", re.Streaming); err != nil {
 		return nil, nil, 0, err
 	}
-	f, data, end, err := newStreamFindEmit(d, owner, re.FindFunc, re.Streaming, tableBase, nil)
+	f, data, end, err := newStreamFindEmit(d, owner, name, re.Streaming, tableBase, nil)
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	f.groups = ngroups
 	return f, appendDataSegment(nil, f.cmapOff, data), end, nil
 }
 
@@ -284,12 +328,16 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		rpast = int(min(st.UnboundedBuffer.Bytes(), 1<<31-5)) //nolint:gosec // capped
 	}
 	if mib := st.MaxInputBuffer; sm == nil && mib.IsSet() && mib.Bytes() < uint64(rpast+4) { //nolint:gosec // a small bound
-		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING find of it needs "+
+		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING %s of it needs "+
 			"(%d bytes it may keep past a match, plus 4); raise max_input_buffer to at least %d, or turn streaming off for it",
-			owner, mib, rpast+4, rpast, rpast+4)
+			owner, mib, rpast+4, d.search(), rpast, rpast+4)
 	}
 	if d.maxRegs > sfiRegsMask {
-		return nil, nil, 0, fmt.Errorf("%s: its streaming find automaton needs %d registers, over %d; turn streaming off for it", owner, d.maxRegs, sfiRegsMask)
+		what := "find"
+		if d.nslots > 0 {
+			what = "groups"
+		}
+		return nil, nil, 0, fmt.Errorf("%s: its streaming %s automaton needs %d registers, over %d; turn streaming off for it", owner, what, d.maxRegs, sfiRegsMask)
 	}
 	f := &streamFindEmit{export: export, auto: d, readPast: rpast, limit: st.MaxInputBuffer,
 		perCall: st.ResultsPerCallOrDefault(), unbounded: unbounded, sm: sm}
@@ -325,7 +373,7 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			to := int(d.trans[i])
 			at := int(f.perm[s])*nc + cl
 			a := d.actions[d.act[i]]
-			c := sfCode{rec: a.rec, recEmpty: a.recEmpty, copies: a.copies, fresh: a.fresh, final: a.final, rej: a.rej}
+			c := sfCode{rec: a.rec, recEmpty: a.recEmpty, copies: a.copies, fresh: a.fresh, final: a.final, rej: a.rej, recCaps: a.recCaps}
 			if a.rec != sfNoRec {
 				c.rs = f.restartAfter(st, a.rec, a.recEmpty, d.reps[cl])
 			}
@@ -360,7 +408,7 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		case sfEOFRecorded:
 			inf |= uint32(add(sfCode{rec: sfNoRec, fresh: -1, final: true, rej: e.rej, eof: true})) << sfiEOFShift //nolint:gosec // checked below
 		case sfEOFHit:
-			c := sfCode{rec: e.rec, recEmpty: e.recEmpty, fresh: -1, final: true, rej: e.rej, eof: true}
+			c := sfCode{rec: e.rec, recEmpty: e.recEmpty, fresh: -1, final: true, rej: e.rej, eof: true, recCaps: e.recCaps}
 			c.rs = f.restartAfter(st, e.rec, e.recEmpty, -1)
 			inf |= uint32(add(c)) << sfiEOFShift //nolint:gosec // checked below
 		}
@@ -750,13 +798,17 @@ func (f *streamFindEmit) pushBody() []byte {
 	w.i32(abi.StreamComplete)
 	w.op(0x0F)
 	w.end()
-	// end + written past 2^32 − 1.
+	// end + written past 2^32 − 1 (a groups stream's: 2^32 − 2).
 	w.get(la)
 	w.op(0x35, 0x02) // i64.load32_u
 	w.b = utils.AppendULEB128(w.b, sfbEnd)
 	w.get(lwr)
 	w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
-	w.b = i64c(w.b, 0xFFFFFFFF)
+	if f.groups > 0 {
+		w.b = i64c(w.b, streamGroupsMaxPos)
+	} else {
+		w.b = i64c(w.b, 0xFFFFFFFF)
+	}
 	w.op(0x56) // i64.gt_u
 	w.ifThen()
 	w.i32(abi.StreamPositionOverflow)
@@ -861,6 +913,17 @@ func (f *streamFindEmit) rebaseBody(memIdx int) []byte {
 	w.i32(abi.StreamBelowFloor)
 	w.op(0x0F)
 	w.end()
+	if f.groups > 0 {
+		// A groups stream's positions stop at streamGroupsMaxPos (pushBody's
+		// rule): a slot of 2^32 − 1 is a group that took no part.
+		w.get(ly)
+		w.i32(-1)  // 0xFFFFFFFF, the one y above streamGroupsMaxPos
+		w.op(0x46) // i32.eq
+		w.ifThen()
+		w.i32(abi.StreamPositionOverflow)
+		w.op(0x0F)
+		w.end()
+	}
 	if f.sm != nil {
 		w.i32(0)
 		w.op(0x0F)
@@ -892,6 +955,21 @@ func (f *streamFindEmit) rebaseBody(memIdx int) []byte {
 		w.op(0x6B)
 		w.b = st32(w.b, off)
 	}
+	// A groups stream's recorded slots, but a group that took no part (−1).
+	for k := range f.auto.nslots {
+		off := f.capOff() + uint32(4*k) //nolint:gosec // a small offset
+		w.get(la)
+		w.aLoad(la, off)
+		w.tee(lst)
+		w.get(lsh)
+		w.op(0x6B)
+		w.get(lst)
+		w.get(lst)
+		w.i32(-1)
+		w.op(0x47) // ne
+		w.op(0x1B) // select: shifted unless −1
+		w.b = st32(w.b, off)
+	}
 	w.i32(0)
 	return w.endBody()
 }
@@ -913,6 +991,8 @@ type sfNext struct {
 	// recorded match, the restart position and state, the reject flag, the
 	// return code, the flags; lR0 the first register.
 	lSt, lP, lPE, lBias, lCnt, lE, lAct, lMS, lME, lRP, lRS, lRej, lRet, lFl, lR0 uint32
+	// lMC: a groups stream's recorded match's capture slots 2…
+	lMC []uint32
 	// An unbounded find's notes: the frontier, the ring's count bias, its
 	// mask and records, the tail's state and position, the decision's
 	// position, two temporaries.
@@ -1074,6 +1154,11 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	if nv > 1 {
 		x.sk.v1 = w.v128L()
 	}
+	// A groups stream's slots, after the skip's locals (which must stay
+	// under 128).
+	for range d.nslots {
+		x.lMC = append(x.lMC, w.i32L())
+	}
 	// A dead stream's code; a complete one is done.
 	w.aLoad(nxA, sfbFatal)
 	w.ifThen()
@@ -1134,6 +1219,10 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 		w.aLoad(nxA, sfbRegs+4*r)
 		w.set(x.lR0 + r)
 	}
+	for k, l := range x.lMC {
+		w.aLoad(nxA, f.capOff()+uint32(4*k)) //nolint:gosec // a small offset
+		w.set(l)
+	}
 	if f.unbounded {
 		x.notesEntry()
 	}
@@ -1160,6 +1249,9 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	}
 	for r := uint32(0); r < R; r++ {
 		w.aStoreLocal(nxA, sfbRegs+4*r, x.lR0+r)
+	}
+	for k, l := range x.lMC {
+		w.aStoreLocal(nxA, f.capOff()+uint32(4*k), l) //nolint:gosec // a small offset
 	}
 	if f.unbounded {
 		// The frontier: no position read lies past it.
@@ -1425,8 +1517,13 @@ func (x *sfNext) decide(marked bool, out int) {
 	} else {
 		w.get(nxOut)
 		w.get(x.lCnt)
-		w.i32(3)
-		w.op(0x74)
+		if f.groups > 0 {
+			w.i32(int32(f.entryBytes())) //nolint:gosec // checked at build
+			w.op(0x6C)
+		} else {
+			w.i32(3)
+			w.op(0x74)
+		}
 		w.op(0x6A)
 		w.tee(x.lE)
 		w.get(x.lMS)
@@ -1434,6 +1531,11 @@ func (x *sfNext) decide(marked bool, out int) {
 		w.get(x.lE)
 		w.get(x.lME)
 		w.b = st32(w.b, 4)
+		for k, l := range x.lMC {
+			w.get(x.lE)
+			w.get(l)
+			w.b = st32(w.b, uint32(8+4*k)) //nolint:gosec // a small offset
+		}
 		w.get(x.lCnt)
 		w.i32(1)
 		w.op(0x6A)
@@ -1540,6 +1642,17 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 		w.set(x.lRP)
 		w.i32(x.f.stateOf(c.rs))
 		w.set(x.lRS)
+		for k, r := range c.recCaps {
+			switch r {
+			case capUnset:
+				w.i32(-1)
+			case sfFreshReg:
+				x.pos()
+			default:
+				w.get(reg(r))
+			}
+			w.set(x.lMC[k])
+		}
 		if marked {
 			switch {
 			case c.eof:

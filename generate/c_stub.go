@@ -193,7 +193,7 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 	hb.WriteString(cTypesPreambleNotes(wantCache, anySearchBlock(sizes)))
 	for _, re := range entries {
 		if re.Streaming.On {
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreambleBase())
 			break
 		}
 	}
@@ -299,7 +299,7 @@ func genCStubFilesWithSets(cfg config.BuildConfig, hBasename string) (hContent, 
 		if s.Streaming.On {
 			// A streaming set's capabilities are all streams (c_stream.go);
 			// the preamble is guarded, so a second copy is harmless.
-			hb.WriteString(cStreamPreamble())
+			hb.WriteString(cStreamPreamble(cfg))
 			for _, c := range s.Capabilities() {
 				h, cc, e := genCSetStream(cfg.ImportModule, c.Field, c.Name, sizes[c.Name].Stream, mc)
 				if e != nil {
@@ -751,18 +751,25 @@ func genCPartsForEntryCounted(re config.PatternEntry, importModule string, sizes
 	var hb, cb strings.Builder
 
 	if re.Streaming.On {
-		for _, f := range []string{re.MatchFunc, re.FindFunc} {
+		if re.GroupsFunc != "" {
+			numGroups, namedGroups, e := extractGroupInfo(re.Regexp)
+			if e != nil {
+				return "", "", entryGroups{}, e
+			}
+			groups = entryGroups{num: numGroups, named: namedGroups}
+		}
+		for _, f := range []string{re.MatchFunc, re.FindFunc, re.GroupsFunc} {
 			if f == "" {
 				continue
 			}
-			h, c, e := genCStream(re, importModule, f, sizes[f].Stream, mc)
+			h, c, e := genCStream(re, importModule, f, sizes[f].Stream, mc, groups)
 			if e != nil {
 				return "", "", entryGroups{}, e
 			}
 			hb.WriteString(h)
 			cb.WriteString(c)
 		}
-		re.MatchFunc, re.FindFunc = "", ""
+		re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 	}
 	if re.MatchFunc != "" {
 		hb.WriteString(genCMatchHPart(re.MatchFunc))
@@ -1004,6 +1011,22 @@ func cGroupsNameTable(funcName string, numGroups int, namedGroups map[string]int
 }
 
 func genCGroupsStubParts(importModule, funcName, exportName string, numGroups int, namedGroups map[string]int) (hPart, cPart string) {
+	funcUpper := toUpperIdent(funcName)
+	slotCount := numGroups * 2
+	ffi := "_ffi_" + exportName
+
+	var hb, cb strings.Builder
+	h, c := genCGroupsConsts(funcName, numGroups, namedGroups)
+	hb.WriteString(h)
+	cb.WriteString(c)
+	cGroupsIterParts(&hb, &cb, importModule, funcName, exportName, funcUpper, ffi, slotCount, numGroups)
+	return hb.String(), cb.String()
+}
+
+// genCGroupsConsts is a groups_func's group count, index constants, name
+// lookup and name table: the .h and .c parts the whole-input iterator and
+// the stream share.
+func genCGroupsConsts(funcName string, numGroups int, namedGroups map[string]int) (hPart, cPart string) {
 	type namedGroup struct {
 		name  string
 		index int // 1-based capture group index
@@ -1013,12 +1036,8 @@ func genCGroupsStubParts(importModule, funcName, exportName string, numGroups in
 		named = append(named, namedGroup{n, idx})
 	}
 	sort.Slice(named, func(i, j int) bool { return named[i].index < named[j].index })
-
 	funcUpper := toUpperIdent(funcName)
-	slotCount := numGroups * 2
-	ffi := "_ffi_" + exportName
-
-	var hb, cb strings.Builder
+	var hb strings.Builder
 
 	// .h: group INDEX constants, plus the runtime lookup and the name table.
 	// This is what replaced `named_groups_func` — and it gives
@@ -1048,12 +1067,19 @@ func genCGroupsStubParts(importModule, funcName, exportName string, numGroups in
 				"   entries. Same shape as Go's regexp.SubexpNames. */\n"+
 				"const char *const *%s(void);\n\n", funcUpper, derivedFuncName(funcName, "names"))
 	}
+	// .c: the index-aligned name table, plus the lookup. Shared with the
+	// component generator: the table and the lookup are format-independent, and
+	// two copies would let the name-to-index mapping drift between formats.
+	return hb.String(), cGroupsNameTable(funcName, numGroups, namedGroups)
+}
 
+// cGroupsIterParts is the rest of genCGroupsStubParts.
+func cGroupsIterParts(hb, cb *strings.Builder, importModule, funcName, exportName, funcUpper, ffi string, slotCount, numGroups int) {
 	// .h: the iterator. Single-shot originally, which left the caller
 	// hand-rolling the advance and the empty-match guard from a COMMENT — the
 	// place they got subtly wrong, and silently. C already had this shape for
 	// its set scanner, so this applies a local idiom rather than importing one.
-	fmt.Fprintf(&hb,
+	fmt.Fprintf(hb,
 		"/* Iterator over %[1]s's non-overlapping capture matches. CALLER-owned,\n"+
 			"   so two scans can be in flight; _free and then _init again restarts\n"+
 			"   one. */\n"+
@@ -1081,14 +1107,9 @@ func genCGroupsStubParts(importModule, funcName, exportName string, numGroups in
 			"void %[1]s_free(%[2]s *iter);\n\n",
 		funcName, cIterTypeName(funcName), funcUpper)
 
-	// .c: the index-aligned name table, plus the lookup. Shared with the
-	// component generator: the table and the lookup are format-independent, and
-	// two copies would let the name-to-index mapping drift between formats.
-	cb.WriteString(cGroupsNameTable(funcName, numGroups, namedGroups))
-
 	// .c: FFI declaration
-	fmt.Fprintf(&cb, "__attribute__((import_module(\"%s\"), import_name(\"%s\")))\n", importModule, exportName)
-	fmt.Fprintf(&cb, "extern int %s(const unsigned char *ptr, unsigned int len, int *out, unsigned int from);\n\n", ffi)
+	fmt.Fprintf(cb, "__attribute__((import_module(\"%s\"), import_name(\"%s\")))\n", importModule, exportName)
+	fmt.Fprintf(cb, "extern int %s(const unsigned char *ptr, unsigned int len, int *out, unsigned int from);\n\n", ffi)
 
 	// .c: the iterator. The caller-owned array, now driven by a
 	// caller-owned iterator too, so nothing here is static and a second scan
@@ -1097,7 +1118,7 @@ func genCGroupsStubParts(importModule, funcName, exportName string, numGroups in
 	// NOTE this does NOT make the C stubs thread-safe: every Backtracking body
 	// keeps its frame stack and memo in the module's one run-time scratch
 	// region (compile/bt_scratch.go). Claim re-entrancy, not thread-safety.
-	fmt.Fprintf(&cb, `int %[1]s_init(%[2]s *iter, const char *input, size_t len, size_t offset) {
+	fmt.Fprintf(cb, `int %[1]s_init(%[2]s *iter, const char *input, size_t len, size_t offset) {
     if (!iter || (!input && len > 0)) return RX_ERR_NULL_ARG; /* (NULL, 0) is the empty input */
     iter->input = input;
     iter->len = len;
@@ -1155,8 +1176,6 @@ int %[1]s_next(%[2]s *iter, rx_group_t out_groups[static %[5]d]) {
 }
 
 `, funcName, cIterTypeName(funcName), ffi, slotCount, numGroups)
-
-	return hb.String(), cb.String()
 }
 
 // cABIParam spells one set-ABI parameter in C. set_stub.go's descriptor

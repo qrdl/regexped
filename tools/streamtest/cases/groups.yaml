@@ -1,0 +1,22 @@
+# docs/streaming_perf.md, "Capture groups": groups_func over the service log
+# and the CSV file (streamtest -gen log / csv). No entry says `streaming:`;
+# streamtest measures each with `streaming: true`.
+wasm_file: groups.wasm
+
+patterns:
+  # The date, level and component of every WARN or ERROR line.
+  - name: level_line
+    regexp: '(?m)^([0-9-]+)T[0-9:]+Z [a-z0-9-]+ (ERROR|WARN) \[([a-z]+)\]'
+    groups_func: level_lines
+  # Every login: the user's name, number and the outcome.
+  - name: login
+    regexp: 'user=([a-z]+)_([0-9]+) login (ok|failed)'
+    groups_func: logins
+  # Every request: method, path, status and time.
+  - name: request
+    regexp: '(GET|POST|PUT|DELETE) (/[^ ]*) status=([0-9]{3}) took ([0-9]+)ms'
+    groups_func: requests
+  # Every CSV row, field by field, the email split at the @.
+  - name: row
+    regexp: '(?m)^([0-9]+),([^,\n]+),([^,\n@]+)@([^,\n]+),([a-z]+),([0-9]+)\.([0-9]{2}),([0-9-]+)$'
+    groups_func: rows

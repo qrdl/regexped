@@ -217,8 +217,16 @@ func genTSStubFile(cfg config.BuildConfig) (string, error) {
 	}
 	for _, re := range cfg.Patterns {
 		if re.Streaming.On {
-			// Its match_func and find_func are streams (js_stream.go).
-			re.MatchFunc, re.FindFunc = "", ""
+			// Its match_func, find_func and groups_func are streams
+			// (js_stream.go); a groups stream keeps the index object.
+			if re.GroupsFunc != "" {
+				numGroups, namedGroups, err := extractGroupInfo(re.Regexp)
+				if err != nil {
+					return "", fmt.Errorf("pattern %q: %w", re.Written(), err)
+				}
+				sb.WriteString(genTSGroupIndices(re.GroupsFunc, numGroups, namedGroups))
+			}
+			re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 		}
 		if re.MatchFunc != "" {
 			sb.WriteString(genTSMatchFunc(re.MatchFunc))

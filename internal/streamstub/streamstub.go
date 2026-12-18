@@ -278,8 +278,12 @@ type FindOptions struct {
 }
 
 // Result is one `find` result, in stream positions; ID is a set find's
-// pattern id (0 for a pattern's).
-type Result struct{ ID, Start, End uint32 }
+// pattern id (0 for a pattern's). Groups is a groups_func stream's slots of
+// groups 1…, two per group (abi.StreamGroupNone: the group took no part).
+type Result struct {
+	ID, Start, End uint32
+	Groups         []uint32
+}
 
 // Find is a `find` stream (find_func): push copies the chunk into the input
 // buffer I the stub owns, next reads it.
@@ -348,8 +352,11 @@ func OpenFind(m Module, name string, size compile.StreamSize, alloc Alloc, opts 
 
 // entryBytes is one result's bytes in out.
 func (s *Find) entryBytes() int {
-	if s.size.Answer == compile.StreamAnswerSetFind {
+	switch s.size.Answer {
+	case compile.StreamAnswerSetFind:
 		return abi.StreamSetFindEntryBytes
+	case compile.StreamAnswerGroups:
+		return abi.StreamGroupsEntryBytes(s.size.Groups)
 	}
 	return abi.StreamFindEntryBytes
 }
@@ -566,10 +573,16 @@ func (s *Find) next() error {
 		for k := range int(r) {
 			at := int(s.out) + k*s.entryBytes()
 			if s.size.Answer == compile.StreamAnswerSetFind {
-				s.batch = append(s.batch, Result{binary.LittleEndian.Uint32(mem[at:]), binary.LittleEndian.Uint32(mem[at+4:]), binary.LittleEndian.Uint32(mem[at+8:])})
+				s.batch = append(s.batch, Result{ID: binary.LittleEndian.Uint32(mem[at:]), Start: binary.LittleEndian.Uint32(mem[at+4:]), End: binary.LittleEndian.Uint32(mem[at+8:])})
 				continue
 			}
-			s.batch = append(s.batch, Result{0, binary.LittleEndian.Uint32(mem[at:]), binary.LittleEndian.Uint32(mem[at+4:])})
+			res := Result{Start: binary.LittleEndian.Uint32(mem[at:]), End: binary.LittleEndian.Uint32(mem[at+4:])}
+			if s.size.Answer == compile.StreamAnswerGroups {
+				for j := 2; j < 2*s.size.Groups; j++ {
+					res.Groups = append(res.Groups, binary.LittleEndian.Uint32(mem[at+4*j:]))
+				}
+			}
+			s.batch = append(s.batch, res)
 		}
 	}
 	return nil

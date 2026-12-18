@@ -20,8 +20,13 @@ In short:
   patterns that spend their time in a loop over most bytes, such as
   `[^\n]*`: a stream crosses such a loop 16 bytes at a time. The high end is
   patterns with no such loop: the stream walks every byte.
+- A pattern's `groups_func` costs about what its `find_func` stream costs,
+  0.16× to 1.14× the whole-input groups export at 4 KiB chunks. The
+  exception is again a whole-input export that jumps to a literal the
+  pattern does not start with: 16× on an input where that literal never
+  appears.
 
-The measurements were made on 2026-12-09 with
+The measurements were made on 2026-12-09 (capture groups: 2026-12-14) with
 [`tools/streamtest`](../tools/streamtest/), which is also the tool to measure
 your own config with.
 
@@ -35,6 +40,7 @@ whole-input export, and as a stream.
 | a pattern's `match_func` | one call over the whole input | `push` per chunk, then `finish` |
 | a pattern's `find_func` | one call per match, each resuming after the previous match — what a generated iterator does | `push` per chunk, a `step` after every push until the stream wants input, then `finish` and the last steps |
 | a set's `match_any`, `match_all`, `scan_any`, `scan_all` | one call | `push` per chunk, then `finish` |
+| a pattern's `groups_func` | as `find_func`: one call per match, each writing every group's slots | as a pattern's `find_func`; every result carries every group's slots |
 | a set's `find` | one call per matching position | as a pattern's `find_func` |
 
 Both drives are what a generated stub does. The whole-input find hands over
@@ -45,7 +51,8 @@ Both modules are standalone modules. All matching happens inside the module;
 the tool calls exports and reads answers.
 
 **The answers are checked.** Every stream's answer is compared with the
-whole-input export's: the match's end, every find result, every id. A
+whole-input export's: the match's end, every find result, every group of
+every `groups_func` result, every id. A
 difference fails the run. For `match_any` and `scan_any` only "some member
 matched" is compared, since a set with several matching members may answer
 any of them.
@@ -302,6 +309,54 @@ What the rows show:
 - **`any_secret` over `secrets` ends at the first secret**, a few kilobytes
   in. Both drives read almost nothing, and the ratio of two such small numbers
   says little. The `text` row is the cost of a scan that finds nothing.
+
+## Capture groups
+
+`tools/streamtest/cases/groups.yaml`: four `groups_func` patterns, three for
+the log and one for the CSV file, each measured over both inputs: over the
+other input it finds nothing.
+
+| Entry | Regexp |
+|---|---|
+| `level_line` | `(?m)^([0-9-]+)T[0-9:]+Z [a-z0-9-]+ (ERROR\|WARN) \[([a-z]+)\]` — the date, level and component of every WARN or ERROR line |
+| `login` | `user=([a-z]+)_([0-9]+) login (ok\|failed)` — every login |
+| `request` | `(GET\|POST\|PUT\|DELETE) (/[^ ]*) status=([0-9]{3}) took ([0-9]+)ms` — every request |
+| `row` | `(?m)^([0-9]+),([^,\n]+),([^,\n@]+)@([^,\n]+),([a-z]+),([0-9]+)\.([0-9]{2}),([0-9-]+)$` — every CSV row, field by field |
+
+Over `log` (1,048,611 bytes):
+
+| entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| pattern level_line | level_lines (groups_func) | 1,089 matches | 25.04 | 0.81× | 0.76× | 0.75× | 0.74× | 0.74× | none |
+| pattern login | logins (groups_func) | 2,429 matches | 5.15 | 0.99× | 0.73× | 0.67× | 0.65× | 0.65× | none |
+| pattern request | requests (groups_func) | 6,668 matches | 26.23 | 0.43× | 0.36× | 0.35× | 0.34× | 0.34× | none |
+| pattern row | rows (groups_func) | 0 matches | 35.44 | 0.62× | 0.58× | 0.56× | 0.56× | 0.56× | none |
+
+Over `csv` (1,048,604 bytes):
+
+| entry | export | answer | whole-input fuel/byte | 256 B | 1 KiB | 4 KiB | 16 KiB | 64 KiB | notes |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| pattern level_line | level_lines (groups_func) | 0 matches | 1.44 | 17.22× | 16.48× | 16.30× | 16.25× | 16.24× | none |
+| pattern login | logins (groups_func) | 0 matches | 1.31 | 2.41× | 1.35× | 1.09× | 1.02× | 1.01× | none |
+| pattern request | requests (groups_func) | 0 matches | 1.31 | 3.17× | 1.54× | 1.14× | 1.03× | 1.01× | none |
+| pattern row | rows (groups_func) | 15,018 matches | 145.68 | 0.17× | 0.16× | 0.16× | 0.16× | 0.16× | none |
+
+What the rows show:
+
+- **A groups stream costs about what a find stream of the same regexp
+  costs.** The same four regexps as `find_func` streams, at 4 KiB: 18.0,
+  2.8, 6.9 and 19.8 fuel per byte over `log`; as `groups_func` streams 18.8,
+  3.5, 9.2 and 19.8. The stream tracks the groups in the walk that finds the
+  match, with no second pass over it.
+- **The whole-input groups export costs more than the whole-input find**,
+  so the ratios are lower than a find's: it finds the match and then walks it
+  again with the capture engine. `row` and `level_line` take Backtracking
+  (`(?m)^` and `$` keep a pattern off the TDFA), and `row` costs 145.7 fuel
+  per byte there against 23.3 for the stream.
+- **`level_line` over `csv` costs 16×.** The whole-input export scans for a
+  two-byte literal inside the pattern and finds none, at 1.4 fuel per byte. The
+  stream reads forward only and walks the input byte by byte, at 23.4 fuel
+  per byte. Its `find_func` stream costs the same 16×.
 
 ## Unbounded read-past
 

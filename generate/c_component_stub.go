@@ -152,8 +152,8 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 	// The stream preamble where the module header has it: after the types,
 	// before every entry's part.
 	for _, re := range cfg.Patterns {
-		if re.Streaming.On && (re.MatchFunc != "" || re.FindFunc != "") {
-			hb.WriteString(cStreamPreamble())
+		if re.Streaming.On && (re.MatchFunc != "" || re.FindFunc != "" || re.GroupsFunc != "") {
+			hb.WriteString(cStreamPreamble(cfg))
 			break
 		}
 	}
@@ -171,18 +171,24 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 		hb.WriteString(h)
 
 		if re.Streaming.On {
-			for _, f := range []string{re.MatchFunc, re.FindFunc} {
+			for _, f := range []string{re.MatchFunc, re.FindFunc, re.GroupsFunc} {
 				if f == "" {
 					continue
 				}
 				field := "match_func"
-				if f == re.FindFunc {
+				switch f {
+				case re.FindFunc:
 					field = "find_func"
+				case re.GroupsFunc:
+					field = "groups_func"
 				}
 				needAlloc = needAlloc || cComponentStreamListed(field)
 				cparts = append(cparts, genCComponentStream(importModule, field, f, names[f], sizes[f].Stream))
 			}
-			re.MatchFunc, re.FindFunc = "", ""
+			if re.GroupsFunc != "" {
+				cparts = append(cparts, cGroupsNameTable(re.GroupsFunc, groups.num, groups.named))
+			}
+			re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 		}
 		if re.MatchFunc != "" {
 			cparts = append(cparts, genCComponentMatch(importModule, re.MatchFunc, names[re.MatchFunc]))
@@ -250,7 +256,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 		cb.WriteString(cComponentAllocator())
 	}
 	if cfg.AnyStreaming() {
-		cb.WriteString(cComponentStreamErr)
+		cb.WriteString(cComponentStreamErrOf(cfg))
 	}
 	for _, p := range cparts {
 		cb.WriteString(p)

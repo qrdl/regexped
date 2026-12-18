@@ -20,6 +20,8 @@ func streamOn(settings ...string) config.StreamingConfig {
 		switch settings[i] {
 		case "unbounded_buffer":
 			st.UnboundedBuffer, _ = config.ParseMemorySize(settings[i+1])
+		case "max_input_buffer":
+			st.MaxInputBuffer, _ = config.ParseMemorySize(settings[i+1])
 		case "max_states":
 			n := 0
 			for _, c := range settings[i+1] {
@@ -89,6 +91,47 @@ func TestStreamCompileErrors(t *testing.T) {
 		Streaming: streamOn("max_states", "65536")}}, 0, true); err != nil {
 		t.Errorf("max_states 65,536: %v", err)
 	}
+	// A groups automaton over max_states: why, and every way out. Its find
+	// automaton has 14 states.
+	five := config.PatternEntry{Regexp: `(?:(a)|(b)|(c)|(d)|(e))*z`, GroupsFunc: "g", Streaming: streamOn()}
+	_, _, err := Compile([]config.PatternEntry{five}, 0, true)
+	for _, w := range []string{"its streaming groups automaton is over max_states (4096 states)", "multiply its states",
+		"streaming: {max_states: N} (at most 65536)", "use fewer capture groups", "turn streaming off",
+		"run a whole-input groups_func (on an entry without streaming:)"} {
+		if err == nil || !strings.Contains(err.Error(), w) {
+			t.Errorf("groups over max_states: %v lacks %q", err, w)
+		}
+	}
+	five.GroupsFunc, five.FindFunc = "", "f"
+	if _, _, err := Compile([]config.PatternEntry{five}, 0, true); err != nil {
+		t.Errorf("its find stream: %v", err)
+	}
+	// At the hard cap the limit cannot be raised, and the error does not say
+	// to — it named max_states as the way out, which the load then refused.
+	for _, err := range []error{streamLimitError("p", "its streaming find automaton", config.MaxStreamStates),
+		streamGroupsLimitError("p", config.MaxStreamStates)} {
+		if msg := err.Error(); !strings.Contains(msg, "over 65536 states, the most max_states can be") ||
+			strings.Contains(msg, "aise it") || !strings.Contains(msg, "turn streaming off") {
+			t.Errorf("at the cap: %v", err)
+		}
+	}
+	if err := streamGroupsLimitError("p", config.MaxStreamStates); !strings.Contains(err.Error(), "use fewer capture groups") {
+		t.Errorf("groups at the cap: %v", err)
+	}
+	// The read-past errors name a groups stream's search as such.
+	for _, c := range []struct {
+		re   config.PatternEntry
+		want string
+	}{
+		{config.PatternEntry{Regexp: `(\w+)=(\w+)(?:,(\w+)=(\w+))*`, GroupsFunc: "g", Streaming: streamOn()},
+			"a STREAMING groups search of it can read an unbounded number of bytes"},
+		{config.PatternEntry{Regexp: `(a)b{0,8}`, GroupsFunc: "g", Streaming: streamOn("max_input_buffer", "4")},
+			"below the 5 bytes a STREAMING groups search of it needs"},
+	} {
+		if _, _, err := Compile([]config.PatternEntry{c.re}, 0, true); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.re.Regexp, err, c.want)
+		}
+	}
 	// A find stream's memory over 2 GiB - 1: results_per_call at the most
 	// the load admits, plus the state block. In a component the results
 	// area's offset wrapped, and next wrote over the resource.
@@ -131,6 +174,10 @@ func TestStreamCompileErrors(t *testing.T) {
 		d.maxRegs = sfiRegsMask + 1
 		if _, _, _, err := newStreamFindEmit(d, `pattern "p"`, "f", streamOn(), 0, nil); err == nil || !strings.Contains(err.Error(), "registers, over") {
 			t.Errorf("registers: %v", err)
+		}
+		d.nslots = 2
+		if _, _, _, err := newStreamFindEmit(d, `pattern "p"`, "f", streamOn(), 0, nil); err == nil || !strings.Contains(err.Error(), "streaming groups automaton needs") {
+			t.Errorf("groups registers: %v", err)
 		}
 	}
 	// More distinct member lists than a one-shot table's 15 bits number.
@@ -367,6 +414,29 @@ func TestStreamSetProductOpsEOF(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "max_bt_instructions") {
 		t.Errorf("error blames a Backtracking body: %v", err)
+	}
+}
+
+// TestStreamProductSkipDeadPair: a product of `\Aab` and `\Acd` dies on
+// the byte after an exit byte that is not the member's second, so the pair
+// set is refused and the skip probes the exit set alone.
+func TestStreamProductSkipDeadPair(t *testing.T) {
+	cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "sf", Regexps: []string{`\Aab`, `\Acd`},
+		Streaming: config.StreamingConfig{On: true}}}}
+	ss, err := buildStreamSet(cfg, cfg.Sets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss.findProducts) == 0 {
+		t.Fatal("no product")
+	}
+	for _, p := range ss.findProducts {
+		if _, sk := planProductSkip(p); sk != nil && sk.pair {
+			t.Error("a pair probe over a product that dies")
+		}
+	}
+	if _, _, err := CompileFile(cfg, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 

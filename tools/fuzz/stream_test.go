@@ -108,10 +108,12 @@ func (s streamFuzzSetting) yaml() string {
 // for a set the ones it selects (sel; nil: all) and its own regexps.
 type streamFuzzShape struct {
 	uni, byteMode, set, embedded bool
-	top                          []string
-	sel                          []int
-	own                          []string
-	setting                      streamFuzzSetting
+	// overlap: the set's find is `overlapping: true`.
+	overlap bool
+	top     []string
+	sel     []int
+	own     []string
+	setting streamFuzzSetting
 	// core and names: the config built as a component's core module (a
 	// third of the cases), driven through its canonical-ABI adapters by
 	// streamHarness; nil otherwise.
@@ -167,6 +169,9 @@ func (c *streamFuzzShape) config() string {
 	for i, p := range c.top {
 		fmt.Fprintf(&b, "  - name: p%d\n    regexp: %s\n%s", i, q(p), mode)
 		if !c.set {
+			if c.groups() {
+				b.WriteString("    groups_func: gr\n")
+			}
 			fmt.Fprintf(&b, "    find_func: f\n    match_func: m\n    streaming: %s\n", c.setting.yaml())
 			fmt.Fprintf(&b, "  - regexp: %s\n%s    match_func: mp\n    match_prefix: true\n    streaming: true\n", q(p), mode)
 		}
@@ -189,9 +194,18 @@ func (c *streamFuzzShape) config() string {
 			}
 			b.WriteString("    regexps: [" + strings.Join(rs, ", ") + "]\n")
 		}
+		if c.overlap {
+			b.WriteString("    overlapping: true\n")
+		}
 		fmt.Fprintf(&b, "    unicode: %v\n    streaming: %s\n", c.uni, c.setting.yaml())
 	}
 	return b.String()
+}
+
+// groups reports whether a pattern's case has a groups_func stream too: its
+// pattern has a capture group that can take part in a match.
+func (c *streamFuzzShape) groups() bool {
+	return !c.set && !(config.PatternEntry{Regexp: c.top[0], GroupsFunc: "gr"}).GroupsWithoutCaptures()
 }
 
 // streamFuzzText is an input as Go reads it (text) and as the engine does
@@ -304,7 +318,11 @@ func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFu
 	}
 	c.setting = settings[r.Intn(len(settings))]
 	c.setting.results = []int{0, 0, 2, 8, 64}[r.Intn(5)]
-	if set {
+	// A third of the short set cases find OVERLAPPING (no set_switch_window:
+	// one automaton). Not the long ones: the oracle probes every start.
+	if set && !long && r.Intn(3) == 0 {
+		c.overlap = true
+	} else if set {
 		c.setting.window = []int{0, 0, 1, 64, 4096}[r.Intn(5)]
 	}
 	c.embedded = r.Intn(2) == 0
@@ -322,7 +340,7 @@ func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFu
 		switch {
 		case try == 3:
 			t.Skip()
-		case strings.Contains(msg, "unbounded number of bytes") && c.setting.ubuf == 0:
+		case (strings.Contains(msg, "unbounded number of bytes") || strings.Contains(msg, "unbounded number of them")) && c.setting.ubuf == 0:
 			c.setting.ubuf = capUbuf
 		case strings.Contains(msg, "max_input_buffer") && c.setting.limit > 0:
 			c.setting.limit = 0
@@ -455,6 +473,30 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 				if !streamFindAgrees(got, want, capped) {
 					fail("find_func", got, want)
 				}
+				if c.groups() {
+					var wantG [][]uint32
+					for _, m := range oracle[0].FindAllStringSubmatchIndex(text, -1) {
+						g := make([]uint32, len(m))
+						for k, v := range m {
+							g[k] = abi.StreamGroupNone
+							if v >= 0 {
+								g[k] = in.pos(v)
+							}
+						}
+						wantG = append(wantG, g)
+					}
+					gotG, capped := d.groups("gr", chunks)
+					if !streamGroupsAgree(gotG, wantG, capped) {
+						fail("groups_func", gotG, wantG)
+					}
+					if h := compH(ci); h != nil {
+						if got, capped, taken, err := h.groupsDriveRebase("gr", chunks, rebase); err != nil && !compCapped("gr", capped, taken) {
+							fail("component groups_func", err, wantG)
+						} else if !streamGroupsAgree(got, wantG, capped) {
+							fail("component groups_func", got, wantG)
+						}
+					}
+				}
 				var end []uint32
 				if whole[0].MatchString(text) {
 					end = []uint32{uint32(len(b))} //nolint:gosec // inputs under 4 GiB
@@ -490,9 +532,22 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 			}
 			var want [][3]uint32
 			var scan, anchored []uint32
+			if c.overlap {
+				// Every start, every member: the anchored match there, with its
+				// left context.
+				pats := make([]string, len(oracle))
+				for i, re := range oracle {
+					pats[i] = re.String()
+				}
+				for _, m := range overlapOracleCtx(t, pats, text) {
+					want = append(want, [3]uint32{ids[m[0]], in.pos(m[1]), in.pos(m[2])})
+				}
+			}
 			for i, id := range ids {
-				for _, m := range oracle[i].FindAllStringIndex(text, -1) {
-					want = append(want, [3]uint32{id, in.pos(m[0]), in.pos(m[1])})
+				if !c.overlap {
+					for _, m := range oracle[i].FindAllStringIndex(text, -1) {
+						want = append(want, [3]uint32{id, in.pos(m[0]), in.pos(m[1])})
+					}
 				}
 				if oracle[i].MatchString(text) {
 					scan = append(scan, id)
@@ -701,6 +756,39 @@ func (d *streamFuzzDrive) instance() (*streamFuelModule, func()) {
 // and only after more bytes than the cap. An armed stream with notes that
 // never asks for them fails the test.
 func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, capped bool) {
+	rs, capped := d.results(fn, chunks)
+	for _, r := range rs {
+		got = append(got, [3]uint32{r.ID, r.Start, r.End})
+	}
+	return got, capped
+}
+
+// groups is every result of the groups stream fn over chunks: each group's
+// start and end, in stream positions from the input's start
+// (abi.StreamGroupNone: the group took no part); capped as find's.
+func (d *streamFuzzDrive) groups(fn string, chunks [][]byte) (got [][]uint32, capped bool) {
+	rs, capped := d.results(fn, chunks)
+	for _, r := range rs {
+		got = append(got, append([]uint32{r.Start, r.End}, r.Groups...))
+	}
+	return got, capped
+}
+
+// streamGroupsAgree is streamFindAgrees for groups results.
+func streamGroupsAgree(got, want [][]uint32, capped bool) bool {
+	if capped {
+		if len(got) > len(want) {
+			return false
+		}
+		want = want[:len(got)]
+	}
+	return fmt.Sprint(got) == fmt.Sprint(want)
+}
+
+// results is every result of the find or groups stream fn over chunks, its
+// positions — a groups stream's slots too, but StreamGroupNone — from the
+// input's start; capped as find's.
+func (d *streamFuzzDrive) results(fn string, chunks [][]byte) (got []streamstub.Result, capped bool) {
 	m, done := d.instance()
 	defer done()
 	size := d.res.Streams[fn]
@@ -712,6 +800,12 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, cap
 	// pos is the stream position of the next byte pushed, keep the keep
 	// count of the last NEED INPUT (where a rebase is allowed).
 	pos, keep := uint64(0), uint32(0)
+	// The last position a push may take: a groups stream's stops below
+	// StreamGroupNone.
+	last := uint64(0xFFFFFFFF)
+	if size.Groups > 0 {
+		last = abi.StreamGroupNone - 1
+	}
 	if d.high {
 		y := uint32(0xFFFFFFF0)
 		if err := s.Rebase(y); err != nil {
@@ -741,7 +835,7 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, cap
 			}
 			switch o.Kind {
 			case streamstub.Match:
-				got = append(got, [3]uint32{r.ID, r.Start + base, r.End + base})
+				got = append(got, rebased(r, base))
 				continue
 			case streamstub.NeedInput:
 				keep = o.Value
@@ -761,7 +855,7 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, cap
 			n, complete, err := s.Push(slices.Clone(ch))
 			var se *streamstub.Error
 			if d.high && errors.As(err, &se) && se.Code == abi.StreamPositionOverflow {
-				if pos+uint64(len(ch)) <= 0xFFFFFFFF {
+				if pos+uint64(len(ch)) <= last {
 					d.t.Fatalf("%s: a push of %d bytes at position %d refused as past 4 GiB", fn, len(ch), pos)
 				}
 				if err := s.Rebase(keep); err != nil {
@@ -779,7 +873,7 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, cap
 			if complete {
 				break
 			}
-			if pos+uint64(n) > 0xFFFFFFFF {
+			if pos+uint64(n) > last {
 				d.t.Fatalf("%s: a push took %d bytes at position %d, past 4 GiB", fn, n, pos)
 			}
 			pos += uint64(n)
@@ -810,12 +904,28 @@ func (d *streamFuzzDrive) find(fn string, chunks [][]byte) (got [][3]uint32, cap
 		if o.Kind != streamstub.Match {
 			break
 		}
-		got = append(got, [3]uint32{r.ID, r.Start + base, r.End + base})
+		got = append(got, rebased(r, base))
 	}
-	if d.opts.Armed && size.NotesMax > 0 && stepped && s.NotesAsked == 0 {
+	// An overlapping set find's notes hold its pending starts and are not
+	// armed (no ArmFlags).
+	if d.opts.Armed && size.NotesMax > 0 && (size.Answer != compile.StreamAnswerSetFind || len(size.ArmFlags) > 0) && stepped && s.NotesAsked == 0 {
 		d.t.Errorf("%s: an armed stream with notes never asked for them", fn)
 	}
 	return got, false
+}
+
+// rebased is r with base added to every position, a groups slot's but
+// StreamGroupNone.
+func rebased(r streamstub.Result, base uint32) streamstub.Result {
+	r.Start += base
+	r.End += base
+	r.Groups = slices.Clone(r.Groups)
+	for k, v := range r.Groups {
+		if v != abi.StreamGroupNone {
+			r.Groups[k] = v + base
+		}
+	}
+	return r
 }
 
 // oneShot is every answer of the one-shot stream fn over chunks: a step
@@ -906,8 +1016,90 @@ sets:
 		got = append(got, r)
 	}
 	want := []streamstub.Result{{ID: 0, Start: 0, End: 1}, {ID: 0, Start: 2, End: 3}, {ID: 0, Start: 4, End: 5}}
-	if !slices.Equal(got, want) {
+	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("results before the error: %v, want %v", got, want)
+	}
+}
+
+// An OVERLAPPING set find stream keeps each undecided start (16 bytes) in
+// its notes buffer, up to unbounded_buffer: past it, the results decided
+// before come first, then abi.StreamPendingStartsCap; under it, every start
+// is answered. The notes are asked for as they are needed.
+func TestStreamOverlapPendingStartsCap(t *testing.T) {
+	const yml = `import_module: t
+sets:
+  - name: s
+    find: sf
+    overlapping: true
+    regexps: ['b', 'a+z']
+    streaming: {unbounded_buffer: 256, results_per_call: 2}
+`
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := res.Streams["sf"].NotesMax; n != 256 {
+		t.Fatalf("NotesMax %d, want 256", n)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatalf("module: %v", err)
+	}
+	defer mod.Close()
+	for _, c := range []struct {
+		in   string
+		want []streamstub.Result
+		cap  bool
+	}{
+		{"b b b " + strings.Repeat("a", 100), []streamstub.Result{{ID: 0, Start: 0, End: 1}, {ID: 0, Start: 2, End: 3}, {ID: 0, Start: 4, End: 5}}, true},
+		{"b " + strings.Repeat("a", 12) + "z", nil, false},
+	} {
+		d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+		m, done := d.instance()
+		s, err := streamstub.OpenFind(m, "sf", res.Streams["sf"], m.alloc, streamstub.FindOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Push([]byte(c.in)); err != nil {
+			t.Fatal(err)
+		}
+		if !c.cap {
+			if err := s.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var got []streamstub.Result
+		var se *streamstub.Error
+		capped := false
+		for {
+			o, r, err := s.Step()
+			if err != nil {
+				if !errors.As(err, &se) || se.Code != abi.StreamPendingStartsCap {
+					t.Fatalf("%q: step: %v, want the pending-starts cap", c.in, err)
+				}
+				capped = true
+				break
+			}
+			if o.Kind != streamstub.Match {
+				break
+			}
+			got = append(got, r)
+		}
+		if capped != c.cap {
+			t.Errorf("%q: capped %v, want %v", c.in, capped, c.cap)
+		}
+		if c.cap {
+			if fmt.Sprint(got) != fmt.Sprint(c.want) {
+				t.Errorf("%q: results before the error: %v, want %v", c.in, got, c.want)
+			}
+		} else {
+			// b at 0, and a+z from each of the 12 a's.
+			if len(got) != 13 || s.NotesBytes() == 0 {
+				t.Errorf("%q: %d results, notes %d bytes: %v", c.in, len(got), s.NotesBytes(), got)
+			}
+		}
+		done()
 	}
 }
 
@@ -1313,6 +1505,11 @@ func TestStreamInnerLiteralChunks(t *testing.T) {
 	// A set's scan pair: each such member in a product of its own, beside
 	// one with no inner literal.
 	run("a set", append(pats, `q[0-9]+`), false, true, append(all, []byte("q1 http://x"), []byte("q"+strings.Repeat("9", 300))))
+	// A start-anchored member is dead after its first bytes: its product's
+	// inner-literal scan resumed in the start state and found `^a?ey` in
+	// "aaey".
+	run("a start-anchored member", []string{`^a?ey`, `\Axy?zw`}, false, true,
+		[][]byte{[]byte("aaey"), []byte("ey"), []byte("aey"), []byte("-aey"), []byte("xxzw"), []byte("xzw"), []byte("aaeyxzw")})
 	// Unicode mode: a lead counted in bytes, a hit after a multi-byte
 	// character, a resume inside one.
 	uni := []string{`.é:[a-z]+`, `\pL{1,3}://\S+`}
@@ -1427,4 +1624,72 @@ func TestStreamSetReadPastProducts(t *testing.T) {
 			mod.Close()
 		}
 	}
+}
+
+// A groups stream's positions stop at 2^32 − 2: rebase(2^32 − 1) is the
+// position-overflow error and changes nothing, and 2^32 − 2 is a position
+// like any other. A find stream may stand at 2^32 − 1.
+func TestStreamGroupsRebaseTop(t *testing.T) {
+	const yml = "import_module: t\npatterns:\n  - regexp: '(a*)'\n    groups_func: g\n    find_func: f\n    streaming: true\n"
+	res, err := compileJob{Kind: jobStream, YAML: yml}.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := sharedEngine()
+	mod, err := wasmtime.NewModule(engine, res.Wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+	open := func(fn string) (*streamstub.Find, func()) {
+		d := &streamFuzzDrive{t: t, engine: engine, mod: mod, res: res}
+		m, done := d.instance()
+		s, err := streamstub.OpenFind(m, fn, res.Streams[fn], m.alloc, streamstub.FindOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, done
+	}
+	finish := func(s *streamstub.Find) []streamstub.Result {
+		if err := s.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		var out []streamstub.Result
+		for {
+			o, r, err := s.Step()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.Kind != streamstub.Match {
+				return out
+			}
+			out = append(out, r)
+		}
+	}
+
+	// Groups: 2^32 − 1 is refused, and the stream is as it was.
+	s, done := open("g")
+	var se *streamstub.Error
+	if err := s.Rebase(0xFFFFFFFF); !errors.As(err, &se) || se.Code != abi.StreamPositionOverflow {
+		t.Fatalf("groups rebase(2^32-1): %v, want status %d", err, abi.StreamPositionOverflow)
+	}
+	if err := s.Rebase(0xFFFFFFFE); err != nil {
+		t.Fatalf("groups rebase(2^32-2) after the refusal: %v", err)
+	}
+	const top = 0xFFFFFFFE
+	if got := finish(s); len(got) != 1 || got[0].Start != top || got[0].End != top ||
+		fmt.Sprint(got[0].Groups) != fmt.Sprint([]uint32{top, top}) {
+		t.Fatalf("groups at 2^32-2: %+v, want one empty match there with group 1 empty there", got)
+	}
+	done()
+
+	// Find: 2^32 − 1 stays a position.
+	s, done = open("f")
+	if err := s.Rebase(0xFFFFFFFF); err != nil {
+		t.Fatalf("find rebase(2^32-1): %v", err)
+	}
+	if got := finish(s); len(got) != 1 || got[0].Start != 0xFFFFFFFF || got[0].End != 0xFFFFFFFF {
+		t.Fatalf("find at 2^32-1: %+v", got)
+	}
+	done()
 }

@@ -29,12 +29,16 @@ import (
 // the largest of the members' own (compile.StreamFindOracle, the interpreter
 // of each member's automaton). Standalone and embedded modules alternate,
 // chunk by chunk, and so do set_switch_window 1 byte (every automaton steps
-// its neighbours' bytes one at a time) and the default.
+// its neighbours' bytes one at a time) and the default. Every chunk is also
+// compiled as an OVERLAPPING streaming set with find alone, driven the same
+// way against each member's match at every start (in no order), its keep
+// count checked to be a floor rebase holds to.
 
 // setStreamStats counts the set stream leg.
 type setStreamStats struct {
 	chunks, rows, drives, pass, fail int
 	windowed, notesChunks, embedded  int
+	overlapChunks                    int // chunks whose overlapping set compiled
 	skippedRows                      int // inputs the live oracle cannot judge
 	compiled                         int // chunks compiled (alternates the module kinds)
 	skipped                          map[string]int
@@ -46,8 +50,8 @@ func (s *setStreamStats) print() {
 	if s.chunks == 0 && len(s.skipped) == 0 && s.skippedRows == 0 {
 		return
 	}
-	fmt.Printf("\nStream leg (sets): %d chunks (%d embedded, %d with set_switch_window 1, %d with notes), %d rows, %d drives: %d pass, %d fail\n",
-		s.chunks, s.embedded, s.windowed, s.notesChunks, s.rows, s.drives, s.pass, s.fail)
+	fmt.Printf("\nStream leg (sets): %d chunks (%d embedded, %d with set_switch_window 1, %d with notes, %d overlapping too), %d rows, %d drives: %d pass, %d fail\n",
+		s.chunks, s.embedded, s.windowed, s.notesChunks, s.overlapChunks, s.rows, s.drives, s.pass, s.fail)
 	keys := make([]string, 0, len(s.skipped))
 	for k := range s.skipped {
 		keys = append(keys, k)
@@ -67,6 +71,7 @@ type setStream struct {
 	sizes        map[string]compile.SearchSize
 	ids          []int // the members' ids, ascending
 	members      []*compile.StreamFindOracle
+	overlap      bool // overlapping: find alone, no member interpreters
 }
 
 const (
@@ -79,7 +84,7 @@ const (
 
 // compileSetStream compiles the chunk's streaming set; nil with a skip reason
 // when it does not compile.
-func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, embedded, windowed bool) (*setStream, string, error) {
+func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, embedded, windowed, overlap bool) (*setStream, string, error) {
 	entries := make([]config.PatternEntry, len(pats))
 	for i, p := range pats {
 		entries[i] = config.PatternEntry{Name: fmt.Sprintf("p%d", i), Regexp: p}
@@ -108,6 +113,9 @@ func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, em
 	}
 	sc := config.SetConfig{Name: "s", Patterns: sel, Unicode: setModeKey(), Streaming: st,
 		Find: ssFind, ScanAny: ssScanAny, ScanAll: ssScanAll, MatchAny: ssMatchAny, MatchAll: ssMatchAll}
+	if overlap {
+		sc = config.SetConfig{Name: "s", Patterns: sel, Unicode: setModeKey(), Streaming: st, Find: ssFind, Overlapping: true}
+	}
 	cfg := config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{sc}}
 	if embedded {
 		cfg.Output = "merged.wasm"
@@ -147,8 +155,12 @@ func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, em
 		sm.mem = sm.inst.GetExport(sm.store, "memory").Memory()
 		sm.base = int32((top + 65535) &^ 65535) //nolint:gosec // a small table top
 	}
-	for _, x := range [][2]string{{"find", ssFind}, {"scan_any", ssScanAny}, {"scan_all", ssScanAll},
-		{"match_any", ssMatchAny}, {"match_all", ssMatchAll}} {
+	caps := [][2]string{{"find", ssFind}, {"scan_any", ssScanAny}, {"scan_all", ssScanAll},
+		{"match_any", ssMatchAny}, {"match_all", ssMatchAll}}
+	if overlap {
+		caps = caps[:1]
+	}
+	for _, x := range caps {
 		for _, n := range config.StreamExportNames(x[0], x[1]) {
 			f := sm.inst.GetFunc(sm.store, n)
 			if f == nil {
@@ -157,7 +169,10 @@ func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, em
 			sm.fns[n] = f
 		}
 	}
-	ss := &setStream{streamMatch: sm, sizes: sizes, ids: ids}
+	ss := &setStream{streamMatch: sm, sizes: sizes, ids: ids, overlap: overlap}
+	if overlap {
+		return ss, "", nil
+	}
 	opts := compile.CompileOptions{Unicode: *unicodeFlag, ForceByteMode: !*unicodeFlag}
 	for _, id := range ids {
 		re := config.PatternEntry{Regexp: pats[id], FindFunc: "m", Streaming: st}
@@ -306,6 +321,7 @@ func (ss *setStream) runFind(d findDrive) (map[int][][2]int, error) {
 	}
 	base := int64(0)
 	pushed := int64(0)
+	floor := int64(0) // overlapping: no result may start below it
 	if d.high {
 		const y = 0xFFFFFFF0
 		if err := s.Rebase(y); err != nil {
@@ -328,6 +344,9 @@ func (ss *setStream) runFind(d findDrive) (map[int][][2]int, error) {
 			}
 			switch out.Kind {
 			case streamstub.Match:
+				if int64(r.Start)+base < floor {
+					return false, fmt.Errorf("a result starts at %d, below the keep floor %d", int64(r.Start)+base, floor)
+				}
 				got[int(r.ID)] = append(got[int(r.ID)], [2]int{int(int64(r.Start) + base), int(int64(r.End) + base)})
 				if n++; n > len(ss.ids)*(total+1) {
 					return false, fmt.Errorf("more than %d matches over %d bytes", len(ss.ids)*(total+1), total)
@@ -338,7 +357,13 @@ func (ss *setStream) runFind(d findDrive) (map[int][][2]int, error) {
 				if finished {
 					return false, errors.New("NEED INPUT after finish")
 				}
-				if want := keep(); out.Value != want {
+				if ss.overlap {
+					// The keep is a floor no later result starts below.
+					if int64(out.Value) > pushed {
+						return false, fmt.Errorf("keep %d past the %d bytes pushed", out.Value, pushed)
+					}
+					floor = pushed - int64(out.Value)
+				} else if want := keep(); out.Value != want {
 					return false, fmt.Errorf("keep %d at %d, the members' largest %d", out.Value, pushed, want)
 				}
 				if d.rebase {
@@ -425,7 +450,7 @@ func (ss *setStream) runFind(d findDrive) (map[int][][2]int, error) {
 	if _, err := drain(true); err != nil {
 		return nil, err
 	}
-	if sz.NotesMax > 0 && d.opts.Armed && s.NotesAsked == 0 {
+	if !ss.overlap && sz.NotesMax > 0 && d.opts.Armed && s.NotesAsked == 0 {
 		return got, errors.New("an armed stream with notes never asked for them")
 	}
 	return got, nil
@@ -444,6 +469,10 @@ func (ss *setStream) checkFind(in []byte, want map[int][][2]int) []string {
 			continue
 		}
 		for _, id := range ss.ids {
+			if ss.overlap {
+				// An overlapping stream's results come in no order.
+				slices.SortFunc(got[id], func(a, b [2]int) int { return a[0] - b[0] })
+			}
 			if !slices.Equal(got[id], want[id]) {
 				fails = append(fails, fmt.Sprintf("find %s: member %d %v, want %v", d.name, id, got[id], want[id]))
 			}
@@ -463,7 +492,7 @@ func runSetStreamChunk(engine *wasmtime.Engine, chunk setChunk, strs []string, o
 	n := setStreamSt.compiled
 	setStreamSt.compiled++
 	embedded, windowed := n%2 == 1, n%4 >= 2
-	ss, why, err := compileSetStream(engine, chunk.pats, selected, embedded, windowed)
+	ss, why, err := compileSetStream(engine, chunk.pats, selected, embedded, windowed, false)
 	if err != nil {
 		setStreamSt.fail++
 		setFailf("FAIL  set stream compile (%d patterns): %v\n      first pattern: %q\n", len(chunk.pats), err, chunk.pats[0])
@@ -482,6 +511,16 @@ func runSetStreamChunk(engine *wasmtime.Engine, chunk setChunk, strs []string, o
 	}
 	if ss.size(ssFind).NotesMax > 0 {
 		setStreamSt.notesChunks++
+	}
+	ov, why, err := compileSetStream(engine, chunk.pats, selected, embedded, false, true)
+	switch {
+	case err != nil:
+		setStreamSt.fail++
+		setFailf("FAIL  overlapping set stream compile (%d patterns): %v\n      first pattern: %q\n", len(chunk.pats), err, chunk.pats[0])
+	case ov == nil:
+		setStreamSt.skipped["overlapping: "+why]++
+	default:
+		setStreamSt.overlapChunks++
 	}
 	inSet := map[int]bool{}
 	for _, id := range ss.ids {
@@ -505,6 +544,17 @@ func runSetStreamChunk(engine *wasmtime.Engine, chunk setChunk, strs []string, o
 		}
 		fails := ss.checkOneShots(in, anchored, scan)
 		fails = append(fails, ss.checkFind(in, want)...)
+		if ov != nil {
+			want := map[int][][2]int{}
+			for _, id := range ov.ids {
+				if spans := orc.overlappingSpans(id, si); len(spans) > 0 {
+					want[id] = spans
+				}
+			}
+			for _, f := range ov.checkFind(in, want) {
+				fails = append(fails, "overlapping "+f)
+			}
+		}
 		if len(fails) == 0 {
 			setStreamSt.pass++
 			continue

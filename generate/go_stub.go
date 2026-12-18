@@ -57,7 +57,7 @@ func goStub(cfg config.BuildConfig, out string) error {
 		if !re.Streaming.On {
 			continue
 		}
-		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 			if x[1] == "" {
 				continue
 			}
@@ -873,7 +873,7 @@ func genGoStubsBodyCounted(entries []config.PatternEntry, importModule string, s
 		}
 		if part != "" {
 			parts = append(parts, part)
-			if re.FindFunc != "" || re.GroupsFunc != "" {
+			if !re.Streaming.On && (re.FindFunc != "" || re.GroupsFunc != "") {
 				needsIter = true
 			}
 		}
@@ -907,8 +907,17 @@ func genGoStubsForEntrySized(re config.PatternEntry, importModule string, sizes 
 	var out string
 	written := false
 	if re.Streaming.On {
-		// Its streams are written by genGoStream.
-		re.MatchFunc, re.FindFunc = "", ""
+		// Its streams are written by genGoStream; a groups stream's index
+		// constants here, as the whole-input iterator's.
+		if re.GroupsFunc != "" {
+			numGroups, namedGroups, err := extractGroupInfo(re.Regexp)
+			if err != nil {
+				return "", err
+			}
+			out += genGoGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups)
+			written = true
+		}
+		re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 	}
 
 	if re.MatchFunc != "" {

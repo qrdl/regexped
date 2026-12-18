@@ -26,11 +26,19 @@ import (
 // errors.
 func goStreamShared(cfg config.BuildConfig) string {
 	ns := func(n string) string { return namespaced(cfg, n) }
+	// The overlapping set find stream's own error, only where one is.
+	epscVar, epscCase := "", ""
+	if cfg.AnyOverlappingStream() {
+		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		epscVar = fmt.Sprintf("\t// %s: an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.\n\t%s = errors.New(%q)\n",
+			ns("ErrPendingStartsCap"), ns("ErrPendingStartsCap"), e.msg)
+		epscCase = fmt.Sprintf("\tcase %d:\n\t\treturn %s\n", e.code, ns("ErrPendingStartsCap"))
+	}
 	return streamErrorText("{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
 		"{STEPNEED}", ns("StepNeedInput"), "{STEPDONE}", ns("StepDone"), "{SPAN}", ns("StreamSpan"),
 		"{EFIN}", ns("ErrStreamFinished"), "{EFLOOR}", ns("ErrBelowFloor"), "{EPOS}", ns("ErrPositionOverflow"),
 		"{ECAP}", ns("ErrUnboundedBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
-		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd).Replace(`// {STEPKIND} is what a stream's Step yields.
+		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd, "{EPSCVAR}", epscVar, "{EPSCCASE}", epscCase).Replace(`// {STEPKIND} is what a stream's Step yields.
 type {STEPKIND} int
 
 const (
@@ -69,7 +77,7 @@ var (
 	{ENOW} = errors.New("{MSG:RebaseNotNow}")
 	// {EOLD}: a match attempt has been alive for more than 2 GiB. The stream is dead.
 	{EOLD} = errors.New("{MSG:AttemptTooOld}")
-	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
+{EPSCVAR}	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
 	{ESTATUS} = errors.New("{STATUS}")
 )
 
@@ -87,7 +95,7 @@ func rxStreamError(code int32) error {
 		return {ENOW}
 	case {CODE:AttemptTooOld}:
 		return {EOLD}
-	}
+{EPSCCASE}	}
 	return {ESTATUS}
 }
 
@@ -270,11 +278,31 @@ func genGoFindStream(cfg config.BuildConfig, f string, sz *compile.StreamSize, m
 		kth = "SetMatch{PatternID: int(s.b[3*k]), Start: uint(s.b[3*k+1]), End: uint(s.b[3*k+2])}"
 		what = "every member's matches of the whole input — each member's in Go's FindAll\n// order, the order between members unspecified — one step at a time."
 	}
+	groupsAt := ""
+	if sz.Groups > 0 {
+		// A groups_func stream: each match's groups, the whole-input groups
+		// iterator's item.
+		entry, item = 2*sz.Groups, "[]"+namespaced(cfg, "Span")
+		first, kth = "s.groupsAt(0)", "s.groupsAt(k)"
+		what = "every match of the whole input with its capture groups — Go's\n// FindAllSubmatchIndex — one step at a time, group 0 first, in stream positions;\n// a group that took no part has Ok false."
+		groupsAt = fmt.Sprintf(`// groupsAt is match k of B as its groups.
+func (s *%[4]s) groupsAt(k int) []%[1]s {
+	g := make([]%[1]s, %[2]d)
+	for j := range g {
+		if st := s.b[%[5]d*k+2*j]; st != 0x%[3]X {
+			g[j] = %[1]s{Start: uint(st), End: uint(s.b[%[5]d*k+2*j+1]), Ok: true}
+		}
+	}
+	return g
+}
+
+`, namespaced(cfg, "Span"), sz.Groups, abi.StreamGroupNone, f+"Stream", entry)
+	}
 	limit := "1<<31 - 1"
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprint(min(sz.MaxInputBuffer.Bytes(), 1<<31-1))
 	}
-	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{E}", fmt.Sprint(entry),
+	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{E}", fmt.Sprint(entry), "{GROUPSAT}", groupsAt,
 		"{ITEM}", item, "{WHAT}", what, "{LIMIT}", limit, "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
 		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
 		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
@@ -455,7 +483,7 @@ func (s *{T}) Step() ({STEP}[{ITEM}], error) {
 	}
 }
 
-// Close gives the stream's memory back. Mandatory.
+{GROUPSAT}// Close gives the stream's memory back. Mandatory.
 func (s *{T}) Close() {
 	s.i, s.n = nil, nil
 	s.giveAll()

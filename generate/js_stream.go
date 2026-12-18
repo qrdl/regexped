@@ -63,10 +63,37 @@ var jsPrefixEdits = []string{
 	"// A match_func stream: the one one-shot stream with positions, so the one\n// that rebases (a set's one-shot streams report none). A match_prefix one's\n// rebase fails under the keep count.",
 }
 
+// jsGroupsEdits give the find stream class a groups_func stream's results:
+// { kind, groups }, groups the whole-input generator's item.
+var jsGroupsEdits = []string{
+	"                if (r === 1) {\n                    return o.entry === 3",
+	"                if (r === 1) {\n                    if (o.groups) return this.gres(u, e0);\n                    return o.entry === 3",
+	"                    q[k] = o.entry === 3",
+	"                    q[k] = o.groups ? this.gres(u, e) : o.entry === 3",
+	"    close()/*: void */ {\n        _drop(this.nr);",
+	`    // A groups stream's match at u[e]: each group's [start, end], null for
+    // a group that took no part.
+    /*private*/ gres(u/*: Uint32Array */, e/*: number */)/*: any */ {
+        const g/*: Array<[number, number] | null> */ = [];
+        for (let j = 0; j < this.o.groups; j++) {
+            const st = u[e + 2 * j]/*!*/;
+            g.push(st === ` + fmt.Sprintf("0x%X", abi.StreamGroupNone) + ` ? null : [st, u[e + 2 * j + 1]/*!*/]);
+        }
+        return { kind: STEP_MATCH, groups: g };
+    }
+    close()/*: void */ {
+        _drop(this.nr);`,
+}
+
 // jsStreamShared is the streams' shared part; prefix: a match_prefix stream
-// is among them.
-func jsStreamShared(ts, find, oneShot, match, prefix bool) string {
-	src := streamErrorText("{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
+// is among them; groups: a groups_func stream.
+func jsStreamShared(ts, find, oneShot, match, prefix, groups, ovl bool) string {
+	psc := ""
+	if ovl {
+		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		psc = fmt.Sprintf("\n    [%d, '%s'],", e.code, e.msg)
+	}
+	src := streamErrorText("{PSC}", psc, "{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream")).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
 // step's kinds and push's COMPLETE: numbers, so a step's kind narrows in TS.
 export const STEP_DONE = 0;
@@ -80,7 +107,7 @@ const _streamErrors = new Map([
     [{CODE:PositionOverflow}, '{MSG:PositionOverflow}'],
     [{CODE:UnboundedBufferCap}, '{MSG:UnboundedBufferCap}'],
     [{CODE:RebaseNotNow}, '{MSG:RebaseNotNow}'],
-    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],
+    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],{PSC}
 ]);
 // The exports, untyped: TS's WebAssembly.Exports is not callable.
 function _ex()/*: any */ { return _exp; }
@@ -391,6 +418,7 @@ class _RxMatchStream extends _RxOneShotStream {
 		r, d := strings.Index(src, "function _resize("), strings.Index(src, "function _drop(")
 		src = src[:r] + src[d:]
 	}
+	src = prefixEdit(groups, src, jsGroupsEdits...)
 	return jsTyped(prefixEdit(prefix, src, jsPrefixEdits...), ts)
 }
 
@@ -401,7 +429,7 @@ func jsStreamOpener(field, f string, sz *compile.StreamSize, ts bool) (string, e
 	}
 	a := (sz.StateBytes + 7) &^ 7
 	if !sz.OneShot {
-		entry := 2
+		entry, groups := 2, ""
 		if field == "find" {
 			entry = 3
 		}
@@ -413,13 +441,17 @@ func jsStreamOpener(field, f string, sz *compile.StreamSize, ts bool) (string, e
 		if entry == 3 {
 			what = "every member's matches, as { kind, id, start, end } (each member's in FindAll order)"
 		}
+		if sz.Groups > 0 {
+			entry, groups = 2*sz.Groups, fmt.Sprintf(", groups: %d", sz.Groups)
+			what = "every match of the whole input with its capture groups (Go's\n// FindAllSubmatchIndex), as { kind, groups }: groups[i] is [start, end], null\n// for a group that took no part"
+		}
 		return jsTyped(fmt.Sprintf(`// %[1]s() — a STREAM of the input: push chunks, step until STEP_NEED_INPUT,
 // finish, step until STEP_DONE; %[7]s. close() is mandatory.
 export function %[1]s()/*: _RxFindStream */ {
-    return new _RxFindStream({ f: '%[1]s', a: %[2]d, asize: %[3]d, res: %[4]d, entry: %[5]d, limit: %[6]s, notesMax: %[8]d });
+    return new _RxFindStream({ f: '%[1]s', a: %[2]d, asize: %[3]d, res: %[4]d, entry: %[5]d, limit: %[6]s, notesMax: %[8]d%[9]s });
 }
 
-`, f, a, sz.StateBytes, sz.ResultsPerCall, entry, limit, what, sz.NotesMax), ts), nil
+`, f, a, sz.StateBytes, sz.ResultsPerCall, entry, limit, what, sz.NotesMax, groups), ts), nil
 	}
 	kind := map[string]string{"match_func": "end", "scan_any": "any", "match_any": "any"}[field]
 	if kind == "" {
@@ -449,11 +481,12 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 		return "", nil
 	}
 	var b strings.Builder
-	find, oneShot, match, prefix := false, false, false, false
+	find, oneShot, match, prefix, groups := false, false, false, false, false
 	kind := func(field string) {
 		switch field {
-		case "find_func", "find":
+		case "find_func", "groups_func", "find":
 			find = true
+			groups = groups || field == "groups_func"
 		case "match_func":
 			oneShot, match = true, true
 		default:
@@ -464,7 +497,7 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 		if !re.Streaming.On {
 			continue
 		}
-		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}} {
+		for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 			if x[1] == "" {
 				continue
 			}
@@ -490,5 +523,5 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 			b.WriteString(src)
 		}
 	}
-	return jsStreamShared(ts, find, oneShot, match, prefix) + b.String(), nil
+	return jsStreamShared(ts, find, oneShot, match, prefix, groups, cfg.AnyOverlappingStream()) + b.String(), nil
 }

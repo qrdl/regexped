@@ -35,14 +35,18 @@ const (
 	witKindMatch witKind = iota
 	witKindFind
 	witKindGroups
-	// A STREAMING match_func / find_func: a resource with no constructor
-	// argument, its methods push, finish, rebase and (find) next.
+	// A STREAMING match_func / find_func / groups_func: a resource with no
+	// constructor argument, its methods push, finish, rebase and (find and
+	// groups) next.
 	witKindStreamMatch
 	witKindStreamFind
+	witKindStreamGroups
 )
 
 // stream reports whether this export is a stream resource.
-func (k witKind) stream() bool { return k == witKindStreamMatch || k == witKindStreamFind }
+func (k witKind) stream() bool {
+	return k == witKindStreamMatch || k == witKindStreamFind || k == witKindStreamGroups
+}
 
 // iterates reports whether this export is a resource rather than a function.
 func (k witKind) iterates() bool { return k != witKindMatch }
@@ -177,7 +181,7 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 	claimed := map[string]witFunc{}
 
 	for _, re := range cfg.Patterns {
-		streamMatch, streamFind := re.Streaming.On && re.MatchFunc != "", re.StreamsFind()
+		streamMatch, streamFind, streamGroups := re.Streaming.On && re.MatchFunc != "", re.StreamsFind(), re.StreamsGroups()
 		for _, c := range []struct {
 			field, name, doc, sig string
 			kind                  witKind
@@ -203,6 +207,8 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				c.kind, c.doc = witKindStreamMatch, streamDoc("match_func")
 			case c.field == "find_func" && streamFind:
 				c.kind, c.doc = witKindStreamFind, streamDoc("find_func")
+			case c.field == "groups_func" && streamGroups:
+				c.kind, c.doc = witKindStreamGroups, streamDoc("groups_func")
 			}
 			kebab, err := config.KebabIdent(c.name)
 			if err != nil {
@@ -216,7 +222,11 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				if f.prefix {
 					shape = "match_prefix"
 				}
-				f.sig = streamResource(kebab, shape, "find-step")
+				step := "find-step"
+				if c.kind == witKindStreamGroups {
+					step = "groups-step"
+				}
+				f.sig = streamResource(kebab, shape, step)
 			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
@@ -442,13 +452,21 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 	if !cfg.AnyStreaming() {
 		return "    enum error-code { out-of-memory, malformed-cache, out-of-order }\n"
 	}
-	return "    /// The stream cases: stream-finished — push or finish after finish;\n" +
+	// pending-starts-cap only where an overlapping set find streams: the
+	// enum is the interface's type, and every other config keeps it.
+	psc, pscCase := ".\n", ""
+	if cfg.AnyOverlappingStream() {
+		psc = "; pending-starts-cap —\n    /// more pending match starts than unbounded_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
+		pscCase = ", pending-starts-cap"
+	}
+	doc := "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
-		"    /// position would pass 2^32 - 1 (rebase first); unbounded-buffer-cap — more\n" +
-		"    /// kept bytes than unbounded_buffer allows, the stream is dead; rebase-not-now —\n" +
+		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
+		"    /// lower); unbounded-buffer-cap — more kept bytes than unbounded_buffer\n" +
+		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
-		"    /// attempt alive for more than 2 GiB, the stream is dead.\n" +
-		"    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old }\n"
+		"    /// attempt alive for more than 2 GiB, the stream is dead" + psc
+	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + " }\n"
 }
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.
@@ -463,19 +481,31 @@ func witMatcherStreamTypes(funcs []witFunc) string {
 				"    variant prefix-push { need-input(u32), matched(u32), complete }\n"
 		}
 	}
+	find, groups := false, false
 	for _, f := range funcs {
-		if f.kind == witKindStreamFind {
-			return prefix + "\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
-				"    /// max_input_buffer is full: step, then push the rest), or complete —\n" +
-				"    /// nothing more can be reported, nothing taken.\n" +
-				"    variant push-result { taken(u32), complete }\n" +
-				"\n    /// One step of a find stream: matches, as stream positions; need-input with\n" +
-				"    /// the keep count (the last bytes pushed a match not reported yet can\n" +
-				"    /// still start in); done.\n" +
-				"    variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }\n"
-		}
+		find = find || f.kind == witKindStreamFind
+		groups = groups || f.kind == witKindStreamGroups
 	}
-	return prefix
+	out := prefix
+	if find || groups {
+		out += "\n    /// What a stream's push did: the bytes taken (fewer than pushed when\n" +
+			"    /// max_input_buffer is full: step, then push the rest), or complete —\n" +
+			"    /// nothing more can be reported, nothing taken.\n" +
+			"    variant push-result { taken(u32), complete }\n"
+	}
+	if find {
+		out += "\n    /// One step of a find stream: matches, as stream positions; need-input with\n" +
+			"    /// the keep count (the last bytes pushed a match not reported yet can\n" +
+			"    /// still start in); done.\n" +
+			"    variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }\n"
+	}
+	if groups {
+		out += "\n    /// One step of a groups stream: matches, each its capture groups as stream\n" +
+			"    /// positions (index 0 the whole match, none a group that took no part);\n" +
+			"    /// need-input with the keep count; done.\n" +
+			"    variant groups-step { results(list<list<option<tuple<u32, u32>>>>), need-input(u32), done }\n"
+	}
+	return out
 }
 
 // streamDoc is a stream resource's doc comment.
@@ -487,6 +517,8 @@ func streamDoc(field string) string {
 		return "A STREAM of the input, pushed in chunks (match_prefix): the end of the match\nthat starts at the first byte, from the push that decides it (matched) or\nfrom finish, as a stream position."
 	case "find_func", "find":
 		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, need-input when every byte pushed has been\nread, done at the end. Positions count from rebase's origin."
+	case "groups_func":
+		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, each with its capture groups (index 0 the\nwhole match, none a group that took no part, the list length fixed per\npattern), need-input when every byte pushed has been read, done at the end.\nPositions count from rebase's origin."
 	case "scan_any":
 		return "A STREAM of the input: some(id) of a pattern that matches somewhere, from\nthe push that found it, or from finish."
 	case "match_any":
@@ -501,7 +533,7 @@ func streamResource(kebab, field, step string) string {
 	var push, finish string
 	rebase := false
 	switch field {
-	case "find_func", "find":
+	case "find_func", "groups_func", "find":
 		push, finish, rebase = "result<push-result, error-code>", "result<_, error-code>", true
 	case "match_func":
 		push, finish, rebase = "result<bool, error-code>", "result<option<u32>, error-code>", true
@@ -516,7 +548,7 @@ func streamResource(kebab, field, step string) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
-	if field == "find_func" || field == "find" {
+	if config.IsFindStreamField(field) {
 		fmt.Fprintf(&b, "        next: func() -> result<%s, error-code>;\n", step)
 	}
 	fmt.Fprintf(&b, "        finish: func() -> %s;\n", finish)
@@ -534,10 +566,10 @@ func streamResourceNames(prefix, kebab, field string) PatternResourceNames {
 		Push:        prefix + "#[method]" + kebab + ".push",
 		Finish:      prefix + "#[method]" + kebab + ".finish",
 		Dtor:        prefix + "#[dtor]" + kebab, ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + kebab}
-	if field == "find_func" || field == "find" {
+	if config.IsFindStreamField(field) {
 		n.Next = prefix + "#[method]" + kebab + ".next"
 	}
-	if field == "find_func" || field == "find" || field == "match_func" {
+	if config.IsFindStreamField(field) || field == "match_func" {
 		n.Rebase = prefix + "#[method]" + kebab + ".rebase"
 	}
 	return n

@@ -34,6 +34,9 @@ type PatternInfo struct {
 	suffixAST  *syntax.Regexp // AST after the mandatory literal; nil when trivial
 	mandLit    *mandatoryLit  // from findMandatoryLitRec
 	splittable bool           // false when splitAtPath rejects the path (routes to fallback)
+	// trigger marks a split member's TRIGGER pseudo-member (set_split.go
+	// "Triggers"): its literal, under the member's id, in the kept buckets.
+	trigger bool
 
 	// anchorLit is the member's `anchor_literal:` in the set's mode, nil for
 	// none: the literal its bucket keys on when the walk reaches it

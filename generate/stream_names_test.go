@@ -228,3 +228,36 @@ export function drive(): i32 {
 	}
 	run(t, dir, nil, asc, "main.ts", "--runtime", "stub", "--use", "abort=", "-O2", "-o", "main.wasm")
 }
+
+// TestCStreamGroupTypeTakesTheNamespace: a groups stream's result type and
+// unset sentinel carry `namespace:`, as the rest of the stream preamble does.
+// They did not, so two namespaced headers in one translation unit each
+// declared `typedef struct {…} rx_stream_group_t` and the second was a
+// conflicting type (PR #47 review). Both headers must build in one file.
+func TestCStreamGroupTypeTakesTheNamespace(t *testing.T) {
+	dir := t.TempDir()
+	for _, ns := range []string{"a", "b"} {
+		cfg := config.BuildConfig{ImportModule: "m" + ns, Namespace: ns, Output: "merged.wasm", StubFile: ns + ".h",
+			Patterns: []config.PatternEntry{{Regexp: `(x)`, GroupsFunc: "g" + ns, Streaming: config.StreamingConfig{On: true}}}}
+		path := filepath.Join(dir, ns+".h")
+		if err := generateStub(cfg, "c", path); err != nil {
+			t.Fatal(err)
+		}
+		src := readIfPresent(t, path) + readIfPresent(t, filepath.Join(dir, ns+".c"))
+		for _, n := range []string{"rx_stream_group_t", "RX_GROUP_UNSET"} {
+			if !strings.Contains(src, ns+"_"+n) {
+				t.Errorf("namespace %s: the stub does not declare %s_%s", ns, ns, n)
+			}
+			if regexp.MustCompile(`(^|[^\w])` + n + `\b`).MatchString(src) {
+				t.Errorf("namespace %s: the stub still holds %s without the prefix", ns, n)
+			}
+		}
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("cc not on PATH: the two headers were not compiled together")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "both.c"), []byte("#include \"a.h\"\n#include \"b.h\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, dir, nil, "cc", "-fsyntax-only", "-Wall", "-Werror", "-Wno-attributes", "both.c")
+}

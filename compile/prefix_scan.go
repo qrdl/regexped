@@ -747,10 +747,7 @@ func emitPrefixScanInner(b []byte, p prefixScanParams) ([]byte, int) {
 			b = append(b, 0x0B)
 		}
 		if len(prefix) <= 16 {
-			step := 17 - len(prefix)
-			if step < 1 {
-				step = 1
-			}
+			step := 17 - len(prefix) // at least 1: len(prefix) <= 16
 			charProbe := p.charProbe()
 
 			b = append(b, 0x02, 0x40) // block $simd_exhausted (void)

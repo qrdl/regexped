@@ -1,8 +1,8 @@
 // streamtest compares a config's STREAMS with its whole-input exports, in fuel.
 //
 // It takes the YAML `regexped compile` reads and an input file. Every export
-// that can stream — a pattern's match_func and find_func, every capability of
-// a set — is compiled twice, as the whole-input export and as a stream, and
+// that can stream — a pattern's match_func, find_func and groups_func, every
+// capability of a set — is compiled twice, as the whole-input export and as a stream, and
 // both are driven over the same input: the whole-input export as a generated
 // stub drives it, the stream with the input pushed in chunks of each size
 // asked for. The table gives the whole-input drive's fuel per input byte and
@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 
@@ -119,7 +120,7 @@ func main() {
 		}
 	}
 	if len(entries) == 0 {
-		fatal("%s has no export that can stream: a pattern's match_func and find_func stream, and every capability of a set", *configFlag)
+		fatal("%s has no export that can stream: a pattern's match_func, find_func and groups_func stream, and every capability of a set", *configFlag)
 	}
 
 	ok := true
@@ -181,8 +182,8 @@ type entry struct {
 func prepare(engine *wasmtime.Engine, path string, raw []byte, user, whole config.BuildConfig, ref entryRef) *entry {
 	e := &entry{}
 	var caps []config.SetCapability
-	members, idSpace := 0, 0
-	written := config.StreamingConfig{}
+	members, idSpace, groups := 0, 0, 0
+	var written config.StreamingConfig
 	if ref.list == "patterns" {
 		p := whole.Patterns[ref.idx]
 		e.label = "pattern " + clip(p.DisplayName(), 30)
@@ -191,6 +192,14 @@ func prepare(engine *wasmtime.Engine, path string, raw []byte, user, whole confi
 		}
 		if p.FindFunc != "" {
 			caps = append(caps, config.SetCapability{Field: "find_func", Name: p.FindFunc})
+		}
+		if p.GroupsFunc != "" {
+			caps = append(caps, config.SetCapability{Field: "groups_func", Name: p.GroupsFunc})
+			re, err := syntax.Parse(p.Regexp, syntax.Perl)
+			if err != nil {
+				fatal("%s: %v", e.label, err)
+			}
+			groups = re.MaxCap() + 1
 		}
 		written = user.Patterns[ref.idx].Streaming
 	} else {
@@ -204,7 +213,7 @@ func prepare(engine *wasmtime.Engine, path string, raw []byte, user, whole confi
 		return nil
 	}
 	for _, c := range caps {
-		e.exports = append(e.exports, export{kind: kindOf[c.Field], name: c.Name, members: members, idSpace: idSpace})
+		e.exports = append(e.exports, export{kind: kindOf[c.Field], name: c.Name, members: members, idSpace: idSpace, groups: groups})
 		e.keys = append(e.keys, c.Field)
 	}
 	e.settings = describeSettings(written)

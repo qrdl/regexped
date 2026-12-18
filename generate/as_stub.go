@@ -522,8 +522,8 @@ func genASStubsForEntrySized(re config.PatternEntry, importModule string, sizes 
 	var out string
 	written := false
 	if re.Streaming.On {
-		// Its match_func and find_func are streams (as_stream.go).
-		re.MatchFunc, re.FindFunc = "", ""
+		// Its match_func, find_func and groups_func are streams (as_stream.go).
+		re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 	}
 
 	if re.MatchFunc != "" {

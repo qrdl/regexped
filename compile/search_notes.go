@@ -574,7 +574,15 @@ func (c *notesCtx) emitFailHook(b []byte) []byte {
 	}
 	b = append(b, 0x20, nPos, 0x20, nStart, 0x6B)
 	b = i32c(b, switchShortWalk)
-	b = append(b, 0x4A, 0x04, 0x40)           // gt_s; if — the cheap test first
+	b = append(b, 0x4A, 0x04, 0x40) // gt_s; if — the cheap test first
+	b = c.emitFailHookBody(b)
+	return append(b, 0x0B)
+}
+
+// emitFailHookBody is emitFailHook without its walk > switchShortWalk test,
+// for a caller that has made it (emitFailAndSwitch). Both callers have
+// tested c.ordinary().
+func (c *notesCtx) emitFailHookBody(b []byte) []byte {
 	b = append(b, 0x20, c.lBlk(), 0x04, 0x40) // if (block)
 	// min(pos, far) − start, signed: negative when the walk began past far.
 	b = append(b, 0x20, nPos)
@@ -593,7 +601,31 @@ func (c *notesCtx) emitFailHook(b []byte) []byte {
 	b = c.ld(b, blkFar)
 	b = append(b, 0x4B, 0x04, 0x40) // gt_u; if
 	b = c.stLocal(b, blkFar, nPos)
-	return append(b, 0x0B, 0x0B, 0x0B)
+	return append(b, 0x0B, 0x0B)
+}
+
+// emitFailAndSwitch is emitFailHook then emitFindSwitchCheck — the notes'
+// waste charge and the find switch's counter, both of a failed attempt —
+// under ONE walk > switchShortWalk test: each tested it, and a find with both
+// paid the second test on every failed candidate (bt-find-prefix, ~3,390 a
+// 100 KB: 415,999 → 395,659 fuel). Where only one of them is emitted, or the
+// body's locals are not the general layout's, it is the two in turn.
+func emitFailAndSwitch(b []byte, nc *notesCtx, posLocal, startLocal byte, sw []switchCounter) []byte {
+	if !nc.ordinary() || len(sw) == 0 || posLocal != nPos || startLocal != nStart {
+		b = nc.emitFailHook(b)
+		return emitFindSwitchCheck(b, posLocal, startLocal, sw)
+	}
+	b = append(b, 0x20, nPos, 0x20, nStart, 0x6B)
+	b = i32c(b, switchFloor(sw[0].chargeAll))
+	b = append(b, 0x4B, 0x04, 0x40) // gt_u; if
+	b = nc.emitFailHookBody(b)
+	w := sw[0].walkedLocal
+	b = emitFindSwitchBudget(b, w, nStart, sw[0].n, true)
+	b = emitAddWalk(b,
+		func(b []byte) []byte { return append(b, 0x20, w) },
+		func(b []byte) []byte { return append(b, 0x21, w) },
+		func(b []byte) []byte { return append(b, 0x20, nPos, 0x20, nStart, 0x6B) })
+	return append(b, 0x0B)
 }
 
 // emitEntry goes right after the find-from seed.
@@ -932,6 +964,10 @@ func fillSearchSizes(patterns []*compiledPattern, into map[string]SearchSize) {
 		if p.stream != nil && p.stream.find != nil {
 			ss := p.stream.find.size()
 			into[p.stream.find.export] = SearchSize{Stream: &ss}
+		}
+		if p.stream != nil && p.stream.groups != nil {
+			ss := p.stream.groups.size()
+			into[p.stream.groups.export] = SearchSize{Stream: &ss}
 		}
 		if p.stream != nil && p.stream.set != nil {
 			for _, e := range p.stream.set.oneShots {

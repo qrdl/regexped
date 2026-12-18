@@ -91,6 +91,7 @@ func TestReportSchemaFields(t *testing.T) {
 		"SetDiag.no_cache_split_backtracking", "SetDiag.no_cache_split_members", "SetDiag.no_cache_split_suffix", "SetDiag.overlapping",
 		"SetDiag.scan_union", "SetDiag.search_blocks", "SetDiag.search_blocks_bt_memo",
 		"SetDiag.sparse_split_backtracking", "SetDiag.sparse_split_members", "SetDiag.sparse_split_suffix", "SetDiag.split_backtracking", "SetDiag.split_members", "SetDiag.split_suffix",
+		"SetDiag.trigger_members",
 		"SetDiag.union_scan", "SetDiag.whole_set_sweep",
 		"UnionScanDiag.local_ids", "UnionScanDiag.mask_words", "UnionScanDiag.phase2", "UnionScanDiag.refused", "UnionScanDiag.states",
 		"UnionScanDiag.used", "UnionScanDiag.wide",

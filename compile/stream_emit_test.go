@@ -3,6 +3,7 @@ package compile
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"regexp"
@@ -36,12 +37,12 @@ func TestStreamMatchModule(t *testing.T) {
 			t.Fatalf("standalone=%v: %v", standalone, err)
 		}
 		validateWASM(t, w)
-		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push", "qg", "never_open", "plain"} {
+		for _, name := range []string{"pm_open", "pm_push", "pm_finish", "pm_rebase", "qm_push", "qg_next", "never_open", "plain"} {
 			if !moduleExports(w, name) {
 				t.Errorf("standalone=%v: no export %q", standalone, name)
 			}
 		}
-		for _, name := range []string{"pm", "qm", "pm_next", "pm_discardable"} {
+		for _, name := range []string{"pm", "qm", "qg", "pm_next", "pm_discardable"} {
 			if moduleExports(w, name) {
 				t.Errorf("standalone=%v: export %q", standalone, name)
 			}
@@ -462,12 +463,12 @@ func TestStreamFindModule(t *testing.T) {
 			t.Fatalf("standalone=%v: %v", standalone, err)
 		}
 		validateWASM(t, w)
-		for _, name := range append(config.StreamExportNames("find_func", "af"), "qf_next", "qm_push", "qg", "plain", "never_open", "uni_next") {
+		for _, name := range append(config.StreamExportNames("find_func", "af"), "qf_next", "qm_push", "qg_next", "plain", "never_open", "uni_next") {
 			if !moduleExports(w, name) {
 				t.Errorf("standalone=%v: no export %q", standalone, name)
 			}
 		}
-		for _, name := range []string{"af", "qf", "qm"} {
+		for _, name := range []string{"af", "qf", "qm", "qg"} {
 			if moduleExports(w, name) {
 				t.Errorf("standalone=%v: export %q", standalone, name)
 			}
@@ -625,6 +626,71 @@ func TestStreamFindReport(t *testing.T) {
 	}
 }
 
+// A streaming groups_func: its find stream's exports and no whole-input one,
+// its sizes (the declared groups, an entry of 8 bytes a group), its report,
+// a groups_func beside it that does not stream, and the refusal of a pattern
+// with no capture group that can take part in a match.
+func TestStreamGroupsModule(t *testing.T) {
+	on := config.StreamingConfig{On: true, ResultsPerCall: 3}
+	entries := []config.PatternEntry{
+		{Regexp: `(?P<user>[a-z]+)@([a-z]+)(\.com)?`, Name: "g", GroupsFunc: "gg", FindFunc: "gf", Streaming: on},
+		{Regexp: `(a)(b)?`, GroupsFunc: "plain_groups"},
+	}
+	for _, standalone := range []bool{true, false} {
+		w, _, err := Compile(entries, 0, standalone)
+		if err != nil {
+			t.Fatalf("standalone=%v: %v", standalone, err)
+		}
+		validateWASM(t, w)
+		for _, name := range append(config.StreamExportNames("groups_func", "gg"), "gf_next", "plain_groups") {
+			if !moduleExports(w, name) {
+				t.Errorf("standalone=%v: no export %q", standalone, name)
+			}
+		}
+		if moduleExports(w, "gg") || moduleExports(w, "gf") {
+			t.Errorf("standalone=%v: a whole-input export beside the streams", standalone)
+		}
+	}
+	m, err := SearchSizes(config.BuildConfig{Patterns: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m["gg"].Stream
+	if s == nil || s.OneShot || s.Groups != 4 || s.Answer != StreamAnswerGroups || s.ResultsPerCall != 3 ||
+		s.OutBytes != 3*abi.StreamGroupsEntryBytes(4) || s.StateBytes%8 != 0 {
+		t.Errorf("gg: %+v", s)
+	}
+	if f := m["gf"].Stream; f == nil || f.Groups != 0 || f.Answer == StreamAnswerGroups || s.StateBytes <= f.StateBytes {
+		t.Errorf("gf beside gg: %+v (gg %+v)", f, s)
+	}
+	cfg := config.BuildConfig{Patterns: entries[:1]}
+	var gs *ReportStream
+	for i, st := range reportOf(t, cfg).Patterns[0].Streams {
+		if st.Export == "gg" {
+			gs = &reportOf(t, cfg).Patterns[0].Streams[i]
+		}
+	}
+	if gs == nil || gs.Of != "groups_func" || gs.Shape != "find" || !strings.Contains(gs.Automaton, "capture registers") ||
+		gs.OutBytes != 3*abi.StreamGroupsEntryBytes(4) {
+		t.Errorf("report: %+v", gs)
+	}
+	for _, re := range []string{`a*`, `(?:(a){0})b`} {
+		_, _, err := Compile([]config.PatternEntry{{Regexp: re, GroupsFunc: "g", Streaming: config.StreamingConfig{On: true}}}, 0, true)
+		if !errors.Is(err, ErrNoCaptureGroup) {
+			t.Errorf("%s: %v, want ErrNoCaptureGroup", re, err)
+		}
+	}
+	// The report names the refusal as the failure.
+	rep := &Reporter{}
+	_, _, err = Compile([]config.PatternEntry{{Name: "p", Regexp: `a*`, GroupsFunc: "g", Streaming: config.StreamingConfig{On: true}}}, 0, true,
+		CompileOptions{Report: rep})
+	var b bytes.Buffer
+	rep.Render(&b)
+	if !errors.Is(err, ErrNoCaptureGroup) || !strings.Contains(b.String(), "engine: failed — groups_func \"g\"") {
+		t.Errorf("a refused groups stream's report: %v\n%s", err, b.String())
+	}
+}
+
 // The harnesses' oracle: the interpreter of the automaton compile builds —
 // its matches, its keep count, a fresh stream — and its errors.
 func TestStreamFindOracle(t *testing.T) {
@@ -714,6 +780,24 @@ func TestStreamFindOracle(t *testing.T) {
 	if got := p.Needed(); got != 1 {
 		t.Errorf("\\B needed after \"a\\xe2\\x82\": %d", got)
 	}
+	// A groups oracle: every group of each match, -1 for one that took no
+	// part; a find oracle's Groups are group 0's.
+	g, err := NewStreamGroupsOracle(config.PatternEntry{Regexp: `(a)(x)?b`, GroupsFunc: "g", Streaming: on}, byteMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Push([]byte("zab"))
+	g.Push([]byte("axb"))
+	g.Finish()
+	if got := fmt.Sprint(g.Groups()); got != "[[1 3 1 2 -1 -1] [3 6 3 4 4 5]]" {
+		t.Errorf("groups oracle: %s", got)
+	}
+	if got := fmt.Sprint(nu.Groups()); got != "[[0 1]]" {
+		t.Errorf("a find oracle's groups: %s", got)
+	}
+	if _, err := NewStreamGroupsOracle(config.PatternEntry{Regexp: `(a`, GroupsFunc: "g", Streaming: on}, byteMode); err == nil {
+		t.Error("a syntax error: a groups oracle")
+	}
 }
 
 // The prefix literal the idle skip scans for: one-byte unfolded instructions
@@ -739,6 +823,22 @@ func TestStreamPrefix(t *testing.T) {
 // nearest; none of one byte, none at the start, none a match can avoid or
 // reach after a loop.
 func TestStreamInnerLiteral(t *testing.T) {
+	// literalByte on instructions no corpus pattern hands it in this shape.
+	fold := uint32(syntax.FoldCase)
+	for _, c := range []struct {
+		in       syntax.Inst
+		b        byte
+		fold, ok bool
+	}{
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{'a', 'b'}, Arg: fold}, 0, false, false},     // folded, a range
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{'s', 's', 0x17F, 0x17F}}, 's', false, true}, // U+017F is no byte
+		{syntax.Inst{Op: syntax.InstRune1, Rune: []rune{0x100}}, 0, false, false},                  // above 0xFF
+		{syntax.Inst{Op: syntax.InstRune, Rune: []rune{0xE9}, Arg: fold}, 0, false, false},         // a fold the scan does not know
+	} {
+		if b, f, ok := literalByte(&c.in); b != c.b || f != c.fold || ok != c.ok {
+			t.Errorf("literalByte(%v %q): %q %v %v, want %q %v %v", c.in.Op, c.in.Rune, b, f, ok, c.b, c.fold, c.ok)
+		}
+	}
 	for _, c := range []struct {
 		re, lit, fold string // fold: "x" per folded byte, "." per exact one
 		lead          int32
@@ -784,6 +884,22 @@ func TestStreamInnerLiteral(t *testing.T) {
 		}
 		if string(l.lit) != c.lit || fold != c.fold || l.lead != c.lead {
 			t.Errorf("%s: %q %s lead %d, want %q %s lead %d", c.re, l.lit, fold, l.lead, c.lit, c.fold, c.lead)
+		}
+	}
+}
+
+// A set's scan stream scans for a member's inner literal — not for a member
+// dead after its first bytes (`^a?ey`): a resume past them reported it found.
+func TestStreamSetInnerLiteralResume(t *testing.T) {
+	for _, c := range []struct {
+		re   string
+		want bool
+	}{{`[a-z]{1,4}:ey`, true}, {`^a?ey`, false}, {`\Axy?zw`, false}} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", ScanAny: "sa", Regexps: []string{c.re},
+			Streaming: config.StreamingConfig{On: true}}}}
+		got := reportOf(t, cfg).Sets[0].Streams[0].IdleSkip
+		if strings.Contains(got, "inner literal") != c.want {
+			t.Errorf("%s: idle skip %q, want an inner literal %v", c.re, got, c.want)
 		}
 	}
 }
@@ -979,7 +1095,18 @@ func TestStreamSetShapes(t *testing.T) {
 		{Name: "wide", ScanAll: "wsl", MatchAll: "wml", Regexps: wide, Streaming: on},
 		{Name: "dead", Find: "xf", MatchAny: "xma", ScanAny: "xsa", Regexps: []string{`[^\x00-\x{10FFFF}]`, `\z\A[^\x00-\x{10FFFF}]`}, Streaming: on},
 		{Name: "one", Find: "of", Regexps: []string{`abc`}, Streaming: on},
+		// Overlapping: bounded members; unbounded ones beside an empty match
+		// (a late member) and a word boundary.
+		{Name: "ovb", Find: "obf", Overlapping: true, Regexps: []string{`abc`, `b[0-9]`}, Streaming: on},
+		{Name: "ovu", Find: "ouf", Overlapping: true, Regexps: []string{`b+`, `x*`, `\bq[a-z]@`}, Streaming: unb},
 	}
+	yes := true
+	sets = append(sets, config.SetConfig{Name: "ovw", Find: "owf", Overlapping: true, Unicode: &yes,
+		Regexps: []string{`x*`, `é+`, `\pL+!`}, Streaming: unb})
+	// The idle skip's probe: with the byte after a stop byte where few bytes
+	// follow a start (xyz, qrs), alone where nearly any byte does (e[^q]x).
+	sets = append(sets, config.SetConfig{Name: "ovp", Find: "opf", Overlapping: true, Regexps: []string{`xyz`, `qrs`}, Streaming: on},
+		config.SetConfig{Name: "ovs", Find: "osf", Overlapping: true, Regexps: []string{`e[^q]x`, `t[^q]y`}, Streaming: on})
 	cfg := config.BuildConfig{Sets: sets}
 	rep := &Reporter{}
 	w, err := CompileModule(cfg, rep)
@@ -997,12 +1124,22 @@ func TestStreamSetShapes(t *testing.T) {
 	if s := m["nf"].Stream; len(s.ArmFlags) != 2 {
 		t.Errorf("nf: arm flags %v", s.ArmFlags)
 	}
+	// A bounded overlapping find sizes its notes itself; an unbounded one
+	// takes unbounded_buffer.
+	if s := m["obf"].Stream; s.NotesMax == 0 || s.NotesMax >= 64<<10 {
+		t.Errorf("obf: notes %d", s.NotesMax)
+	}
+	if s := m["ouf"].Stream; s.NotesMax != 64<<10 {
+		t.Errorf("ouf: notes %d", s.NotesMax)
+	}
 	var out strings.Builder
 	if err := rep.Write(&out, VerboseFull, VerbosePlain); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{`Set "notes"`, "capabilities: find (streams)", "members side by side", "notes:", "set_switch_window: no effect (one automaton)",
-		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input"} {
+		"set_switch_window: 4.0 KiB", "existence products", "anchored products, whole input",
+		"overlapping: 2 anchored member automata, pending starts 16 bytes each", "overlapping: 3 anchored member automata",
+		"to the 2 bytes a member can start on followed by one of", "to the 2 bytes a member can start on (SIMD probe)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the report lacks %q:\n%s", want, out.String())
 		}
@@ -1027,6 +1164,35 @@ func TestStreamSetEmitErrors(t *testing.T) {
 		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Regexps: []string{`a\w*z|a`, `b+`}, Streaming: st}}}
 		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.want, err)
+		}
+	}
+	// Overlapping: a member that can keep starts pending for ever and no
+	// unbounded_buffer; an unbounded_buffer below the stream's own floor.
+	for _, c := range []struct {
+		st   config.StreamingConfig
+		want string
+	}{
+		{config.StreamingConfig{On: true}, "can keep an unbounded number of them"},
+		{config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "32").MaxInputBuffer}, "is below the"},
+	} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Overlapping: true, Regexps: []string{`abc`, `b+`}, Streaming: c.st}}}
+		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("overlapping %s: %v", c.want, err)
+		}
+	}
+	// Two such members are named together; a member over max_states is named
+	// with the automaton it could not build.
+	for _, c := range []struct {
+		regexps []string
+		st      config.StreamingConfig
+		want    string
+	}{
+		{[]string{`a[a-z]*`, `b[0-9]*`}, config.StreamingConfig{On: true}, "members regexps[0]"},
+		{[]string{`[a-z]{3}x`, `q`}, config.StreamingConfig{On: true, MaxStates: 2}, "its streaming overlapping find automaton"},
+	} {
+		cfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", Overlapping: true, Regexps: c.regexps, Streaming: c.st}}}
+		if _, err := CompileModule(cfg, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("overlapping %v: %v, want %q", c.regexps, err, c.want)
 		}
 	}
 }

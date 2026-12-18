@@ -296,12 +296,19 @@ for (let k = s.step(); k == STEP_MATCH; k = s.step()) {
 }
 ```
 
+A `groups_func` stream's `start` / `end` are the match's; `groupStart(g)` /
+`groupEnd(g)` read group `g` (0 the match), `GROUP_UNSET` for a group that
+took no part or a `g` past the last, and `<FUNC>_GROUPS` and the
+`<func>_<name>` constants count and name them, as for the whole-input
+iterator. They too are read from the stream until the next `step()`.
+
 `push` returns the bytes taken — fewer than the chunk when the
 input buffer is at `max_input_buffer`: step, then push the rest — or
 `PUSH_COMPLETE` (negative and NOT an error: test it first). The errors are
 `RX_ERR_OUT_OF_MEMORY`, `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`,
 `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`,
-`RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`. The stream's buffers come
+`RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`, and — only in a config with
+an overlapping streaming set — `RX_ERR_PENDING_STARTS_CAP`. The stream's buffers come
 from `heap.alloc`; `close()` frees them.
 
 ## Notes

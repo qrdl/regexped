@@ -38,7 +38,7 @@ func rustStub(cfg config.BuildConfig, out string) error {
 	// to import_module, so a config setting neither is unchanged.
 	errs := rustErrorPreamble()
 	if cfg.AnyStreaming() {
-		errs = rustStreamErrorPreamble(true)
+		errs = rustStreamErrorPreamble(true, cfg)
 	}
 	combined := lineCommentHeader + "\n" + wrapRustModule(errs+allInner, cfg.RustModuleName())
 	if out == "-" {
@@ -607,18 +607,27 @@ func genRustStubsForEntrySized(re config.PatternEntry, importModule string, size
 	written := false
 
 	if re.Streaming.On {
-		for _, f := range []string{re.MatchFunc, re.FindFunc} {
+		consts := ""
+		if re.GroupsFunc != "" {
+			numGroups, namedGroups, err := extractGroupInfo(re.Regexp)
+			if err != nil {
+				return "", err
+			}
+			consts = genRustGroupIndexConsts(re.GroupsFunc, numGroups, namedGroups)
+		}
+		for _, f := range []string{re.MatchFunc, re.FindFunc, re.GroupsFunc} {
 			if f == "" {
 				continue
 			}
-			src, err := genRustStream(re, importModule, sizes[f].Stream, mc)
+			src, err := genRustStream(re, f, importModule, sizes[f].Stream, mc)
 			if err != nil {
 				return "", err
 			}
 			out += src
 			written = true
 		}
-		re.MatchFunc, re.FindFunc = "", ""
+		out += consts
+		re.MatchFunc, re.FindFunc, re.GroupsFunc = "", "", ""
 	}
 	if re.MatchFunc != "" {
 		out += genRustMatchStub(importModule, re.MatchFunc)

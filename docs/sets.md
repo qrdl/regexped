@@ -529,6 +529,15 @@ answers as it reads them.
   offset 900 may come before another member's at offset 100. There is no gate
   array and no batching; `results_per_call` sets how many matches one step
   collects.
+- `find` with `overlapping: true` gives what the whole-input overlapping
+  `find` gives — every member's match at every start — in NO order, not even
+  per member: each result comes once it is decided, so a long match from an
+  early start comes after the short ones that began behind it. A member whose
+  match can grow without bound (`b+`, `[a-z]+`) keeps every start it may still
+  match from PENDING, 16 bytes each, and needs `unbounded_buffer:`, the cap on
+  them; past it the stream dies with the pending-starts-cap error
+  ([streaming.md](streaming.md#overlapping-sets-pending-starts) says how to
+  size it).
 
 Internally a streaming set's `find` steps its members together, in as few
 combined automata (PRODUCTS) as fit two limits: `max_states`, and 65,536
@@ -537,8 +546,11 @@ own, side by side with them, when its read-past is unbounded (it needs
 `unbounded_buffer`), when it can match the empty string in Unicode mode, or
 when its own combined form is over either limit. Each automaton reads at most
 `set_switch_window` bytes ahead of the one furthest behind; the full
-`--verbose` report shows the split. `overlapping: true`, `hints: [batch-find]`
-and the `prefer-*` hints are load errors on a streaming set.
+`--verbose` report shows the split. An overlapping set's `find` is instead ONE
+automaton per member, each started at every byte a member can begin on and
+all stepped together, so `set_switch_window` is a load error on it.
+`hints: [batch-find]` and the `prefer-*` hints are load errors on a streaming
+set.
 
 The OPERATIONS limit has no setting. It counts the code of a product's distinct
 transitions: 1 for each register set, 4 for each match written.
@@ -737,6 +749,22 @@ same way: `find` merges, and the scan pair uses one union automaton over EVERY
 member when one can be built (one pass, however many members were split),
 otherwise the buckets' answer plus one search per split member.
 `match_any` and `match_all` are anchored and never change.
+
+A split member whose every match begins with an ASCII literal of two bytes or
+more (`eyJ` of a JWT pattern) is **triggered**, when another member of the set
+keeps a literal of its own: the literal stays in the buckets beside the kept
+members' literals, and the member's own search runs only from where the
+buckets find it. A gated `find` (and its batch entry) takes the literal's
+position as the member's lower bound and, where the literal does not occur,
+does not run the member at all; `scan_any` runs the member's search once, at
+the literal's first occurrence; `scan_all` runs it only when the literal
+occurs. The literal is never an answer. On a ten-member secrets set over
+100 KB of text with no secret this is 13.8% less work for every capability,
+and `scan_any` with a JWT near the start reads 0.7% of what it read before;
+input dense in the literal without a match costs more — `eyJ ` repeated,
++35% for `find` and +51% for the scan pair, one more bucket call per
+occurrence. The full report lists such members under `trigger_members`.
+An overlapping `find` takes no trigger.
 
 The merge keeps `find`'s contract exactly — the matches at the smallest start
 at or after `from`, all of them, with the transactional overflow rule — and it

@@ -35,19 +35,21 @@ func streamTypeName(funcName string) string {
 var rustStreamErrorDocs = map[string]string{
 	"StreamFinished":     "push or finish after finish.",
 	"BelowFloor":         "rebase(y) with y below the keep count; nothing changed.",
-	"PositionOverflow":   "a push would take a position past 2^32 - 1; nothing taken: rebase first.",
+	"PositionOverflow":   "a position would pass 2^32 - 1 (2^32 - 2 on a groups_func stream): a push, nothing taken (rebase first), or rebase(2^32 - 1) on a groups_func stream, nothing changed.",
 	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
 	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
 	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
+	"PendingStartsCap":   "an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;
 // statusMap adds rx_stream_error, the module stubs' map from a stream status
 // (a component stub gets its errors from the WIT's error-code instead).
-func rustStreamErrorPreamble(statusMap bool) string {
+func rustStreamErrorPreamble(statusMap bool, cfg config.BuildConfig) string {
 	p := rustErrorPreamble()
-	var vars, arms strings.Builder
-	for _, e := range streamErrors {
+	var vars, arms, codes strings.Builder
+	for _, e := range streamErrorsOf(cfg) {
+		fmt.Fprintf(&codes, "        %d => Error::%s,\n", e.code, e.name)
 		fmt.Fprintf(&vars, "    /// A stream: %s\n    %s,\n", rustStreamErrorDocs[e.name], e.name)
 		fmt.Fprintf(&arms, "            Error::%s => write!(f, %q),\n", e.name, strings.Replace(e.msg, "need-input", "NeedInput", 1))
 	}
@@ -55,7 +57,7 @@ func rustStreamErrorPreamble(statusMap bool) string {
 	arms.WriteString("            Error::Stream(code) => write!(f, \"" + streamStatusMsg + " {code}" + streamStatusMsgEnd + "\"),\n")
 	p = strings.Replace(p, "    OutOfOrder,\n}\n", "    OutOfOrder,\n"+vars.String()+"}\n", 1)
 	p = strings.Replace(p, "            #[allow(unreachable_patterns)]\n", arms.String()+"            #[allow(unreachable_patterns)]\n", 1)
-	shared := rustStreamShared()
+	shared := strings.Replace(rustStreamShared(), "{CODEARMS}", codes.String(), 1)
 	if !statusMap {
 		shared = shared[:strings.Index(shared, "/// The Error of a stream status.")]
 	}
@@ -91,13 +93,7 @@ pub enum Pushed {
 /// The Error of a stream status.
 fn rx_stream_error(code: i32) -> Error {
     match code {
-        {CODE:StreamFinished} => Error::StreamFinished,
-        {CODE:BelowFloor} => Error::BelowFloor,
-        {CODE:PositionOverflow} => Error::PositionOverflow,
-        {CODE:UnboundedBufferCap} => Error::UnboundedBufferCap,
-        {CODE:RebaseNotNow} => Error::RebaseNotNow,
-        {CODE:AttemptTooOld} => Error::AttemptTooOld,
-        c => Error::Stream(c),
+{CODEARMS}        c => Error::Stream(c),
     }
 }
 
@@ -129,16 +125,16 @@ func rustStreamCount(mc *memCount) string {
 `
 }
 
-// genRustStream is the stream of a streaming entry's export: match_func's
-// one-shot stream or find_func's.
-func genRustStream(re config.PatternEntry, importModule string, sz *compile.StreamSize, mc *memCount) (string, error) {
+// genRustStream is the stream of a streaming entry's export f: match_func's
+// one-shot stream, find_func's or groups_func's.
+func genRustStream(re config.PatternEntry, f, importModule string, sz *compile.StreamSize, mc *memCount) (string, error) {
 	if sz == nil {
 		return "", fmt.Errorf("pattern %q: no stream sizes", re.DisplayName())
 	}
 	if sz.OneShot {
-		return rustUnheld(genRustMatchStream(importModule, re.MatchFunc, sz, mc), mc), nil
+		return rustUnheld(genRustMatchStream(importModule, f, sz, mc), mc), nil
 	}
-	return rustUnheld(genRustFindStream(importModule, re.FindFunc, sz, mc, false), mc), nil
+	return rustUnheld(genRustFindStream(importModule, f, sz, mc, false), mc), nil
 }
 
 // rustUnheld drops a stream's `held` field — the bytes it took on the
@@ -471,6 +467,22 @@ func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set b
 		kth = "SetMatch { pattern_id: self.b[3 * k] as i32, start: self.b[3 * k + 1] as usize, end: self.b[3 * k + 2] as usize }"
 		what = "every member's matches of the whole\n/// input — each member's in Go's FindAll order, the order between members\n/// unspecified — one step at a time, in stream positions."
 	}
+	groupsAt := ""
+	if sz.Groups > 0 {
+		// A groups_func stream: each match's groups, group 0 first, None for a
+		// group that took no part — the whole-input groups iterator's item.
+		entry, item, first, kth = 2*sz.Groups, "Vec<Option<Span>>", "self.groups_at(0)", "self.groups_at(k)"
+		what = "every match of the whole\n/// input with its capture groups — Go's FindAllSubmatchIndex — one step at a\n/// time: group 0 first, None for a group that took no part, in stream positions."
+		groupsAt = fmt.Sprintf(`    /// Match k of the batch in B as its groups.
+    fn groups_at(&self, k: usize) -> Vec<Option<Span>> {
+        let e = &self.b[{ENTRY} * k..{ENTRY} * (k + 1)];
+        e.chunks_exact(2)
+            .map(|g| if g[0] == 0x%X { None } else { Some(Span { start: g[0] as usize, end: g[1] as usize }) })
+            .collect()
+    }
+
+`, abi.StreamGroupNone)
+	}
 	words := (sz.StateBytes + 7) / 8
 	limit := "usize::MAX"
 	if sz.MaxInputBuffer.IsSet() {
@@ -483,7 +495,7 @@ func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set b
 		"{ENTRY}", fmt.Sprint(entry), "{ITEM}", item, "{FIRST}", first, "{KTH}", kth, "{WHAT}", what,
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
-	return r.Replace(`#[link(wasm_import_module = "{IM}")]
+	return r.Replace(strings.Replace(`#[link(wasm_import_module = "{IM}")]
 unsafe extern "C" {
     #[link_name = "{F}_open"]
     fn ffi_{F}_open(a: *mut u8, a_size: i32) -> i32;
@@ -545,6 +557,7 @@ impl {T} {
         self.a.as_mut_ptr() as *mut u8
     }
 
+{GROUPSAT}
     /// I grown to hold want bytes (capped at the limit), fallibly.
     fn grow_input(&mut self, want: usize) -> bool {
         let cap = self.i.capacity();
@@ -627,7 +640,7 @@ impl {T} {
     /// # Errors
     /// Err(Error::BelowFloor) for y below the keep count;
     /// Err(Error::RebaseNotNow) at any other time; Err(Error::PositionOverflow)
-    /// when y does not fit 32 bits.
+    /// when y does not fit 32 bits, or is 2^32 - 1 on a groups stream.
     pub fn rebase(&mut self, y: usize) -> Result<()> {
         if y > u32::MAX as usize {
             return Err(Error::PositionOverflow);
@@ -701,5 +714,5 @@ impl Drop for {T} {
     }
 }
 
-`)
+`, "{GROUPSAT}", groupsAt, 1))
 }

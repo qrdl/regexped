@@ -137,7 +137,8 @@ type ReportPattern struct {
 // the fixed memory one open stream holds — the state block and the answer
 // area, counted against max_memory per open stream.
 type ReportStream struct {
-	// Export is the export's config name, Of its key (match_func, find_func).
+	// Export is the export's config name, Of its key: match_func, find_func or
+	// groups_func; a set's scan_any, scan_all, match_any, match_all or find.
 	Export string `json:"export"`
 	Of     string `json:"of"`
 	// Shape is "one-shot" (push scans the chunk in place) or "find".
@@ -1222,7 +1223,38 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			Automaton: fmt.Sprintf("%s (%d)", auto, len(e.prods)), States: states, Classes: classes,
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, IdleSkip: strings.Join(inner, "; ")})
 	}
-	if f := st.find; f != nil {
+	if f := st.find; f != nil && len(f.subs) == 1 && f.subs[0].ovl != nil {
+		rs.Capabilities = append(rs.Capabilities, "find")
+		o := f.subs[0].ovl
+		states, classes := 0, 0
+		var unb []string
+		for m, d := range o.autos {
+			states += len(d.states)
+			classes = max(classes, d.nclass())
+			if o.bounded[m] < 0 {
+				unb = append(unb, o.labels[m])
+			}
+		}
+		sz := f.size()
+		skip := "byte by byte"
+		if len(o.can) < 256 {
+			skip = fmt.Sprintf("while no start is pending, to the %d bytes a member can start on", len(o.can))
+			if o.pairProbe {
+				skip += fmt.Sprintf(" followed by one of %d (SIMD probe)", len(o.pair))
+			} else if o.simd {
+				skip += " (SIMD probe)"
+			}
+		}
+		auto := fmt.Sprintf("overlapping: %d anchored member automata, pending starts 16 bytes each", len(o.autos))
+		if len(unb) > 0 {
+			auto += "; unbounded: " + strings.Join(unb, ", ")
+		}
+		rs.Streams = append(rs.Streams, ReportStream{Export: f.export, Of: "find", Shape: "find",
+			Automaton: auto, States: states, Classes: classes,
+			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, InputMin: sz.InputMin,
+			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
+			Unbounded:      len(unb) > 0, NotesMaxBytes: sz.NotesMax, Window: "no effect (one automaton)", IdleSkip: skip})
+	} else if f != nil {
 		rs.Capabilities = append(rs.Capabilities, "find")
 		prods, side, states, classes := 0, 0, 0, 0
 		unb, rec := false, 0
@@ -1676,6 +1708,9 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	if len(d.SplitMembers) > 0 {
 		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking, d.SplitSuffix))
 	}
+	if len(d.TriggerMembers) > 0 {
+		fmt.Fprintf(w, "  triggered (own search only where its literal prefix is): %s\n", idList(d.TriggerMembers))
+	}
 	if u := d.ScanUnion; u != nil {
 		switch {
 		case u.Direct:
@@ -1833,4 +1868,13 @@ func (r *Reporter) noteSet(sc config.SetConfig, cs *compiledSet, members int) {
 	}
 	visit(cs)
 	r.setMem[sc.Name] = sm
+}
+
+// idList is "#3, #5".
+func idList(ids []int) string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = fmt.Sprintf("#%d", id)
+	}
+	return strings.Join(out, ", ")
 }

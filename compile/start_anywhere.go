@@ -3,6 +3,7 @@ package compile
 import (
 	"fmt"
 	"regexp/syntax"
+	"strings"
 	"unicode"
 
 	"github.com/qrdl/regexped/internal/utils"
@@ -373,9 +374,9 @@ func classifyFind(in findClassInput) (findStrategy, string) {
 	if set, ok := leadingRepeatBytes(in.parsed, in.pattern.unicode()); ok && commonForStartAnywhere(set, in.pattern.unicode()) {
 		if set[' '] {
 			if in.lm == LikelyNoMatch {
-				return findNewSearch, "leading repeat crosses words, prefer-no-match"
+				return findNewSearch, whyLeadingCrossesWords + ", prefer-no-match"
 			}
-			return findSwitch, "leading repeat crosses words"
+			return findSwitch, whyLeadingCrossesWords
 		}
 		if !in.literal {
 			// prefer-match keeps today's body, which is what the hint tuned,
@@ -1011,8 +1012,13 @@ func buildStartAnywhereBackBody(l *dfaLayout, tableMemIdx int) []byte {
 		locPos     = 3
 		locLast    = 4
 		locByte    = 5
+		locChunk   = 6 // v128, declared only with a run loop
 	)
+	skips := emitBackRunLoops(nil, l, locState, locPtr, locPos, locLast, locByte, locChunk)
 	b := []byte{0x01, 0x04, 0x7F} // four i32 locals
+	if len(skips) > 0 {
+		b = []byte{0x02, 0x04, 0x7F, 0x01, 0x7B} // and the chunk
+	}
 	b = append(b, 0x41)
 	b = utils.AppendSLEB128(b, int32(l.wasmStart))
 	b = append(b, 0x21, locState)
@@ -1052,7 +1058,16 @@ func buildStartAnywhereBackBody(l *dfaLayout, tableMemIdx int) []byte {
 	b = utils.AppendSLEB128(b, l.midAcceptOff)
 	b = append(b, 0x20, locState, 0x6A)
 	b = appendTableLoad8u(b, tableMemIdx)
-	b = append(b, 0x04, 0x40, 0x20, locPos, 0x21, locLast, 0x0B) // accept: last = pos
+	if len(skips) > 0 {
+		// The run loops are entered from the accept: their states accept,
+		// and a byte in any other state pays nothing for them.
+		b = append(b, 0x04, 0x40, 0x20, locPos, 0x21, locLast)      // if accept: last = pos
+		b = append(b, 0x20, locPos, 0x41, 0x01, 0x6B, 0x21, locPos) // pos--
+		b = append(b, skips...)
+		b = append(b, 0x0C, 0x01, 0x0B) // br $rev; end
+	} else {
+		b = append(b, 0x04, 0x40, 0x20, locPos, 0x21, locLast, 0x0B) // accept: last = pos
+	}
 
 	b = append(b, 0x20, locPos, 0x41, 0x01, 0x6B, 0x21, locPos) // pos--
 	b = append(b, 0x0C, 0x00)                                   // br $rev
@@ -1489,6 +1504,7 @@ const startAnywhereSwitchSentinel = -3
 type switchCounter struct {
 	walkedLocal byte
 	n           int32
+	chargeAll   bool // charge every failed walk: switchChargesEveryWalk
 }
 
 // startAnywhereSwitchSlack is the constant in the budget
@@ -1513,7 +1529,7 @@ func emitFindSwitchCheck(b []byte, posLocal, attemptStartLocal byte, sw []switch
 	// attempt_start is proved to have no match: resume one past it.
 	return emitFindSwitchCharge(b, sw[0].walkedLocal, func(b []byte) []byte {
 		return append(b, 0x20, posLocal, 0x20, attemptStartLocal, 0x6B) // pos - attempt_start
-	}, attemptStartLocal, sw[0].n, true)
+	}, attemptStartLocal, sw[0].n, sw[0].chargeAll, true)
 }
 
 // switchShortWalk is the longest failed walk the counter does not charge. A
@@ -1525,26 +1541,55 @@ func emitFindSwitchCheck(b []byte, posLocal, attemptStartLocal byte, sw []switch
 // walks can make a find quadratic, and those are all counted.
 const switchShortWalk = 32
 
+// whyLeadingCrossesWords is classifyFind's reason for a pattern opening with an
+// unbounded repeat of a class common in text that holds the space byte
+// (`[^\n]*ERROR`, `[^"]*"`).
+const whyLeadingCrossesWords = "leading repeat crosses words"
+
+// switchChargesEveryWalk reports whether a switch whose strategy was chosen
+// for why charges EVERY failed walk, not only those over switchShortWalk: one
+// classifyFind gave whyLeadingCrossesWords. Such a pattern's failed walks end
+// at the next line or field, so over lines of 32 bytes or less none was
+// charged and the switch never handed over: `[^\n]*ERROR` over 30-byte lines
+// with no ERROR cost 498 fuel per byte, charging every walk 1.58 (10-byte lines
+// 195 → 1.98, ERROR in 1 line of 10 405 → 12.7). Text whose walks succeed is
+// unchanged (`[^"]*"` over JSON 36.9, `[^\t]*\t` over TSV 17.4); 3-byte lines
+// cost 79 → 118, lines each holding ERROR 94 → 113. Handing such a pattern the
+// start-anywhere find instead cost 2-6× on match-dense text (JSON 36.9 → 63.5,
+// Unicode `[^\n]+\n` over prose 5.85 → 37.5).
+func switchChargesEveryWalk(why string) bool {
+	return strings.HasPrefix(why, whyLeadingCrossesWords)
+}
+
 // emitFindSwitchCharge charges one failed attempt's walk — pushed by walk,
 // which must be free of side effects, since it is emitted twice — to the i64
 // counter in w: the budget is checked against the EARLIER attempts (see
 // emitFindSwitchCheck), then the walk is added (emitAddWalk). A walk of at
-// most switchShortWalk bytes is not charged at all.
+// most switchShortWalk bytes is not charged at all, unless chargeAll
+// (switchChargesEveryWalk).
 //
 // Computing the walk ONCE into a scratch local was measured and rejected: it
 // moved ~3,400 fuel from bt-find-mand-lit (long failed walks, which it saves
 // two instructions each) onto bt-find-prefix (thousands of short ones, which it
 // costs one each) and left the total unchanged.
-func emitFindSwitchCharge(b []byte, w byte, walk func([]byte) []byte, attemptStartLocal byte, n int32, resumeNext bool) []byte {
+func emitFindSwitchCharge(b []byte, w byte, walk func([]byte) []byte, attemptStartLocal byte, n int32, chargeAll, resumeNext bool) []byte {
 	b = walk(b)
 	b = append(b, 0x41)
-	b = utils.AppendSLEB128(b, switchShortWalk)
+	b = utils.AppendSLEB128(b, switchFloor(chargeAll))
 	b = append(b, 0x4B, 0x04, 0x40) // i32.gt_u; if
 	b = emitFindSwitchBudget(b, w, attemptStartLocal, n, resumeNext)
 	b = emitAddWalk(b,
 		func(b []byte) []byte { return append(b, 0x20, w) },
 		func(b []byte) []byte { return append(b, 0x21, w) }, walk)
 	return append(b, 0x0B)
+}
+
+// switchFloor is the longest failed walk a switch counter does not charge.
+func switchFloor(chargeAll bool) int32 {
+	if chargeAll {
+		return 0
+	}
+	return switchShortWalk
 }
 
 // oneByteCandidateCharge is what a literal-anchored find on a ONE-byte literal
@@ -1777,3 +1822,90 @@ func buildSuffixFindBody(revFuncIdx int, ctx bool, rule startRule) ([]byte, find
 	b = append(b, 0x0B)
 	return b, mode
 }
+
+// emitBackRunLoops emits, for each looping state of the backward pass's
+// reversed automaton that accepts and leaves its loop on at most
+// maxBackRunExits bytes (a dominant state: `[^\n]*` read backward), a RUN
+// LOOP that crosses the run without the table: 16 bytes at a time while none
+// is an exit — a chunk holding one crosses the bytes above the nearest, found
+// from the highest bit of its mask — and byte by byte against the exits where
+// fewer than 16 bytes are left above the floor. Every crossed byte keeps the
+// state and accepts, so it ends with last = pos + 1, pos at the exit byte (or
+// below the floor), which the walk then reads. It is emitted where the walk
+// has just accepted at pos and moved to pos − 1, inside `if state == D`.
+//
+// The walk read such a run at ~31 fuel per byte: a split set member
+// `[^\n]*ERROR` over a 100 KB line cost 3.17M of its set's 10.08M (setperf
+// greedy-3 late ERROR −30%; over 64 KB of 67-byte lines −53%, of 1,006-byte
+// lines −81%). An arrival with no run to cross pays ~27 fuel: lines of bare
+// `ERROR` +3.2%. The byte loop is ~16 fuel per byte against the walk's ~31,
+// so a run under 16 bytes is cheaper too (15-byte lines −7.9%).
+//
+// locMask is i32 scratch (the transition's byte local, free here); locChunk a
+// v128 local.
+func emitBackRunLoops(b []byte, l *dfaLayout, locState, locPtr, locPos, locLast, locMask, locChunk byte) []byte {
+	floor := func(b []byte) []byte {
+		b = append(b, 0x23)
+		return utils.AppendULEB128(b, findFromGlobalIdx)
+	}
+	n := 0
+	for _, d := range l.dominantStates {
+		if !d.isMidAccept || d.utf8 || d.selfLoopSet != nil || len(d.exitBytes) == 0 || len(d.exitBytes) > maxBackRunExits {
+			continue
+		}
+		if n++; n > maxForwardBulkSkipStates {
+			break
+		}
+		b = append(b, 0x20, locState, 0x41)
+		b = utils.AppendSLEB128(b, d.state)
+		b = append(b, 0x46, 0x04, 0x40)                   // if state == D
+		b = append(b, 0x02, 0x40, 0x02, 0x40, 0x03, 0x40) // block $out; block $tail; loop $simd
+		b = append(b, 0x20, locPos, 0x41, 0x0F, 0x6B)
+		b = floor(b)
+		b = append(b, 0x48, 0x0D, 0x01) // pos − 15 < floor: br_if $tail
+		b = append(b, 0x20, locPtr, 0x20, locPos, 0x6A, 0x41, 0x0F, 0x6B)
+		b = append(b, 0xFD, 0x00, 0x00, 0x00) // v128.load input[pos−15 … pos]
+		for i, e := range d.exitBytes {
+			if i == 0 {
+				if len(d.exitBytes) > 1 {
+					b = append(b, 0x22, locChunk) // local.tee: the other exits test it too
+				}
+			} else {
+				b = append(b, 0x20, locChunk)
+			}
+			b = append(b, 0x41)
+			b = utils.AppendSLEB128(b, int32(e))
+			b = append(b, 0xFD, 0x0F, 0xFD, 0x23) // i8x16.splat; i8x16.eq
+			if i > 0 {
+				b = append(b, 0xFD, 0x50) // v128.or
+			}
+		}
+		b = append(b, 0xFD, 0x64, 0x22, locMask, 0x04, 0x40) // i8x16.bitmask; tee; if an exit
+		// The nearest exit is the highest lane: pos − 15 + (31 − clz(mask)).
+		b = append(b, 0x20, locPos, 0x41, 0x10, 0x6A, 0x20, locMask, 0x67, 0x6B, 0x21, locPos)
+		b = append(b, 0x0C, 0x03, 0x0B)                             // br $out; end if
+		b = append(b, 0x20, locPos, 0x41, 0x10, 0x6B, 0x21, locPos) // pos −= 16
+		b = append(b, 0x0C, 0x00, 0x0B, 0x0B)                       // br $simd; end loop; end $tail
+		b = append(b, 0x03, 0x40)                                   // loop $byte
+		b = append(b, 0x20, locPos)
+		b = floor(b)
+		b = append(b, 0x48, 0x0D, 0x01) // pos < floor: br_if $out
+		b = append(b, 0x20, locPtr, 0x20, locPos, 0x6A)
+		b = appendInputLoad8u(b)
+		b = append(b, 0x21, locMask)
+		for _, e := range d.exitBytes {
+			b = append(b, 0x20, locMask, 0x41)
+			b = utils.AppendSLEB128(b, int32(e))
+			b = append(b, 0x46, 0x0D, 0x01) // an exit: br_if $out
+		}
+		b = append(b, 0x20, locPos, 0x41, 0x01, 0x6B, 0x21, locPos)  // pos−−
+		b = append(b, 0x0C, 0x00, 0x0B, 0x0B)                        // br $byte; end loop; end $out
+		b = append(b, 0x20, locPos, 0x41, 0x01, 0x6A, 0x21, locLast) // last = pos + 1
+		b = append(b, 0x0B)                                          // end if
+	}
+	return b
+}
+
+// maxBackRunExits is the most exit bytes a backward run loop tests: each is
+// a compare per 16-byte chunk and per byte of the tail.
+const maxBackRunExits = 4

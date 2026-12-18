@@ -1,6 +1,10 @@
 package compile
 
-import "github.com/qrdl/regexped/config"
+import (
+	"slices"
+
+	"github.com/qrdl/regexped/config"
+)
 
 // The Go-side INTERPRETER of the streaming find automaton: the oracle of its
 // construction (the automaton tests) and of its WASM (StreamFindOracle, which
@@ -17,10 +21,14 @@ type sfRun struct {
 	st, pos int
 	regs    []int
 	mS, mE  int
-	rej     bool
-	done    bool
-	out     [][2]int
-	steps   int // byte transitions taken, re-reads included
+	// mC: a groups automaton's recorded match's slots 2… (−1: unset).
+	mC   []int
+	rej  bool
+	done bool
+	out  [][2]int
+	// outC: each reported match's slots 2… (a groups automaton).
+	outC  [][]int
+	steps int // byte transitions taken, re-reads included
 
 	// Notes (stream_notes.go): armed from the first byte when set.
 	armed    bool
@@ -31,7 +39,8 @@ type sfRun struct {
 }
 
 func newSFRun(d *streamAuto, armed bool) *sfRun {
-	r := &sfRun{d: d, st: int(d.restart[skBound][0][0]), regs: make([]int, d.maxRegs+1), armed: armed, recState: -1}
+	r := &sfRun{d: d, st: int(d.restart[skBound][0][0]), regs: make([]int, d.maxRegs+1), armed: armed, recState: -1,
+		mC: make([]int, d.nslots)}
 	if armed {
 		r.notes = map[int64]bool{}
 		r.rowOf = map[int32]int32{}
@@ -52,8 +61,19 @@ func (r *sfRun) finish() {
 	r.run()
 }
 
-// record applies a record (an action's or an EOF entry's) at position pos.
-func (r *sfRun) record(rec int32, empty bool, pos int) {
+// record applies a record (an action's or an EOF entry's) at position pos;
+// caps are a groups automaton's record's slots.
+func (r *sfRun) record(rec int32, empty bool, pos int, caps []int32) {
+	for k, v := range caps {
+		switch v {
+		case capUnset:
+			r.mC[k] = -1
+		case sfFreshReg:
+			r.mC[k] = pos
+		default:
+			r.mC[k] = r.regs[v]
+		}
+	}
 	switch {
 	case empty:
 		r.mS, r.mE = r.regs[rec], r.regs[rec]
@@ -95,7 +115,7 @@ func (r *sfRun) run() {
 				r.done = true
 				return
 			case sfEOFHit:
-				r.record(e.rec, e.recEmpty, n)
+				r.record(e.rec, e.recEmpty, n, e.recCaps)
 				r.recState = -1 // a record at the end: no tail to note
 			}
 			r.rej = e.rej
@@ -110,7 +130,7 @@ func (r *sfRun) run() {
 		if ai != 0 {
 			a := &d.actions[ai]
 			if a.rec != sfNoRec {
-				r.record(a.rec, a.recEmpty, r.pos)
+				r.record(a.rec, a.recEmpty, r.pos, a.recCaps)
 			}
 			for _, cp := range a.copies {
 				r.regs[cp[0]] = r.regs[cp[1]]
@@ -139,6 +159,9 @@ func (r *sfRun) decide(n int) {
 	}
 	if !r.rej {
 		r.out = append(r.out, [2]int{r.mS, r.mE})
+		if d.nslots > 0 {
+			r.outC = append(r.outC, slices.Clone(r.mC))
+		}
 	}
 	r.recState = -1
 	if d.anchored {
@@ -189,6 +212,16 @@ type StreamFindOracle struct{ r *sfRun }
 // it (its mode, its streaming settings) and starts a stream over it. opts
 // carries the harness's mode overrides (Unicode, ForceByteMode).
 func NewStreamFindOracle(re config.PatternEntry, opts CompileOptions) (*StreamFindOracle, error) {
+	return newStreamOracle(re, opts, false)
+}
+
+// NewStreamGroupsOracle is NewStreamFindOracle for re's streaming groups_func:
+// its automaton carries the capture slots, and Groups gives them.
+func NewStreamGroupsOracle(re config.PatternEntry, opts CompileOptions) (*StreamFindOracle, error) {
+	return newStreamOracle(re, opts, true)
+}
+
+func newStreamOracle(re config.PatternEntry, opts CompileOptions, groups bool) (*StreamFindOracle, error) {
 	opts.ByteMode = opts.ByteMode || re.IsByteMode()
 	rp, err := resolvePattern(re.Regexp, re.Unicode, &opts)
 	if err != nil {
@@ -200,7 +233,12 @@ func NewStreamFindOracle(re config.PatternEntry, opts CompileOptions) (*StreamFi
 		return nil, err
 	}
 	pg, _ := compileProg(t)
-	d, err := buildStreamFind(pg, re.Streaming.MaxStatesFor(pg.unicode()), false)
+	var d *streamAuto
+	if groups {
+		d, err = buildStreamGroups(pg, re.Streaming.MaxStatesFor(pg.unicode()), declaredGroups(re.Regexp))
+	} else {
+		d, err = buildStreamFind(pg, re.Streaming.MaxStatesFor(pg.unicode()), false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +253,20 @@ func (o *StreamFindOracle) Finish() { o.r.finish() }
 
 // Matches are the matches reported so far, as whole-stream positions.
 func (o *StreamFindOracle) Matches() [][2]int { return o.r.out }
+
+// Groups are a groups oracle's matches reported so far: each match's groups'
+// starts and ends, as whole-stream positions (−1: the group took no part),
+// group 0 first — Go's FindAllSubmatchIndex. A find oracle's are group 0's.
+func (o *StreamFindOracle) Groups() [][]int {
+	out := make([][]int, len(o.r.out))
+	for i, m := range o.r.out {
+		out[i] = []int{m[0], m[1]}
+		if i < len(o.r.outC) {
+			out[i] = append(out[i], o.r.outC[i]...)
+		}
+	}
+	return out
+}
 
 // Keep is the keep count at the stream's NEED INPUT: the bytes pushed since
 // the earliest start of an attempt still alive — the first live register —

@@ -307,7 +307,7 @@ answer area, a find stream's results per call, its smallest input buffer
 `match_all` the ids newly found in the `_all` form (a bitmask up to 64 ids,
 else a bitmap of `ID_SPACE` bits), cleared by every call that writes it.
 
-**Find** — `find_func`, a set's `find` — reads an input buffer I the CALLER
+**Find** — `find_func`, `groups_func`, a set's `find` — reads an input buffer I the CALLER
 owns, and tells the module what it did to it:
 
 | Export | Signature | |
@@ -315,7 +315,7 @@ owns, and tells the module what it did to it:
 | `<f>_open` | `(a, a_size) -> i32` | 0, or −8 |
 | `<f>_discardable` | `(a) -> i32` | the bytes at I's start the module does not need any more |
 | `<f>_push` | `(a, dropped, written) -> i32` | the caller dropped `dropped` bytes from I's start (moving the rest to the front) and appended `written`; 0, −1 COMPLETE, or an error |
-| `<f>_next` | `(a, i, n, n_size, out, cap) -> i32` | reads I at `i`: n ≥ 1 results written to `out` (8 bytes each, start and end; 12 for a set, id first), 0 NEED INPUT with the keep count (u32) in `out`, `0x40000000` DONE, `0x40000001` WANT NOTES with the size wanted (u32) in `out`, < 0 an error |
+| `<f>_next` | `(a, i, n, n_size, out, cap) -> i32` | reads I at `i`: n ≥ 1 results written to `out` (8 bytes each, start and end; 12 for a set, id first; for `groups_func` 8 per group, group 0 first, each u32 start then end, `0xFFFFFFFF` for both of a group that took no part), 0 NEED INPUT with the keep count (u32) in `out`, `0x40000000` DONE, `0x40000001` WANT NOTES with the size wanted (u32) in `out`, < 0 an error |
 | `<f>_finish` | `(a) -> i32` | the end of the input |
 | `<f>_rebase` | `(a, y) -> i32` | the next byte pushed is position y |
 
@@ -326,9 +326,14 @@ NOTES it allocates (or grows, keeping the old records at their offsets) a notes
 buffer N of the size asked, any contents — the module clears what it uses — and
 calls `_next` again with it; N is never freed while the stream lives. Errors:
 −12 stream finished, −13 below floor, −14 position overflow, −15
-unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal);
+unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
+−18 pending-starts cap (fatal; an overlapping set's `find` only, whose notes
+hold its pending match starts, 16 bytes each);
 a find stream answers −2 from no call of its own — out of memory is the
-caller's, when it cannot grow I or N. `internal/streamstub` is the harnesses'
+caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
+2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a
+position: the position-overflow error comes first, from the push that would
+pass it and from `_rebase(a, 0xFFFFFFFF)`. `internal/streamstub` is the harnesses'
 copy of exactly what a stub does.
 
 ## Component Model exports
