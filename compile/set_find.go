@@ -1614,13 +1614,81 @@ func (c *setFindCtx) emitRecordProbe(b []byte, bi int) []byte {
 		// check's job, which keeps this emitter free of each frontend's
 		// br-depth bookkeeping.
 		b = append(b, 0x20, c.lTmp, 0x04, 0x40)
-		b = emitSetAnyID(b, c.cs.patternIDs[bi], c.lTmp, c.lOutBase, -1)
+		if c.cs.bucketHasTrigger(bi) {
+			b = c.emitSetAnyIDTrig(b, c.cs.patternIDs[bi])
+		} else {
+			b = emitSetAnyID(b, c.cs.patternIDs[bi], c.lTmp, c.lOutBase, -1)
+		}
 		b = append(b, 0x0B)
 		return b
 	default: // capScanAll
 		return emitSetAllBits(b, c.cs.patternIDs[bi], c.lTmp, c.wideBitmap,
 			c.pOutPtr, c.lTotal, c.lAcc)
 	}
+}
+
+// emitSetAnyIDTrig is emitSetAnyID over a bucket holding a TRIGGER
+// (set_split.go "Triggers"). A trigger's bit is not an answer: at its first
+// hit with no id recorded yet, the member's own search runs once from the
+// call's `from` (its trigHit function) — a match answers the member's id, a
+// miss marks it run, and an error is the call's answer. Where the kept walk
+// does not serve the triggers (trigScan) the bit is passed over. The kept
+// members' bits are read first, so a trigger's search runs only where no kept
+// member answers.
+func (c *setFindCtx) emitSetAnyIDTrig(b []byte, ids []int) []byte {
+	for k, gid := range ids {
+		if k >= bucketMaskBits {
+			break
+		}
+		if !c.cs.isTrigger(gid) {
+			b = append(b, 0x20, c.lTmp, 0x41)
+			b = utils.AppendSLEB128(b, int32(uint32(1)<<uint(k)))
+			b = append(b, 0x71, 0x04, 0x40, 0x41)
+			b = utils.AppendSLEB128(b, int32(gid)) //nolint:gosec // a pattern id
+			b = append(b, 0x21, c.lOutBase, 0x0B)
+		}
+	}
+	for k, gid := range ids {
+		if k >= bucketMaskBits {
+			break
+		}
+		fn, ok := c.cs.trigHitIdx[gid]
+		if !c.cs.isTrigger(gid) || !ok {
+			continue
+		}
+		done := c.cs.trigDone[gid]
+		b = append(b, 0x20, c.lTmp, 0x41)
+		b = utils.AppendSLEB128(b, int32(k))                    //nolint:gosec // a bit index
+		b = append(b, 0x76, 0x41, 0x01, 0x71)                   // (bits >> k) & 1
+		b = append(b, 0x20, c.lOutBase, 0x41, 0x7F, 0x46, 0x71) // && no id yet
+		b = append(b, 0x23)
+		b = utils.AppendULEB128(b, done)
+		b = append(b, 0x45, 0x71, 0x04, 0x40) // && not run: if
+		b = append(b, 0x20, c.pInPtr, 0x20, c.pInLen, 0x20, c.pFrom, 0x10)
+		b = utils.AppendULEB128(b, uint32(fn))                                                      //nolint:gosec // a function index
+		b = append(b, 0x22, c.lOutBase, 0x41, 0x00, 0x48, 0x04, 0x40, 0x20, c.lOutBase, 0x0F, 0x0B) // error: the answer
+		b = append(b, 0x20, c.lOutBase, 0x04, 0x40, 0x41)
+		b = utils.AppendSLEB128(b, int32(gid)) //nolint:gosec // a pattern id
+		b = append(b, 0x21, c.lOutBase, 0x05)
+		b = append(b, 0x41, 0x01, 0x24)
+		b = utils.AppendULEB128(b, done)
+		b = append(b, 0x41, 0x7F, 0x21, c.lOutBase, 0x0B)
+		b = append(b, 0x0B)
+	}
+	return b
+}
+
+// bucketHasTrigger reports whether bucket bi serves a trigger's pseudo-member.
+func (cs *compiledSet) bucketHasTrigger(bi int) bool {
+	if len(cs.triggerIDs) == 0 || bi >= len(cs.patternIDs) {
+		return false
+	}
+	for _, id := range cs.patternIDs[bi] {
+		if cs.isTrigger(id) {
+			return true
+		}
+	}
+	return false
 }
 
 // emitRecordSparseProbe folds a SPARSE bucket's probe result into the mode's

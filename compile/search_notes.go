@@ -616,7 +616,7 @@ func emitFailAndSwitch(b []byte, nc *notesCtx, posLocal, startLocal byte, sw []s
 		return emitFindSwitchCheck(b, posLocal, startLocal, sw)
 	}
 	b = append(b, 0x20, nPos, 0x20, nStart, 0x6B)
-	b = i32c(b, switchShortWalk)
+	b = i32c(b, switchFloor(sw[0].chargeAll))
 	b = append(b, 0x4B, 0x04, 0x40) // gt_u; if
 	b = nc.emitFailHookBody(b)
 	w := sw[0].walkedLocal

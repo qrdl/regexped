@@ -162,7 +162,7 @@ func overlapReach(d *streamAuto) (longest int, unbounded bool) {
 }
 
 // ovEntry is d's table entry for state s, class cl.
-func ovEntry(d *streamAuto, s, cl int, row int) uint32 {
+func ovEntry(d *streamAuto, s, cl int) uint32 {
 	i := s*d.nclass() + cl
 	to := int(d.trans[i])
 	v := uint32(0)
@@ -177,14 +177,13 @@ func ovEntry(d *streamAuto, s, cl int, row int) uint32 {
 	default:
 		v |= uint32(to) //nolint:gosec // under 2^16
 	}
-	_ = row
 	return v
 }
 
 // ovStarts reports whether a start of d in state ctx does anything on byte
 // c: records, or lives on.
 func ovStarts(d *streamAuto, ctx int, c int) bool {
-	e := ovEntry(d, ctx, int(d.classOf[c]), 0)
+	e := ovEntry(d, ctx, int(d.classOf[c]))
 	return e&ovREC != 0 || e&ovDEAD == 0
 }
 
@@ -220,7 +219,7 @@ func buildOverlapEmit(autos []*streamAuto, ids []uint32, labels []string, owner 
 		for m, d := range autos {
 			any, all := false, true
 			for c := 0x80; c < 0xC0; c++ {
-				e := ovEntry(d, int(skOther), int(d.classOf[c]), 0)
+				e := ovEntry(d, int(skOther), int(d.classOf[c]))
 				if ovStarts(d, int(skOther), c) {
 					any = true
 				}
@@ -321,7 +320,7 @@ func buildOverlapEmit(autos []*streamAuto, ids []uint32, labels []string, owner 
 		mts[m].trans = at()
 		for s := range ns {
 			for cl := range nc {
-				data = binary.LittleEndian.AppendUint32(data, ovEntry(d, s, cl, 0))
+				data = binary.LittleEndian.AppendUint32(data, ovEntry(d, s, cl))
 			}
 		}
 		mts[m].eof = at()
@@ -412,7 +411,7 @@ func buildOverlapEmit(autos []*streamAuto, ids []uint32, labels []string, owner 
 				if !ovStarts(d, ctx, c) {
 					continue
 				}
-				e1 := ovEntry(d, ctx, int(d.classOf[c]), 0)
+				e1 := ovEntry(d, ctx, int(d.classOf[c]))
 				if e1&(ovREC|ovFIN) != 0 {
 					sig = append(sig, startSig{m: m, forced: true})
 				} else {
@@ -423,7 +422,7 @@ func buildOverlapEmit(autos []*streamAuto, ids []uint32, labels []string, owner 
 			for c2 := range 256 {
 				for _, g := range sig {
 					d := autos[g.m]
-					if g.forced || ovEntry(d, g.s1, int(d.classOf[c2]), 0) != ovDEAD {
+					if g.forced || ovEntry(d, g.s1, int(d.classOf[c2])) != ovDEAD {
 						cols[c2] = append(cols[c2], uint32(g.m)) //nolint:gosec // a member index
 					}
 				}

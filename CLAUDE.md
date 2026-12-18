@@ -191,7 +191,10 @@ regexped/
 │   │                          #   a failed walk of <= 32 bytes is not charged at all, which
 │   │                          #   took bt-find-prefix from +14.5% to +5.4% fuel; ONE such
 │   │                          #   test serves the counter and the notes' waste charge,
-│   │                          #   emitFailAndSwitch: −4.9%) and
+│   │                          #   emitFailAndSwitch: −4.9%; a LEADING REPEAT CROSSING
+│   │                          #   SPACES charges every failed walk, switchChargesEveryWalk:
+│   │                          #   `[^\n]*ERROR` over 30 B lines 498 → 1.58 fuel/byte, JSON
+│   │                          #   `[^"]*"` unchanged, 3 B lines 79 → 118) and
 │   │                          #   handing over through a -3 sentinel the dispatcher consumes.
 │   │                          #   A HINT never keeps today's find unswitched: a hinted body
 │   │                          #   takes the counter too, and a prefer-no-match body's
@@ -755,6 +758,20 @@ regexped/
 │   │                          #   is finished on the path that began it), zeroing the gate array once
 │   │                          #   (header ready = -2) when it switches mid-drive. A set
 │   │                          #   whose members are all provably linear compiles as before.
+│   │                          #   TRIGGERS: a split member whose every match begins with
+│   │                          #   an ASCII literal of 2+ bytes (mandLit at offset 0), beside a
+│   │                          #   kept literal member, keeps that literal in the buckets as a
+│   │                          #   pseudo-member under its id (triggerPseudos; none overlapping,
+│   │                          #   none where a trial packing puts it in a fallback/sparse bucket,
+│   │                          #   brings a sparse counter or a scalar frontend — triggersFit).
+│   │                          #   `find`: the kept answer's trigger tuple is taken out and is
+│   │                          #   the member's lower bound; the first kept call is transactional
+│   │                          #   and asked again with the trigger gates dead when it overflows.
+│   │                          #   scan_any: the kept walk calls a hidden trigHit at the first hit
+│   │                          #   (emitSetAnyIDTrig); scan_all: the bit runs the member. Unions
+│   │                          #   are built without them (trigScan). Secrets set, 100 KB, no
+│   │                          #   secret −13.8% fuel; scan_any, early JWT −99.3%; `eyJ ` repeated
+│   │                          #   +35% / +51% (scan pair)
 │   │                          #   A split member with notes keeps its OWN search block,
 │   │                          #   named by the scratch descriptor's SECOND form (magic RXFB,
 │   │                          #   fifth field blocks_ptr; abi.FindScratchMagicBlocks) —
@@ -2115,7 +2132,7 @@ drive: fuel at doubling input sizes, whose ratio is ×2 when the drive is linear
 when it is quadratic. Fuel is exact, so the verdict does not depend on machine load.
 
 `make adversary` runs the table twice, in byte mode and in Unicode mode
-(`adversary-unicode`, every compile `-unicode`: 94 rows, 0 failed; the 11 `stream/` rows drive streams).
+(`adversary-unicode`, every compile `-unicode`: 99 rows, 0 failed; the 16 stream rows — 14 `stream/`, 2 `report/stream` — drive streams).
 `rows.go` is the table: rows expected LINEAR fail the run when the last ratio exceeds
 2.5, or when a ratio RISES past 2.1 (a quadratic share climbs; fixed costs only fade),
 and a row marked `Arms` fails when its drive never armed or tripped at the largest size;

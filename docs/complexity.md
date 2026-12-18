@@ -90,6 +90,11 @@ ordinary find costs 1-8 on text it can skip, so the compiler picks per pattern:
   the call hands over to the start-anywhere find. A failed walk of 32 bytes or
   fewer is not charged, and the counter is checked before a walk is added, so
   one long failed walk does not trip it. Ordinary text never trips it: 0-6%.
+  A pattern opening with a repeat of a class holding the space byte
+  (`[^\n]*ERROR`) charges every failed walk, however short: its walks end at
+  the next line, so over short lines none passed 32 bytes and the switch never
+  handed over (30-byte lines without ERROR: 498 instructions per byte, now
+  1.6).
   A literal-anchored find on a ONE-byte literal is the exception: it always
   takes the switch, and charges EVERY failed candidate its walk plus 40, since
   what it guards against is many short failed candidates of a common byte.
@@ -204,7 +209,11 @@ so neither is searched again before the drive reaches it. A split member that
 keeps notes or a Backtracking budget gets its own search block. Measured at
 64 KB on single-shape and mixed sets: on ordinary text a split member's `find`
 ranges from 17× faster to 14× slower than the bucket's; on the runs that were
-quadratic it is 19,000-66,000× faster.
+quadratic it is 19,000-66,000× faster. A **triggered** member (one whose
+matches all begin with a literal the buckets look for) is searched only from
+its literal's next occurrence: a bucket answer of that literal alone makes the
+merge call the buckets again past it, so each such call reads input the last
+one did not.
 
 **The scan pair.** `scan_any` / `scan_all` over a literal frontend carry a
 work counter over the probes' walks that hands the call to a start-anywhere

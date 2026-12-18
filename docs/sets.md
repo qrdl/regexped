@@ -750,6 +750,22 @@ member when one can be built (one pass, however many members were split),
 otherwise the buckets' answer plus one search per split member.
 `match_any` and `match_all` are anchored and never change.
 
+A split member whose every match begins with an ASCII literal of two bytes or
+more (`eyJ` of a JWT pattern) is **triggered**, when another member of the set
+keeps a literal of its own: the literal stays in the buckets beside the kept
+members' literals, and the member's own search runs only from where the
+buckets find it. A gated `find` (and its batch entry) takes the literal's
+position as the member's lower bound and, where the literal does not occur,
+does not run the member at all; `scan_any` runs the member's search once, at
+the literal's first occurrence; `scan_all` runs it only when the literal
+occurs. The literal is never an answer. On a ten-member secrets set over
+100 KB of text with no secret this is 13.8% less work for every capability,
+and `scan_any` with a JWT near the start reads 0.7% of what it read before;
+input dense in the literal without a match costs more — `eyJ ` repeated,
++35% for `find` and +51% for the scan pair, one more bucket call per
+occurrence. The full report lists such members under `trigger_members`.
+An overlapping `find` takes no trigger.
+
 The merge keeps `find`'s contract exactly — the matches at the smallest start
 at or after `from`, all of them, with the transactional overflow rule — and it
 stays linear over a drive: it keeps, in the caller's gate array, a lower bound

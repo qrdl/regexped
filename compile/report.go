@@ -1708,6 +1708,9 @@ func writeSetFull(w io.Writer, s ReportSet) {
 	if len(d.SplitMembers) > 0 {
 		fmt.Fprintf(w, "  split out (not provably linear; own linear search): %s\n", memberSearches(d.SplitMembers, d.SplitBacktracking, d.SplitSuffix))
 	}
+	if len(d.TriggerMembers) > 0 {
+		fmt.Fprintf(w, "  triggered (own search only where its literal prefix is): %s\n", idList(d.TriggerMembers))
+	}
 	if u := d.ScanUnion; u != nil {
 		switch {
 		case u.Direct:
@@ -1865,4 +1868,13 @@ func (r *Reporter) noteSet(sc config.SetConfig, cs *compiledSet, members int) {
 	}
 	visit(cs)
 	r.setMem[sc.Name] = sm
+}
+
+// idList is "#3, #5".
+func idList(ids []int) string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = fmt.Sprintf("#%d", id)
+	}
+	return strings.Join(out, ", ")
 }

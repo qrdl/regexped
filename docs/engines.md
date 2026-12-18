@@ -398,7 +398,7 @@ a replacement. The compiler picks per pattern, at compile time:
 | provably linear: a failed attempt walks a bounded number of bytes (no reachable cycle on which it keeps going without accepting and from which it can still end that way — an accept an assertion conditions counts only where its condition can hold); or, without an assertion, both find-body shape detectors apply, or for a literal-anchored find neither the part before the literal nor the part after it can contain it | the ordinary find, unchanged |
 | anchored at 0 | the ordinary find |
 | starts with an unbounded repeat of a class common in prose, without the space byte and with no literal to scan for (`\w+@\w+`, `[a-z]+[0-9]{3}`) | the start-anywhere find alone — the ordinary one costs 100+ per byte on such patterns even on ordinary text. `prefer-match` picks the switch, which keeps the ordinary find. In Unicode mode a class common only for its characters above 0x7F (see the literal-anchored find above) qualifies when it starts on at most eight bytes (`[α-ω]+\d`: 154 → 35 fuel/byte over Greek, 4.6 → 2.4 over English); one starting on more (`\p{Han}`: nine) keeps the switch, because the forward pass can skip the text between its first bytes only when they are at most eight |
-| starts with such a repeat that includes the space byte (`[^,]*,`) | the switch (below); `prefer-no-match` picks the start-anywhere find alone |
+| starts with such a repeat that includes the space byte (`[^,]*,`) | the switch (below), counting every failed attempt; `prefer-no-match` picks the start-anywhere find alone |
 | anything else not provably linear, with or without a hint | the **switch** |
 
 **The switch** is the ordinary find plus a work counter, with the start-anywhere
@@ -411,7 +411,13 @@ before the current attempt's walk is added, so one long failed walk — which is
 linear — does not trip it; the second one does. A failed attempt that walked
 32 bytes or fewer is not counted at all: most failed attempts die within a byte
 or two, and uncounted work is at most 32 bytes per start position, which is
-linear. Ordinary text never trips it,
+linear. A pattern opening with a repeat of a class that holds the space byte
+(`[^\n]*ERROR`, `[^"]*"`) is the exception and counts every failed attempt:
+its failed walks end at the next line or field, so over short lines none
+passed 32 bytes and the counter never handed over — `[^\n]*ERROR` over 30-byte
+lines without ERROR cost 498 fuel/byte, and costs 1.6 (10-byte lines 195 →
+2.0; ERROR in one line of ten 405 → 12.7); match-dense text is unchanged
+(`[^"]*"` over JSON 36.9), 3-byte lines cost 79 → 118. Ordinary text never trips it,
 so it costs what the ordinary find costs plus 0-6%. The literal-anchored
 bodies also charge a FAILED backward walk: their backward walker records where
 it stopped. On a worst-case run the ordinary body walks the run about twice

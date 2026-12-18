@@ -321,8 +321,10 @@ For an overlapping set `unbounded_buffer` is the CAP on the notes that hold
 the pending starts. The notes are asked for as they are needed, up to it; past
 it the stream answers its own error, pending-starts-cap, and is dead. With
 `unbounded_buffer: 64KiB`, the set {`fo+[0-9]`, `b+`, `q?[a-z]@`} holds 4,093
-pending starts: a run of 4,094 `b`s, every one a start `b+` still matches
-from, ends the stream with that error. An input built to do so — a long run of bytes from which a member
+to 4,095 pending starts: a run of 4,096 `b`s, every one a start `b+` still
+matches from, ends the stream with that error, and a run of 4,094 does when
+it is pushed a byte at a time (on the last byte of a push the next byte is not
+known yet, so every member that can begin there is started). An input built to do so — a long run of bytes from which a member
 keeps matching — kills it at any setting; the setting decides how long such
 a run may be, and it costs memory only while starts are pending. Raise it to
 the longest run of one member's match you accept (16 bytes a byte, per such

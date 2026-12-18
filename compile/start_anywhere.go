@@ -3,6 +3,7 @@ package compile
 import (
 	"fmt"
 	"regexp/syntax"
+	"strings"
 	"unicode"
 
 	"github.com/qrdl/regexped/internal/utils"
@@ -373,9 +374,9 @@ func classifyFind(in findClassInput) (findStrategy, string) {
 	if set, ok := leadingRepeatBytes(in.parsed, in.pattern.unicode()); ok && commonForStartAnywhere(set, in.pattern.unicode()) {
 		if set[' '] {
 			if in.lm == LikelyNoMatch {
-				return findNewSearch, "leading repeat crosses words, prefer-no-match"
+				return findNewSearch, whyLeadingCrossesWords + ", prefer-no-match"
 			}
-			return findSwitch, "leading repeat crosses words"
+			return findSwitch, whyLeadingCrossesWords
 		}
 		if !in.literal {
 			// prefer-match keeps today's body, which is what the hint tuned,
@@ -1503,6 +1504,7 @@ const startAnywhereSwitchSentinel = -3
 type switchCounter struct {
 	walkedLocal byte
 	n           int32
+	chargeAll   bool // charge every failed walk: switchChargesEveryWalk
 }
 
 // startAnywhereSwitchSlack is the constant in the budget
@@ -1527,7 +1529,7 @@ func emitFindSwitchCheck(b []byte, posLocal, attemptStartLocal byte, sw []switch
 	// attempt_start is proved to have no match: resume one past it.
 	return emitFindSwitchCharge(b, sw[0].walkedLocal, func(b []byte) []byte {
 		return append(b, 0x20, posLocal, 0x20, attemptStartLocal, 0x6B) // pos - attempt_start
-	}, attemptStartLocal, sw[0].n, true)
+	}, attemptStartLocal, sw[0].n, sw[0].chargeAll, true)
 }
 
 // switchShortWalk is the longest failed walk the counter does not charge. A
@@ -1539,26 +1541,55 @@ func emitFindSwitchCheck(b []byte, posLocal, attemptStartLocal byte, sw []switch
 // walks can make a find quadratic, and those are all counted.
 const switchShortWalk = 32
 
+// whyLeadingCrossesWords is classifyFind's reason for a pattern opening with an
+// unbounded repeat of a class common in text that holds the space byte
+// (`[^\n]*ERROR`, `[^"]*"`).
+const whyLeadingCrossesWords = "leading repeat crosses words"
+
+// switchChargesEveryWalk reports whether a switch whose strategy was chosen
+// for why charges EVERY failed walk, not only those over switchShortWalk: one
+// classifyFind gave whyLeadingCrossesWords. Such a pattern's failed walks end
+// at the next line or field, so over lines of 32 bytes or less none was
+// charged and the switch never handed over: `[^\n]*ERROR` over 30-byte lines
+// with no ERROR cost 498 fuel per byte, charging every walk 1.58 (10-byte lines
+// 195 → 1.98, ERROR in 1 line of 10 405 → 12.7). Text whose walks succeed is
+// unchanged (`[^"]*"` over JSON 36.9, `[^\t]*\t` over TSV 17.4); 3-byte lines
+// cost 79 → 118, lines each holding ERROR 94 → 113. Handing such a pattern the
+// start-anywhere find instead cost 2-6× on match-dense text (JSON 36.9 → 63.5,
+// Unicode `[^\n]+\n` over prose 5.85 → 37.5).
+func switchChargesEveryWalk(why string) bool {
+	return strings.HasPrefix(why, whyLeadingCrossesWords)
+}
+
 // emitFindSwitchCharge charges one failed attempt's walk — pushed by walk,
 // which must be free of side effects, since it is emitted twice — to the i64
 // counter in w: the budget is checked against the EARLIER attempts (see
 // emitFindSwitchCheck), then the walk is added (emitAddWalk). A walk of at
-// most switchShortWalk bytes is not charged at all.
+// most switchShortWalk bytes is not charged at all, unless chargeAll
+// (switchChargesEveryWalk).
 //
 // Computing the walk ONCE into a scratch local was measured and rejected: it
 // moved ~3,400 fuel from bt-find-mand-lit (long failed walks, which it saves
 // two instructions each) onto bt-find-prefix (thousands of short ones, which it
 // costs one each) and left the total unchanged.
-func emitFindSwitchCharge(b []byte, w byte, walk func([]byte) []byte, attemptStartLocal byte, n int32, resumeNext bool) []byte {
+func emitFindSwitchCharge(b []byte, w byte, walk func([]byte) []byte, attemptStartLocal byte, n int32, chargeAll, resumeNext bool) []byte {
 	b = walk(b)
 	b = append(b, 0x41)
-	b = utils.AppendSLEB128(b, switchShortWalk)
+	b = utils.AppendSLEB128(b, switchFloor(chargeAll))
 	b = append(b, 0x4B, 0x04, 0x40) // i32.gt_u; if
 	b = emitFindSwitchBudget(b, w, attemptStartLocal, n, resumeNext)
 	b = emitAddWalk(b,
 		func(b []byte) []byte { return append(b, 0x20, w) },
 		func(b []byte) []byte { return append(b, 0x21, w) }, walk)
 	return append(b, 0x0B)
+}
+
+// switchFloor is the longest failed walk a switch counter does not charge.
+func switchFloor(chargeAll bool) int32 {
+	if chargeAll {
+		return 0
+	}
+	return switchShortWalk
 }
 
 // oneByteCandidateCharge is what a literal-anchored find on a ONE-byte literal

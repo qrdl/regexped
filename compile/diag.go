@@ -103,6 +103,9 @@ type SetDiag struct {
 	// merge their answers with the buckets'. Empty for a set whose members are
 	// all provably linear in its bodies.
 	SplitMembers []int `json:"split_members,omitempty"`
+	// TriggerMembers is the split members whose literal prefix stays in the
+	// buckets as a trigger: their search runs only from where it is.
+	TriggerMembers []int `json:"trigger_members,omitempty"`
 	// SplitBacktracking is the subset of SplitMembers whose search is the
 	// Backtracking find rather than the start-anywhere find: the members that
 	// find refuses (an empty-width assertion, an automaton over the limits),

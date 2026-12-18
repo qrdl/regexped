@@ -695,7 +695,10 @@ type compiledPattern struct {
 	saFwdBody     []byte
 	saRevBody     []byte
 	switchN       int32
-	backStampP1   int32
+	// switchChargeAll: the literal-anchored bodies' counter charges every
+	// failed walk (switchChargesEveryWalk).
+	switchChargeAll bool
+	backStampP1     int32
 	// saBT is what a switch hands over to when the start-anywhere find cannot
 	// be built for the pattern (an empty-width assertion, or an automaton over
 	// the limits): the Backtracking find, linear per call, laid out in
@@ -2984,6 +2987,7 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 					}
 					if sw.buildSwitchHandover(rp, utils.PageAlign(l.tableEnd), table, patMandLit, buildOpts, handoverNotesReq(notesAt, buildOpts)) {
 						l.switchN = switchNFor(buildOpts)
+						l.switchChargeAll = switchChargesEveryWalk(why)
 						if sw.saNotes != nil && l.notes != nil {
 							// One record per position holds both automata's rows.
 							l.notes.stride = sw.saNotes.stride
@@ -3049,6 +3053,7 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 					sw = &compiledPattern{}
 					if sw.buildSwitchHandover(rp, utils.PageAlign(p.tableEnd), table, patMandLit, buildOpts, handoverNotesReq(p.notes.bytesPerPos(), buildOpts)) {
 						p.switchN = switchNFor(buildOpts)
+						p.switchChargeAll = switchChargesEveryWalk(why)
 						if sw.saNotes != nil {
 							if p.notes == nil {
 								p.notes = &notesPlan{search: buildOpts.globals.SearchRef()}

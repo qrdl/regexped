@@ -4127,6 +4127,10 @@ var findStrategyShapes = []struct {
 		strings.Repeat("q", 40) + "\n" + strings.Repeat("r", 31) + "\n" + strings.Repeat("s", 33) + "ERROR",
 		"\n" + strings.Repeat("t", 47) + "ERROR\n",
 	}},
+	// A leading repeat crossing spaces over SHORT lines: every failed walk
+	// is under 32 bytes, so the switch charges every one
+	// (switchChargesEveryWalk) or it never hands over.
+	{`[^\n]*WARN`, "the fox\n", "a WARN", nil},
 	{`[^\n\r\t]*ERR`, "ab", "ERR", []string{
 		strings.Repeat("x", 20) + "\r" + strings.Repeat("y", 9) + "\t" + strings.Repeat("z", 18) + "ERR",
 		"\t\r\n" + strings.Repeat("w", 64) + "ERR\rERR",
@@ -4366,6 +4370,54 @@ func TestAnchorLiteralSavesFuel(t *testing.T) {
 			hinted, plain, 100*float64(hinted)/float64(plain))
 	}
 	t.Logf("fuel %d → %d (%.1f%%)", plain, hinted, 100*float64(hinted)/float64(plain))
+}
+
+// TestFindShortLinesHandOver is the leading-repeat switch's gain, kept:
+// `[^\n]*ERROR` over 30-byte lines without ERROR fails a walk per position,
+// each shorter than the counter's 32-byte floor. Charged only past the floor
+// the switch never handed over (498 fuel/byte); charging every walk it hands
+// over to the start-anywhere find (1.58). Neutral and under prefer-match, the
+// two modes that switch such a pattern. A drive over 64 KiB must stay under 10
+// fuel per byte.
+func TestFindShortLinesHandOver(t *testing.T) {
+	cfg := wasmtime.NewConfig()
+	cfg.SetConsumeFuel(true)
+	cfg.SetWasmSIMD(true)
+	engine := wasmtime.NewEngineWithConfig(cfg)
+	in := strings.Repeat("abcdefghijklmnopqrstuvwxyz012\n", 65536/30)
+	for _, lm := range []compile.LikelyMode{compile.LikelyNeutral, compile.LikelyMatch} {
+		w, _, err := compile.Compile([]config.PatternEntry{{Regexp: `[^\n]*ERROR`, FindFunc: "find"}}, pathsTableBase, true,
+			compile.CompileOptions{LikelyMode: lm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mod, err := wasmtime.NewModule(engine, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := wasmtime.NewStore(engine)
+		st.SetFuel(1 << 62)
+		inst, err := wasmtime.NewInstance(st, mod, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(inst.GetExport(st, "memory").Memory().UnsafeData(st)[pathsInputBase:], in)
+		v, err := inst.GetFunc(st, "find").Call(st, pathsInputBase, int32(len(in)), int32(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := v.(int64); r != -1 {
+			t.Fatalf("mode %v: find answered %#x, want no match", lm, r)
+		}
+		left, _ := st.GetFuel()
+		perByte := float64(uint64(1<<62)-left) / float64(len(in))
+		st.Close()
+		mod.Close()
+		if perByte > 10 {
+			t.Errorf("mode %v: %.2f fuel/byte over 30-byte lines, want at most 10 (the switch did not hand over)", lm, perByte)
+		}
+		t.Logf("mode %v: %.2f fuel/byte", lm, perByte)
+	}
 }
 
 // TestLitAnchorKeepsLeftmost: a literal-anchored find walks back from each

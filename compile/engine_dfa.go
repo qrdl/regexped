@@ -2753,6 +2753,9 @@ type dfaLayout struct {
 	// counter (start_anywhere.go). Set only under
 	// CompileOptions.StartAnywhereSwitchN.
 	switchN int32
+	// switchChargeAll: the counter charges every failed walk
+	// (switchChargesEveryWalk).
+	switchChargeAll bool
 
 	// startRule is the Unicode start rule the find body keeps (find_from.go).
 	startRule startRule
@@ -6387,35 +6390,6 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 	// matching the per-byte update the elided iterations would have done.
 	// lBitsScratch is preserved across emitDominantBulkSkip (it only
 	// clobbers lByteClass/lBulkChunk), so we re-read it for the update.
-	// Liveness guard on the bulk-skip.
-	//
-	// The liveness exit at the loop top is DEFEATED by the skip below it: on a
-	// corpus with no exception byte the skip runs to end of input inside the
-	// very iteration before the exit would have fired, and the loop re-enters
-	// at pos >= len. Since the skip's arm already knows its state D
-	// statically, future[D] is a compile-time constant and the guard is the
-	// same test the loop top does, minus the load.
-	//
-	// Branching to $done with lScanPos < len is exactly what the loop-top
-	// exit does one iteration later, and is safe for the same reason: the
-	// post-loop EOF check ORs eofBitmask[state] & validMask, and
-	// futureAccepts folds in every accept channel INCLUDING EOF, so a state
-	// whose future misses validMask entirely cannot accept at EOF either.
-	emitDominantLivenessGuard := func(b []byte, info dominantInfo, depth byte) []byte {
-		if p.futureOff == 0 || int(info.state) >= len(p.future) {
-			return b
-		}
-		// A bucket holds at most 32 patterns, so the low word is the whole
-		// mask — the same truncation the runtime check makes with i32.wrap_i64.
-		b = append(b, 0x20, paramValidMask)
-		b = append(b, 0x41)
-		b = utils.AppendSLEB128(b, int32(uint32(p.future[info.state])))
-		b = append(b, 0x71)        // i32.and
-		b = append(b, 0x45)        // i32.eqz
-		b = append(b, 0x0D, depth) // br_if $done
-		return b
-	}
-
 	if len(l.dominantStates) > 0 {
 		// tmp = midAcceptBytes[state]; if (tmp != 0) { ... }
 		b = append(b, 0x41)
@@ -6425,10 +6399,7 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 		b = appendTableLoad8u(b, tableMemIdx)
 		b = append(b, 0x22, lByteClass) // local.tee lByteClass (reused as tmp)
 		b = append(b, 0x04, 0x40)       // if (midAccept != 0)
-		b = emitMidDominantDispatch(b, lByteClass, l.dominantStates, func(b []byte, info dominantInfo, extraDepth int) []byte {
-			// Nesting here is block $done / loop $main / if midAccept!=0 /
-			// the dispatch, so $done is br depth 3 + extraDepth.
-			b = emitDominantLivenessGuard(b, info, byte(3+extraDepth))
+		b = emitMidDominantDispatch(b, lByteClass, l.dominantStates, func(b []byte, info dominantInfo, _ int) []byte {
 			b = emitDominantBulkSkip(b, info, false,
 				lScanPos, paramLen, 0x00, paramPtr,
 				lBulkChunk, lByteClass, lUTF8Err)
@@ -6466,8 +6437,6 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 			b = utils.AppendSLEB128(b, info.state)
 			b = append(b, 0x46)       // i32.eq
 			b = append(b, 0x04, 0x40) // if (state == K)
-			// block $done / loop $main / if state==K → $done is br depth 2.
-			b = emitDominantLivenessGuard(b, info, 2)
 			b = emitDominantBulkSkip(b, info, false,
 				lScanPos, paramLen, 0x00, paramPtr,
 				lBulkChunk, lByteClass, lUTF8Err)
@@ -6504,8 +6473,6 @@ func buildSetSuffixBody(p setSuffixParams) []byte {
 		b = utils.AppendSLEB128(b, int32(m.WASMState))
 		b = append(b, 0x46)       // i32.eq
 		b = append(b, 0x04, 0x40) // if (state == M)
-		// block $done / loop $main / if state==M → $done is br depth 2.
-		b = emitDominantLivenessGuard(b, info, 2)
 		// Re-entry gate (thrash risk, made concrete by measurement).
 		//
 		// Member states are ENTERED far more often than they hold a run: on the
@@ -6918,6 +6885,7 @@ func buildFindCodeEntryInner(l *dfaLayout, t *dfaTable, mandatoryLit *mandatoryL
 			skipSafeOnDead:        l.skipSafeOnDead,
 			eofSkipSafe:           l.eofSkipSafe,
 			switchN:               l.switchN,
+			switchChargeAll:       l.switchChargeAll,
 			startRule:             l.startRule,
 			utf8Text:              l.utf8Text,
 			lineStart:             isLineStartFind(t),
@@ -10327,7 +10295,7 @@ func buildLitAnchorFindBody(t *dfaTable, l *dfaLayout, p *compiledPattern, revFu
 		} else {
 			b = emitFindSwitchCharge(b, locWalked, func(b []byte) []byte {
 				return append(b, 0x20, locCandWalk)
-			}, locAttemptStart, p.switchN, false)
+			}, locAttemptStart, p.switchN, p.switchChargeAll, false)
 		}
 	}
 	b = append(b, 0x20, locAttemptStart)
@@ -10589,7 +10557,7 @@ func buildLitAnchorFindBody(t *dfaTable, l *dfaLayout, p *compiledPattern, revFu
 		} else {
 			b = emitFindSwitchCharge(b, locWalked, func(b []byte) []byte {
 				return append(b, 0x20, locCandWalk, 0x20, locPos, 0x20, locRevResult, 0x6B, 0x6A)
-			}, locAttemptStart, p.switchN, false)
+			}, locAttemptStart, p.switchN, p.switchChargeAll, false)
 		}
 	}
 	b = append(b, 0x20, locAttemptStart)
@@ -11162,7 +11130,7 @@ func buildAltLitAnchorFindBody(p *compiledPattern, branchFuncIdxs []altLitAnchor
 		// against the EARLIER candidates, then this one is charged.
 		b = emitFindSwitchCharge(b, locWalked, func(b []byte) []byte {
 			return append(b, 0x20, locCandWalk)
-		}, locAttemptStart, p.switchN, false)
+		}, locAttemptStart, p.switchN, p.switchChargeAll, false)
 		b = append(b, 0x41, 0x00, 0x21, locCandWalk)
 	}
 	b = append(b, 0x20, locAttemptStart)
@@ -11271,11 +11239,12 @@ type findBodyParams struct {
 	// switch can hand off to it the moment its probe budget runs out, instead
 	// of paying its own gate on every remaining attempt of the call. Set only
 	// on the HINTED body of a twinned pair; the twin itself never hands off.
-	hasTwin        bool
-	lnmAction5     bool
-	skipSafeOnDead bool
-	eofSkipSafe    bool
-	switchN        int32
+	hasTwin         bool
+	lnmAction5      bool
+	skipSafeOnDead  bool
+	eofSkipSafe     bool
+	switchN         int32
+	switchChargeAll bool
 	// startRule: the Unicode start rule the body keeps (find_from.go).
 	startRule startRule
 	// utf8Text: the literal prefix is UTF-8 text (dfaLayout.utf8Text).
@@ -11358,7 +11327,7 @@ func buildFindBody(p findBodyParams) ([]byte, findFromMode, int) {
 		if walkedLocal == 0 {
 			panic("compile: start-anywhere switch counter was never declared")
 		}
-		return []switchCounter{{walkedLocal: walkedLocal, n: p.switchN}}
+		return []switchCounter{{walkedLocal: walkedLocal, n: p.switchN, chargeAll: p.switchChargeAll}}
 	}
 	nc := p.notes
 	if nc != nil {
