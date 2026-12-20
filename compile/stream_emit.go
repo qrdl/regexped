@@ -284,6 +284,9 @@ type streamExport struct {
 	oneShot bool
 	// idSpace: a set's, for its `_all` answers.
 	idSpace int
+	// in: a component stream's input builtins under wasi: 0.3.0, nil
+	// otherwise (component_stream.go).
+	in *streamIn
 }
 
 // streamList is the pattern's streaming exports, in streamSlots' order.

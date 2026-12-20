@@ -33,6 +33,14 @@ import (
 //	    (16 bytes) 8-aligned after B; a groups stream's lowered results
 //	    after that (streamGroupsAreaBytes)
 //
+// Under `wasi: 0.3.0` (streamIn) the input is a `stream<u8>`: the
+// constructor takes its reading end (kept after the representation's last
+// field, inOff), and push takes (rep, len) — the stub has started writing the
+// chunk — and READS it where today's adapter copies the lowered block: a
+// `find` stream into I's free tail, a one-shot stream into a block of len
+// bytes on the per-call chain (freed by the post-return, as the lowered block
+// is). One copy, the host's. The dtor drops the reading end.
+//
 // A stream that could not get memory for its notes is DEAD (E11 (b)): every
 // later call answers out-of-memory. A push that cannot grow I answers
 // out-of-memory with nothing taken, and may be tried again (D10 (b)). I and N
@@ -61,6 +69,59 @@ const (
 	streamCodeLast      = abi.StreamPendingStartsCap
 	streamFindStepAreaB = 16
 )
+
+// streamIn is a wasi 0.3.0 stream resource's input builtins, by import index:
+// read is the async-lowered stream.read (handle, ptr, n) → result, cancel
+// the stream.cancel-read (handle) → result, drop the stream.drop-readable
+// (handle) → (). A result is BLOCKED (−1), or the count << 4 | the status.
+type streamIn struct{ read, cancel, drop uint32 }
+
+// streamInImports is the imports one such resource adds.
+const streamInImports = 3
+
+// streamInputImports counts the wasi 0.3.0 stream builtins resources import.
+func streamInputImports(resources []patternResource) int {
+	n := 0
+	for _, r := range resources {
+		if r.stream != nil && r.res.InputStream {
+			n += streamInImports
+		}
+	}
+	return n
+}
+
+// appendStreamInputImports appends them, in resource order — the order
+// componentAdapters numbers them in — with their types: read (i32, i32, i32)
+// → i32, cancel (i32) → i32, drop (i32) → ().
+func appendStreamInputImports(sec []byte, resources []patternResource, readType, cancelType, dropType int) []byte {
+	for _, r := range resources {
+		if r.stream == nil || !r.res.InputStream {
+			continue
+		}
+		for _, imp := range []struct {
+			name string
+			typ  int
+		}{{r.res.StreamRead, readType}, {r.res.StreamCancelRead, cancelType}, {r.res.StreamDropReadable, dropType}} {
+			sec = appendString(sec, r.res.ResourceImport)
+			sec = appendString(sec, imp.name)
+			sec = append(sec, 0x00)                         // kind: function
+			sec = utils.AppendULEB128(sec, uint32(imp.typ)) //nolint:gosec // a type index
+		}
+	}
+	return sec
+}
+
+// inOff is where a wasi 0.3.0 stream keeps its input's reading end: after
+// everything else in the representation, so the 0.2 layout does not move.
+func (e *streamExport) inOff() int32 { return (e.repBytes() + 3) &^ 3 }
+
+// allocBytes is the representation's size.
+func (e *streamExport) allocBytes() int32 {
+	if e.in != nil {
+		return e.inOff() + 4
+	}
+	return e.repBytes()
+}
 
 func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // bounded by checkStreamLayout
 func (e *streamExport) repBytes() int32 {
@@ -149,6 +210,20 @@ const (
 	satI32x2                          // (i32, i32) → i32
 	satVoid                           // (i32) → ()
 )
+
+// streamType is the adapter's core type: under wasi 0.3.0 the constructor
+// takes the stream handle, (i32) → i32, and push (rep, len) → retptr.
+func (a componentAdapter) streamType() streamAdapterType {
+	if a.stream != nil && a.stream.in != nil {
+		switch a.kind {
+		case adapterStreamCtor:
+			return satI32
+		case adapterStreamPush:
+			return satI32x2
+		}
+	}
+	return a.kind.streamType()
+}
 
 func (k adapterKind) streamType() streamAdapterType {
 	switch k {
@@ -302,18 +377,28 @@ func (c *streamComp) freeAt(w *wbuf, off int32, tmp uint32) {
 	w.b = emitReleaseHeld(w.b, func(b []byte) []byte { return lget(b, 0) }, off, int(c.free), tmp)
 }
 
-// ctor: () → handle.
+// ctor: () → handle; under wasi 0.3.0 (data) → handle, data the input's
+// reading end, kept at inOff.
 func (c *streamComp) ctor(resNew uint32) []byte {
-	w := newWbuf(0)
+	nParams := uint32(0)
+	if c.e.in != nil {
+		nParams = 1
+	}
+	w := newWbuf(nParams)
 	var lRep, lChain uint32
 	w.i32s(&lRep, &lChain)
 	w.b = lset(gget(w.b, c.chain), lChain)
-	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.repBytes())
+	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.allocBytes())
 	w.tee(lRep)
 	w.i32(0)
 	w.i32(srBytes)
 	w.op(0xFC, 0x0B, 0x00) // memory.fill: the header
 	w.b = gset(lget(w.b, lChain), c.chain)
+	if c.e.in != nil {
+		w.get(lRep)
+		w.get(0)
+		w.b = st32(w.b, c.e.inOff())
+	}
 	w.get(lRep)
 	w.i32(srA)
 	w.op(0x6A)
@@ -327,15 +412,49 @@ func (c *streamComp) ctor(resNew uint32) []byte {
 	return w.endBody()
 }
 
-// dtor: (rep) → ().
+// dtor: (rep) → (); under wasi 0.3.0 it drops the input's reading end.
 func (c *streamComp) dtor() []byte {
 	w := newWbuf(1)
 	lt := w.i32L()
+	if c.e.in != nil {
+		w.get(0)
+		w.b = ld32(w.b, c.e.inOff())
+		w.call(c.e.in.drop)
+	}
 	c.freeAt(w, srN, lt)
 	c.freeAt(w, srI, lt)
 	w.get(0)
 	w.call(c.free)
 	return w.endBody()
+}
+
+// readInput reads at most the n (local) bytes of the chunk the stub is
+// writing to the input stream into the address in local dst, and leaves the
+// count read in local n: an async-lowered read the waiting write meets at
+// once, or — BLOCKED, nothing written — cancelled, answering what it got. No
+// read for n = 0: a zero-length read is a readiness probe that would wait.
+func (c *streamComp) readInput(w *wbuf, dst, n uint32) {
+	w.get(n)
+	w.ifThen()
+	w.get(0)
+	w.b = ld32(w.b, c.e.inOff())
+	w.get(dst)
+	w.get(n)
+	w.call(c.e.in.read)
+	w.tee(n)
+	w.i32(-1)
+	w.op(0x46) // eq: BLOCKED
+	w.ifThen()
+	w.get(0)
+	w.b = ld32(w.b, c.e.inOff())
+	w.call(c.e.in.cancel)
+	w.set(n)
+	w.end()
+	w.get(n)
+	w.i32(4)
+	w.op(0x76) // shr_u: the count
+	w.set(n)
+	w.end()
 }
 
 // voidResult: a call answering 0 or a module code, lifted to
@@ -391,12 +510,34 @@ func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 // A match_prefix match_func: result<prefix-push, error-code> (@4 the
 // variant's discriminant — need-input 0, matched 1, complete 2 — @8 the keep
 // count or the end).
+//
+// Under wasi 0.3.0 it is (rep, len): the chunk is read from the input stream
+// into a block of len bytes on the per-call chain, which the post-return
+// frees as it frees the lowered block (D11).
 func (c *streamComp) oneShotPush() []byte {
 	e := c.e
-	w := newWbuf(3)
+	nParams, pPtr, pLen := uint32(3), uint32(1), uint32(2)
+	if e.in != nil {
+		nParams = 2
+	}
+	w := newWbuf(nParams)
 	var lArea, lSt, lN, lT, lList, lw, lId uint32
 	w.i32s(&lArea, &lSt, &lN, &lT, &lList, &lw, &lId)
 	l64, lv := w.i64L(), w.i64L()
+	if e.in != nil {
+		var lBuf, lGot uint32
+		w.i32s(&lBuf, &lGot)
+		pPtr, pLen = lBuf, lGot
+		w.get(1)
+		w.set(lGot)
+		w.i32(0)
+		w.set(lBuf)
+		w.get(lGot)
+		w.ifThen()
+		w.b = lset(callReallocDyn(w.b, int(c.realloc), 1, byte(lGot)), lBuf) //nolint:gosec // < 128
+		w.end()
+		c.readInput(w, lBuf, lGot)
+	}
 	small := (e.size.Answer == StreamAnswerPattern && !e.size.Prefix) || e.field == "match_any"
 	off := uint32(4)
 	if small {
@@ -406,8 +547,8 @@ func (c *streamComp) oneShotPush() []byte {
 		c.area(w, 4, 16, lArea)
 	}
 	c.a(w)
-	w.get(1)
-	w.get(2)
+	w.get(pPtr)
+	w.get(pLen)
 	w.get(0)
 	w.i32(e.bOff())
 	w.op(0x6A)
@@ -527,9 +668,16 @@ func (c *streamComp) oneShotFinish() []byte {
 
 // findPush: (rep, ptr, len) → retptr, result<push-result, error-code>:
 // @0 the discriminant, @4 push-result's (taken 0, complete 1), @8 the count.
+//
+// Under wasi 0.3.0 it is (rep, len), and the chunk is READ from the input
+// stream where the lowered block is copied: into I, after what stays.
 func (c *streamComp) findPush() []byte {
-	const pRep, pPtr, pLen = 0, 1, 2
-	w := newWbuf(3)
+	const pRep = 0
+	nParams, pPtr, pLen := uint32(3), uint32(1), uint32(2)
+	if c.e.in != nil {
+		nParams, pLen = 2, 1
+	}
+	w := newWbuf(nParams)
 	var lArea, lD, lKeep, lTake, lNeed, lNew, lDrop, lR, lCap, lChain, lT uint32
 	w.i32s(&lArea, &lD, &lKeep, &lTake, &lNeed, &lNew, &lDrop, &lR, &lCap, &lChain, &lT)
 	lSz64, lNeed64 := w.i64L(), w.i64L()
@@ -650,9 +798,14 @@ func (c *streamComp) findPush() []byte {
 	w.op(0x6A)
 	w.get(lDrop)
 	w.op(0x6B)
-	w.get(pPtr)
-	w.get(lTake)
-	w.op(0xFC, 0x0A, 0x00, 0x00)
+	if c.e.in != nil {
+		w.set(lNew)
+		c.readInput(w, lNew, lTake)
+	} else {
+		w.get(pPtr)
+		w.get(lTake)
+		w.op(0xFC, 0x0A, 0x00, 0x00)
+	}
 	c.a(w)
 	w.get(lDrop)
 	w.get(lTake)

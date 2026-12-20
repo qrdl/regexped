@@ -41,6 +41,15 @@ The merge step is the SAME command the module format uses. It dispatches on
 have to remember which tool your config implies. `wac` is found through
 `wac_path:` in the config, else in `$PATH`.
 
+Under `wasi: 0.3.0` the API is still the same; build for `wasm32-wasip3`
+(Rust 1.100 and later) and run the result under
+`wasmtime run -S p3 -W component-model-async`. A stream's `push` then writes
+your chunk to the stream's `stream<u8>` from your slice, with no copy of its
+own, and the component reads it straight into its buffer — one copy, where `0.2`
+makes two for a find stream. The stub needs `wit-bindgen` with its default features (they
+include `async`). See
+[component.md](component.md#wasi-030-the-input-through-a-streamu8).
+
 Sets work too, with the same public API: `match_any`/`scan_any` return
 `Result<Option<i32>>`, the `_all` pair returns `Result<impl Iterator<Item = i32>>`,
 and `find` returns the same `<Func>Iter` of `Result<SetMatch>`. Underneath, the
@@ -340,7 +349,8 @@ fine. The stream errors are variants of `Error`: `OutOfMemory`,
 `StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
 `RebaseNotNow`, `AttemptTooOld`, and — only in a config with an overlapping
 streaming set — `PendingStartsCap`. A synchronous loop is
-[stream-errors](../examples/wasmtime/rust/stream-errors); an async one, with
+[stream-errors](../examples/wasmtime/rust/stream-errors) (a `wasi: 0.3.0`
+component); an async one, with
 `futures`, [secrets-stream](../examples/node/secrets-stream).
 
 ## Notes

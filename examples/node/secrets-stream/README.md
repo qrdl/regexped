@@ -47,7 +47,8 @@ The Makefile installs nothing. Install these first:
   matches before the next read; while the channel is empty the matcher
   waits. The stub's API is the one the synchronous
   [stream-errors](../../wasmtime/rust/stream-errors) example uses — the same
-  generated types in a module build and in a component build.
+  generated types in a module build and in a component build, under
+  `wasi: 0.2` or `0.3.0`.
 - **Flow control.** `max_input_buffer: 64KiB` in the config: a push takes
   only what fits, and the matcher pushes the rest of the chunk at the next
   `NeedInput`. In a component every push copies its chunk into the

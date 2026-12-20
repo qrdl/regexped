@@ -1277,93 +1277,6 @@ console.log(got.join(' '));
 		})
 	})
 
-	// The component stubs: the same drivers over the stream resources.
-	compSetup := func(t *testing.T, stub string, files map[string]string) string {
-		t.Helper()
-		for _, tool := range []string{"wasm-tools", "wac"} {
-			if _, err := exec.LookPath(tool); err != nil {
-				t.Skipf("%s not on PATH", tool)
-			}
-		}
-		dir := t.TempDir()
-		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
-			"wasm_format: component\noutput: composed.wasm\nstub_file: "+stub+"\n", 1)
-		for name, body := range files {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
-		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
-		return dir
-	}
-	t.Run("rust component", func(t *testing.T) {
-		if _, err := exec.LookPath("cargo"); err != nil {
-			t.Skip("cargo not on PATH")
-		}
-		dir := compSetup(t, "stubs.rs", map[string]string{
-			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
-			"main.rs":    streamStubRustDriver()})
-		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip2")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "target may not be installed") || strings.Contains(string(out), "offline") {
-				t.Skipf("cannot build for wasm32-wasip2 offline:\n%s", out)
-			}
-			t.Fatalf("cargo build: %v\n%s", err, out)
-		}
-		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip2/release/drive.wasm", "rx.wasm")
-		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "composed.wasm")).CombinedOutput()
-		if err != nil {
-			t.Fatalf("wasmtime: %v\n%s", err, out)
-		}
-		compare(t, parseLines(t, out))
-	})
-	t.Run("c component", func(t *testing.T) {
-		clang := wasiClang(t)
-		if clang == "" {
-			t.Skip("no clang that targets wasm32-wasi")
-		}
-		dir := compSetup(t, "stubs.h", map[string]string{"guest.c": streamStubCDriver(false)})
-		cw, err := os.ReadFile(filepath.Join(dir, "wit", "consumer.wit"))
-		if err != nil {
-			t.Fatalf("generate wrote no consumer world: %v", err)
-		}
-		end := strings.LastIndex(string(cw), "}")
-		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" + string(cw[end:])
-		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		m := regexp.MustCompile(`world (\S+) \{`).FindStringSubmatch(world)
-		if m == nil {
-			t.Fatalf("no world in the consumer WIT:\n%s", world)
-		}
-		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
-			"-DRX_SET_CACHE=0", "-o", "core.wasm", "guest.c", "stubs.c")
-		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
-		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
-		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
-		cmd := exec.Command("wasmtime", "run", "--invoke", "far()", "composed.wasm")
-		cmd.Dir = dir
-		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "1" {
-			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
-		}
-		compare(t, func(k int) uint32 {
-			cmd := exec.Command("wasmtime", "run", "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")
-			cmd.Dir = dir
-			out, err := cmd.Output()
-			if err != nil {
-				t.Fatalf("wasmtime --invoke line(%d): %v\n%s", k, err, out)
-			}
-			v, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
-			if err != nil {
-				t.Fatalf("line %d printed %q", k, out)
-			}
-			return uint32(v)
-		})
-	})
-
 	// The push's copies three ways: libc's memcpy / memmove (alloc), and with
 	// no libc memory.copy (bulk memory) or the stub's byte loop.
 	for _, v := range []struct{ alloc, bulk bool }{{true, false}, {false, false}, {false, true}} {
@@ -1423,6 +1336,108 @@ console.log(got.join(' '));
 			})
 		})
 	}
+
+	// The component stubs: the same drivers over the stream resources, under
+	// wasi 0.2 and 0.3.0 (the input through stream<u8>: a Rust guest for
+	// wasm32-wasip3, wasmtime with p3 and component-model-async).
+	for _, p3 := range []bool{false, true} {
+		componentStubLegs(t, bin, p3, compare, parseLines)
+	}
+}
+
+// componentStubLegs runs TestStreamStubs' component legs under wasi 0.2 or,
+// p3, 0.3.0.
+func componentStubLegs(t *testing.T, bin string, p3 bool, compare func(*testing.T, func(int) uint32), parseLines func(*testing.T, []byte) func(int) uint32) {
+	suffix, target, wasi, flags := "", "wasm32-wasip2", "", []string{"run"}
+	if p3 {
+		suffix, target, wasi, flags = " p3", "wasm32-wasip3", "wasi: 0.3.0\n", []string{"run", "-S", "p3", "-W", "component-model-async"}
+	}
+	compSetup := func(t *testing.T, stub string, files map[string]string) string {
+		t.Helper()
+		for _, tool := range []string{"wasm-tools", "wac"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s not on PATH", tool)
+			}
+		}
+		dir := t.TempDir()
+		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
+			"wasm_format: component\n"+wasi+"output: composed.wasm\nstub_file: "+stub+"\n", 1)
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	t.Run("rust component"+suffix, func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := compSetup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
+			"main.rs":    streamStubRustDriver()})
+		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", target)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "target may not be installed") || strings.Contains(string(out), "offline") {
+				t.Skipf("cannot build for %s offline:\n%s", target, out)
+			}
+			t.Fatalf("cargo build: %v\n%s", err, out)
+		}
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/"+target+"/release/drive.wasm", "rx.wasm")
+		out, err := exec.Command("wasmtime", append(flags, filepath.Join(dir, "composed.wasm"))...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		compare(t, parseLines(t, out))
+	})
+	t.Run("c component"+suffix, func(t *testing.T) {
+		clang := wasiClang(t)
+		if clang == "" {
+			t.Skip("no clang that targets wasm32-wasi")
+		}
+		dir := compSetup(t, "stubs.h", map[string]string{"guest.c": streamStubCDriver(false)})
+		cw, err := os.ReadFile(filepath.Join(dir, "wit", "consumer.wit"))
+		if err != nil {
+			t.Fatalf("generate wrote no consumer world: %v", err)
+		}
+		end := strings.LastIndex(string(cw), "}")
+		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" + string(cw[end:])
+		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`world (\S+) \{`).FindStringSubmatch(world)
+		if m == nil {
+			t.Fatalf("no world in the consumer WIT:\n%s", world)
+		}
+		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
+			"-DRX_SET_CACHE=0", "-o", "core.wasm", "guest.c", "stubs.c")
+		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
+		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		cmd := exec.Command("wasmtime", append(flags, "--invoke", "far()", "composed.wasm")...)
+		cmd.Dir = dir
+		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
+		}
+		compare(t, func(k int) uint32 {
+			cmd := exec.Command("wasmtime", append(flags, "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")...)
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wasmtime --invoke line(%d): %v\n%s", k, err, out)
+			}
+			v, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
+			if err != nil {
+				t.Fatalf("line %d printed %q", k, out)
+			}
+			return uint32(v)
+		})
+	})
+
 }
 
 // The stream stubs' sources, generated in-process (TestStreamStubs runs the

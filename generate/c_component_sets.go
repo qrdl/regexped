@@ -79,7 +79,7 @@ func genCComponentSetParts(cfg config.BuildConfig, wsets []witSet, setsImportMod
 			for _, c := range s.Capabilities() {
 				h, _, _ := genCSetStream(setsImportModule, c.Field, c.Name, sizes[c.Name].Stream, nil)
 				hb.WriteString(h)
-				cb.WriteString(genCComponentStream(setsImportModule, c.Field, c.Name, witSetStreamKebab(ws, c.Name), sizes[c.Name].Stream))
+				cb.WriteString(genCComponentStream(setsImportModule, c.Field, c.Name, witSetStreamKebab(ws, c.Name), sizes[c.Name].Stream, cfg.WasiP3()))
 			}
 			continue
 		}

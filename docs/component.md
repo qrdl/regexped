@@ -640,8 +640,8 @@ and component are unchanged. The component holds every stream's memory itself,
 on its own heap, and frees it when the resource is dropped (a find stream's
 input and notes as soon as `next` answers `done` or an error).
 
-**For a WIT consumer with no regexped stub: push pieces no larger than
-`max_input_buffer`.** The canonical ABI copies the WHOLE chunk into the
+**For a WIT consumer with no regexped stub, under `wasi: 0.2`: push pieces no
+larger than `max_input_buffer`.** The canonical ABI copies the WHOLE chunk into the
 component before `push` runs, and `push` then takes only what fits under
 `max_input_buffer` — so a larger chunk is copied in full, taken in part, and
 its rest copied again at the next push. The Rust and C stubs cut the chunk
@@ -656,6 +656,79 @@ stream (a WIT consumer's bindings copy it out on return); a `groups_func`
 stream's lists are lowered into an area of its own of
 `results_per_call × (8 + 12 × groups)` bytes, allocated with the stream. Raise
 `results_per_call` for match-dense input.
+
+### `wasi: 0.3.0`: the input through a `stream<u8>`
+
+`wasi:` names the WASI version the component's interface uses: `0.2` (the
+default; `p2` is the same) or `0.3.0` (`p3`). It changes the STREAMING exports
+alone — every other export and every other line of the WIT stays 0.2's — and
+only the two calls that carry the input:
+
+```wit
+resource error-lines {
+    /// data: the input. Its writer starts writing a chunk, then calls push.
+    constructor(data: stream<u8>);
+    /// Takes the chunk being written to data, at most len bytes.
+    push: func(len: u32) -> result<push-result, error-code>;
+    next: func() -> result<find-step, error-code>;
+    finish: func() -> result<_, error-code>;
+    rebase: func(origin: u32) -> result<_, error-code>;
+}
+```
+
+The generated Rust and C stubs keep their API; their `push` starts writing the
+caller's chunk to the stream FROM THE CALLER'S BYTES, calls `push(len)`, and
+the component reads what it takes straight into its own buffer. What a push
+copies:
+
+| | `wasi: 0.2` | `wasi: 0.3.0` |
+|---|---|---|
+| A find stream (`find_func`, `groups_func`, a set's `find`) | two copies: the canonical ABI copies the whole chunk into a block of the component's memory, then `push` copies what it takes into the stream's input buffer | ONE: the host copies what the stream takes from the caller's chunk into the stream's input buffer; the rest stays with the caller, unread |
+| A one-shot stream (`match_func`, `match_any`, `match_all`, `scan_any`, `scan_all`) | one: the canonical ABI's, into a block `push` scans in place | one: the host's, from the caller's chunk into a block `push` scans in place and frees |
+
+The chunk no longer sits in the component beside a find stream's input buffer,
+so the component's memory peaks lower: under a 1,500 KB `max_memory`, a
+900 KB push answers out of memory under 0.2 and is taken whole under 0.3.0.
+wasmtime also copies a stream's bytes about ten times faster than it lowers a
+`list<u8>` (0.10 against 1.1 ns per byte at 64 KiB), which is why a one-shot
+stream gains too.
+
+It costs more per push: a stream write, a read and a cancel where 0.2 has one
+call. **Choose `0.3.0` for chunks of 1 KiB and more; break-even is about
+768 bytes.** Measured on wasmtime 49.0.2, a Rust guest with the generated stub
+composed with the regexped component, a 1 MiB log pushed in chunks, a
+streaming `find_func` (`ERROR [a-z]+`, 312 matches) and a streaming set's
+`scan_any` (three members, no match), nanoseconds per byte, median of three
+runs of nine:
+
+| Chunk | find 0.2 | find 0.3.0 | | scan_any 0.2 | scan_any 0.3.0 | |
+|---|---|---|---|---|---|---|
+| 256 B | 5.35 | 6.38 | 1.19× | 2.96 | 3.88 | 1.31× |
+| 512 B | 2.96 | 3.18 | 1.07× | 1.84 | 2.08 | 1.13× |
+| 768 B | 2.24 | 2.24 | 1.00× | 1.47 | 1.46 | 0.99× |
+| 1 KiB | 1.87 | 1.72 | 0.92× | 1.31 | 1.18 | 0.89× |
+| 2 KiB | 1.36 | 1.03 | 0.76× | 1.04 | 0.71 | 0.68× |
+| 4 KiB | 1.11 | 0.67 | 0.61× | 0.92 | 0.48 | 0.52× |
+| 16 KiB | 0.88 | 0.39 | 0.45× | 0.82 | 0.32 | 0.39× |
+| 64 KiB | 0.83 | 0.34 | 0.41× | 0.77 | 0.28 | 0.36× |
+
+A 0.3.0 component loads only in a WASI 0.3 host with component-model async:
+wasmtime 49 and later with `-S p3 -W component-model-async`
+(`wasmtime run -S p3 -W component-model-async composed.wasm`; an embedding
+enables the same in its `Config`). The guest is built for it too: Rust with
+`--target wasm32-wasip3` (Rust 1.100 and later; the stub's `wit-bindgen`
+needs its default `async` feature), C as before — `clang` with no WASI 0.3
+support needed, the stream built-ins are plain imports the stub declares. In a
+config with no streaming export `0.3.0` changes nothing, and `compile` warns.
+`wasi:` in a `wasm_format: module` config is a load error: a module imports no
+WASI and runs under every version.
+
+**A WIT consumer with no regexped stub** writes to the stream itself: start a
+write of the chunk to the writer whose reading end it gave the constructor,
+call `push(len)` with the chunk's length, then cancel the write if it has not
+completed — what the stream did not take is the rest of the chunk, to push
+again. Under 0.3.0 a chunk larger than the stream takes costs nothing for the
+bytes it leaves: they are never copied.
 
 ## Costs
 

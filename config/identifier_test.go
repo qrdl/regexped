@@ -1336,6 +1336,80 @@ func TestLoadConfigRejectsStubTypeForFormat(t *testing.T) {
 	}
 }
 
+// wasi: the accepted spellings, line-numbered refusals of every other value
+// and of the key in a module config, and the warning when 0.3.0 changes
+// nothing.
+func TestWasiVersion(t *testing.T) {
+	const streamPattern = "patterns:\n  - regexp: 'abc'\n    find_func: find_abc\n    streaming: true\n"
+	for _, c := range []struct {
+		in   string
+		want WasiVersion
+		p3   bool
+	}{{"0.2", WasiP2, false}, {"p2", WasiP2, false}, {`"0.2"`, WasiP2, false},
+		{"0.3.0", WasiP3, true}, {"p3", WasiP3, true}, {`"0.3.0"`, WasiP3, true}} {
+		cfg, err := loadCfgSrc(t, "wasm_format: component\nwasi: "+c.in+"\nimport_module: m\n"+streamPattern)
+		if err != nil {
+			t.Errorf("wasi: %s: %v", c.in, err)
+			continue
+		}
+		if cfg.Wasi != c.want || cfg.WasiP3() != c.p3 {
+			t.Errorf("wasi: %s = %q (WasiP3 %v), want %q (%v)", c.in, cfg.Wasi, cfg.WasiP3(), c.want, c.p3)
+		}
+	}
+	if cfg, err := loadCfgSrc(t, "wasm_format: component\nimport_module: m\n"+streamPattern); err != nil || cfg.Wasi != "" || cfg.WasiP3() {
+		t.Errorf("no wasi: = %q, %v; want the default", cfg.Wasi, err)
+	}
+	for _, c := range []struct{ in, want string }{
+		{"0.3", `[2:7] wasi: "0.3" is not a WASI version regexped builds for: 0.2 (the default, also p2) or 0.3.0 (also p3)`},
+		{"3", `[2:7] wasi: "3" is not a WASI version`},
+		{"p4", `[2:7] wasi: "p4" is not a WASI version`},
+		{"true", "[2:7] wasi: want a version, 0.2 (the default, also p2) or 0.3.0 (also p3), got Bool"},
+		{"[0.2]", "[2:7] wasi: want a version"},
+	} {
+		_, err := loadCfgSrc(t, "wasm_format: component\nwasi: "+c.in+"\nimport_module: m\n"+streamPattern)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("wasi: %s: err = %v, want %q", c.in, err, c.want)
+		}
+	}
+	// A module config: refused at the key's line, whatever the value.
+	for _, v := range []string{"0.2", "0.3.0"} {
+		_, err := loadCfgSrc(t, "import_module: m\nwasi: "+v+"\n"+streamPattern)
+		if err == nil || !strings.Contains(err.Error(), "[2:7] wasi: is a component setting") {
+			t.Errorf("wasi: %s in a module config: err = %v", v, err)
+		}
+	}
+	// Without the file (a config built in code) the same refusal, no line.
+	if err := validateWasi(nil, &BuildConfig{Wasi: WasiP3}, nil); err == nil || !strings.HasPrefix(err.Error(), "wasi: is a component setting") {
+		t.Errorf("validateWasi without the file: %v", err)
+	}
+	// A file that does not parse, or has no wasi: key, gives no line either.
+	for _, raw := range []string{"a: [", "x: 1\n"} {
+		if err := validateWasi([]byte(raw), &BuildConfig{Wasi: WasiP2}, nil); err == nil || !strings.HasPrefix(err.Error(), "wasi: is a component setting") {
+			t.Errorf("validateWasi over %q: %v", raw, err)
+		}
+	}
+	// 0.3.0 with no streaming export warns; with one, or 0.2, it does not.
+	for _, c := range []struct {
+		cfg  BuildConfig
+		warn bool
+	}{
+		{BuildConfig{WasmFormat: formatComponent, Wasi: WasiP3, Patterns: []PatternEntry{{Regexp: "a", FindFunc: "f"}}}, true},
+		{BuildConfig{WasmFormat: formatComponent, Wasi: WasiP2, Patterns: []PatternEntry{{Regexp: "a", FindFunc: "f"}}}, false},
+	} {
+		var warned []string
+		if err := validateWasi(nil, &c.cfg, func(f string, a ...any) { warned = append(warned, fmt.Sprintf(f, a...)) }); err != nil {
+			t.Fatal(err)
+		}
+		want := []string(nil)
+		if c.warn {
+			want = []string{"wasi: 0.3.0 changes only streaming exports, and this config has none: the component is the 0.2 one"}
+		}
+		if !reflect.DeepEqual(warned, want) {
+			t.Errorf("wasi: %s warned %q, want %q", c.cfg.Wasi, warned, want)
+		}
+	}
+}
+
 // A `.wit` stub_file infers the type, like every other extension.
 func TestResolveStubTypeInfersWit(t *testing.T) {
 	got, err := ResolveStubType(BuildConfig{StubFile: "out/regexps.wit"})

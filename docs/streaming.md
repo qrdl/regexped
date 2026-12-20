@@ -40,7 +40,7 @@ loop {
 
 The runnable versions are the five stream examples. Four stream a find:
 [stream-errors](../examples/wasmtime/rust/stream-errors) (Rust, one
-synchronous loop), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
+synchronous loop, a `wasi: 0.3.0` component), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
 goroutines and channels), [log-accounts](../examples/node/log-accounts)
 (JavaScript, an async generator) and
 [secrets-stream](../examples/node/secrets-stream) (async Rust on Node.js,
@@ -453,6 +453,11 @@ A streaming set's module is 12× to 40× the size of the whole-input one (its
 product automata).
 
 A component's every push copies the chunk into the component (about 0.6-0.9
-ns per byte), and a find stream's step at the default `results_per_call: 1`
+ns per byte), and a find stream's push copies what it takes once more, into
+its input buffer. Under `wasi: 0.3.0` the input comes through a `stream<u8>`:
+ONE copy, by the host, from the caller's chunk into the stream — 2.4× to 2.8×
+faster than 0.2 at 64 KiB chunks, slower below about 768 bytes (see
+[component.md](component.md#wasi-030-the-input-through-a-streamu8)). A find
+stream's step at the default `results_per_call: 1`
 crosses the component boundary once per result: raise it for match-dense
 input.

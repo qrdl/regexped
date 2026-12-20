@@ -109,6 +109,14 @@ output chooses one; your build does.
 `examples/wasmtime/c/url-parts` implements all three builds — module, route 1 and
 route 2 — from one unchanged `main.c`.
 
+Under `wasi: 0.3.0` the header is the same and so is your code: a stream's
+`<f>_push` writes the chunk to the stream's `stream<u8>` from your bytes, and
+`<f>_close` drops the stream's writing end too. The `.c` declares the stream
+built-ins it calls as plain imports, so clang needs no WASI 0.3 support; route 1
+is the build tested this way. The composed component runs under
+`wasmtime run -S p3 -W component-model-async`. See
+[component.md](component.md#wasi-030-the-input-through-a-streamu8).
+
 ### `cabi_realloc` and its heap
 
 When a pattern exports groups, the stub also defines `cabi_realloc`. The canonical

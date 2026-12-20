@@ -3,6 +3,7 @@ package component
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -646,8 +647,6 @@ func coreSetCfg() config.BuildConfig {
 	}
 }
 
-// A streaming entry is refused before anything is built: streams are not
-// built yet, in a component least of all.
 // A streaming set builds as a component: its capabilities are stream
 // resources (compile/component_stream.go), in the WIT and in the core.
 func TestCoreBuildsStreamingSet(t *testing.T) {
@@ -659,6 +658,83 @@ func TestCoreBuildsStreamingSet(t *testing.T) {
 	}
 	if len(core) == 0 || !strings.Contains(witText, "constructor();") || !strings.Contains(witText, "stream-finished") {
 		t.Fatalf("the WIT has no stream resource:\n%s", witText)
+	}
+}
+
+// wasi: 0.3.0 changes the stream resources alone: their constructors take a
+// stream<u8> and their pushes a length, the core imports each one's read,
+// cancel-read and drop-readable builtins, and every other line of the WIT is
+// 0.2's. The component validates and prints with the stream types.
+func TestCmdCompileWasiP3(t *testing.T) {
+	tool := needWasmTools(t)
+	cfg := coreSetCfg()
+	cfg.Sets[0].Streaming = config.StreamingConfig{On: true}
+	cfg.Patterns = append(cfg.Patterns,
+		config.PatternEntry{Regexp: `foo[0-9]+`, FindFunc: "foo_find", MatchFunc: "foo_match", Streaming: config.StreamingConfig{On: true}},
+		config.PatternEntry{Regexp: `(\w+)=(\d+)`, GroupsFunc: "kv", Streaming: config.StreamingConfig{On: true}},
+		config.PatternEntry{Regexp: `bar`, FindFunc: "bar_find"})
+	_, wit2, err := Core(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Wasi = config.WasiP3
+	core, wit3, err := Core(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams := []string{"foo-find", "foo-match", "kv", "any-hit", "all-hits", "scan-it"}
+	for _, r := range streams {
+		for _, imp := range []string{"[async-lower][stream-read-0][constructor]", "[stream-cancel-read-0][constructor]", "[stream-drop-readable-0][constructor]"} {
+			if !strings.Contains(string(core), imp+r) {
+				t.Errorf("the 0.3.0 core does not import %s%s", imp, r)
+			}
+		}
+	}
+	if strings.Contains(string(core), "-0][constructor]bar-find") {
+		t.Error("the 0.3.0 core imports a stream builtin for a find that does not stream")
+	}
+	// Line by line: 0.2's constructor and push lines become 0.3.0's, which
+	// carry two doc lines more each; nothing else differs.
+	l2, l3 := strings.Split(wit2, "\n"), strings.Split(wit3, "\n")
+	var rest3 []string
+	for _, l := range l3 {
+		if strings.Contains(l, "/// data: the input.") || strings.Contains(l, "/// Takes the chunk being written to data") {
+			continue
+		}
+		rest3 = append(rest3, l)
+	}
+	if len(rest3) != len(l2) {
+		t.Fatalf("0.3.0's WIT has %d lines past its doc lines, 0.2's %d:\n%s", len(rest3), len(l2), wit3)
+	}
+	ctors, pushes := 0, 0
+	for i := range l2 {
+		switch {
+		case l2[i] == rest3[i]:
+		case strings.TrimSpace(l2[i]) == "constructor();" && strings.TrimSpace(rest3[i]) == "constructor(data: stream<u8>);":
+			ctors++
+		case strings.HasPrefix(strings.TrimSpace(l2[i]), "push: func(chunk: list<u8>)") &&
+			strings.TrimSpace(rest3[i]) == strings.Replace(strings.TrimSpace(l2[i]), "chunk: list<u8>", "len: u32", 1):
+			pushes++
+		default:
+			t.Errorf("line %d: 0.2 %q, 0.3.0 %q", i+1, l2[i], rest3[i])
+		}
+	}
+	if ctors != len(streams) || pushes != len(streams) {
+		t.Errorf("%d constructors and %d pushes changed, want %d each", ctors, pushes, len(streams))
+	}
+	out := filepath.Join(t.TempDir(), "p3.wasm")
+	if err := CmdCompile(cfg, out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := exec.Command(tool, "validate", "--features", "all", out).CombinedOutput(); err != nil {
+		t.Fatalf("wasm-tools rejected the 0.3.0 component: %v\n%s", err, o)
+	}
+	printed, err := exec.Command(tool, "component", "wit", out).CombinedOutput()
+	if err != nil {
+		t.Fatalf("component wit: %v\n%s", err, printed)
+	}
+	if n := strings.Count(string(printed), "constructor(data: stream<u8>);"); n != len(streams) {
+		t.Errorf("the component's interface has %d stream constructors, want %d:\n%s", n, len(streams), printed)
 	}
 }
 

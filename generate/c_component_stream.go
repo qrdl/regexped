@@ -55,18 +55,47 @@ func cComponentStreamListed(field string) bool {
 
 // genCComponentStream is one streaming export's .c body; field is the config
 // field (match_func, find_func, or a set capability).
-func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize) string {
+//
+// p3 (wasi: 0.3.0): the resource is built over the reading end of a new
+// stream<u8>, whose writing end the struct keeps in a[0]'s upper half (the
+// header is unchanged), and push writes the chunk to it straight from the
+// caller's bytes — the raw stream.write builtin — calls the resource's push
+// with the length, during which the component reads what it takes, and
+// withdraws the rest. close drops the writing end, then the resource.
+func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
 	ffi := "ffi_" + f + "__st_"
 	r := strings.NewReplacer("{F}", f, "{T}", cStreamType(f), "{NEW}", ffi+"new", "{PUSH}", ffi+"push",
 		"{NEXT}", ffi+"next", "{FIN}", ffi+"finish", "{REB}", ffi+"rebase", "{DROP}", ffi+"drop",
+		"{SNEW}", ffi+"stream_new", "{SWRITE}", ffi+"stream_write", "{SCANCEL}", ffi+"stream_cancel_write",
+		"{SDROP}", ffi+"stream_drop_writable",
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
 	var b strings.Builder
-	fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
+	if p3 {
+		fmt.Fprintf(&b, `__attribute__((__import_module__("%[1]s"), __import_name__("[constructor]%[2]s")))
+extern int %[3]snew(int data);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[stream-new-0][constructor]%[2]s")))
+extern unsigned long long %[3]sstream_new(void);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[async-lower][stream-write-0][constructor]%[2]s")))
+extern unsigned int %[3]sstream_write(unsigned int writer, const unsigned char *ptr, unsigned int len);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[stream-cancel-write-0][constructor]%[2]s")))
+extern unsigned int %[3]sstream_cancel_write(unsigned int writer);
+
+`, module, kebab, ffi)
+		b.WriteString(cComponentImportDecl(module, "[stream-drop-writable-0][constructor]"+kebab, ffi+"stream_drop_writable",
+			"unsigned int writer"))
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
+			"int handle, unsigned int len, unsigned char *ret"))
+	} else {
+		fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
 extern int %snew(void);
 
 `, module, kebab, ffi)
-	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
-		"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
+			"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
+	}
 	if config.IsFindStreamField(field) {
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".next", ffi+"next", "int handle, unsigned char *ret"))
 	}
@@ -78,11 +107,25 @@ extern int %snew(void);
 	b.WriteString(cComponentImportDecl(module, "[resource-drop]"+kebab, ffi+"drop", "int handle"))
 	switch field {
 	case "find_func", "groups_func", "find":
-		b.WriteString(r.Replace(cComponentFindStream(f, field == "find", sz)))
+		b.WriteString(r.Replace(cStreamP3(cComponentFindStream(f, field == "find", sz), p3)))
 	case "match_func":
-		b.WriteString(r.Replace(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...)))
+		b.WriteString(r.Replace(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3)))
 	default:
-		b.WriteString(r.Replace(cComponentIDStream(field, sz)))
+		b.WriteString(r.Replace(cStreamP3(cComponentIDStream(field, sz), p3)))
+	}
+	if p3 {
+		b.WriteString(r.Replace(`/* The writing end, then the resource; cleared, so a second close does
+   nothing. */
+void {F}_close({T} *s) {
+    if (s->a[0] != 0) {
+        {SDROP}((unsigned int)(s->a[0] >> 32));
+        {DROP}((int)s->a[0]);
+    }
+    s->a[0] = 0;
+}
+
+`))
+		return b.String()
 	}
 	b.WriteString(r.Replace(`/* The handle is cleared, so a second close does nothing. */
 void {F}_close({T} *s) {
@@ -92,6 +135,37 @@ void {F}_close({T} *s) {
 
 `))
 	return b.String()
+}
+
+// cStreamP3 turns a stream body into its wasi 0.3.0 form: open makes the
+// input stream and keeps its writing end in a[0]'s upper half, and push
+// writes the chunk to it from the caller's bytes before the resource's push
+// reads it.
+func cStreamP3(src string, p3 bool) string {
+	if !p3 {
+		return src
+	}
+	return replaceEachOnce(src,
+		"    s->a[0] = (unsigned long long)(unsigned int){NEW}();\n",
+		`    /* The input stream: the resource reads it, this end writes it. */
+    unsigned long long ends = {SNEW}();
+    unsigned int reader = (unsigned int)ends;
+    unsigned long long writer = ends >> 32;
+    s->a[0] = (unsigned long long)(unsigned int){NEW}((int)reader) | (writer << 32);
+`,
+		"    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);\n",
+		`    /* The chunk is written from the caller's bytes; the resource's push
+       reads what it takes, and the rest of the write is withdrawn. */
+    unsigned int writer = (unsigned int)(s->a[0] >> 32);
+    unsigned int wrote = 0;
+    if (len > 0) {
+        wrote = {SWRITE}(writer, buf, (unsigned int)len);
+    }
+    {PUSH}((int)s->a[0], (unsigned int)len, area);
+    if (wrote == 0xFFFFFFFFu) {
+        {SCANCEL}(writer);
+    }
+`)
 }
 
 // The rebase body every stream with one shares: result<_, error-code> is

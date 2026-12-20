@@ -192,8 +192,12 @@ const (
 // imports `[resource-new]`. Getting it wrong does not fail to build: the
 // adapters then call a function one index off, and validation reports a stack
 // mismatch in the ADAPTER rather than naming the cause.
+//
+// inBase is the import index of the first wasi 0.3.0 stream builtin
+// (streamInputImports): each such stream resource, in order, takes the next
+// three.
 func componentAdapters(patterns []*compiledPattern, names map[string]string,
-	resources map[string]ComponentPatternResource, firstFuncIdx int,
+	resources map[string]ComponentPatternResource, firstFuncIdx, inBase int,
 ) []componentAdapter {
 	var out []componentAdapter
 	baseIdx, _ := patternBaseIndices(patterns)
@@ -231,8 +235,13 @@ func componentAdapters(patterns []*compiledPattern, names map[string]string,
 			}
 		}
 	}
+	in := inBase
 	for _, r := range orderedPatternResources(patterns, resources, firstFuncIdx) {
 		if r.stream != nil {
+			if r.res.InputStream {
+				r.stream.in = &streamIn{read: uint32(in), cancel: uint32(in + 1), drop: uint32(in + 2)} //nolint:gosec // import indices
+				in += streamInImports
+			}
 			out = append(out, streamAdapters(r, resIdx[r.funcName])...)
 			continue
 		}
@@ -1088,6 +1097,16 @@ type ComponentPatternResource struct {
 	Push   string
 	Finish string
 	Rebase string
+
+	// InputStream (wasi: 0.3.0): a stream resource whose constructor takes the
+	// input's reading end and whose push takes the chunk's length, reading the
+	// chunk with three more FUNCTION IMPORTS from ResourceImport — StreamRead
+	// (async-lowered stream.read), StreamCancelRead and StreamDropReadable —
+	// placed after every `[resource-new]` import (streamInputImports).
+	InputStream        bool
+	StreamRead         string
+	StreamCancelRead   string
+	StreamDropReadable string
 }
 
 // Scanner representation for a single pattern's iterating export. Allocated by

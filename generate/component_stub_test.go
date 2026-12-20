@@ -1731,10 +1731,19 @@ func streamParityCfg() config.BuildConfig {
 	}
 }
 
-// The streams' public API is the same in both formats, Rust and C.
+// The streams' public API is the same in both formats, Rust and C, under
+// wasi 0.2 and 0.3.0.
 func TestComponentStreamStubsHaveIdenticalAPI(t *testing.T) {
+	for _, w := range []config.WasiVersion{config.WasiP2, config.WasiP3} {
+		t.Run(string(w), func(t *testing.T) { testComponentStreamStubsHaveIdenticalAPI(t, w) })
+	}
+}
+
+func testComponentStreamStubsHaveIdenticalAPI(t *testing.T, wasi config.WasiVersion) {
 	component := streamParityCfg()
+	component.Wasi = wasi
 	module := component
+	module.Wasi = ""
 	module.WasmFormat = ""
 
 	componentRust, err := genRustComponentStubFile(component)
@@ -1774,11 +1783,81 @@ func TestComponentStreamStubsHaveIdenticalAPI(t *testing.T) {
 	if g, w := stripCFFIImports(componentH[ci:]), stripCFFIImports(moduleH[mi:]); g != w {
 		t.Errorf("C headers differ below the lead comment.\n--- component ---\n%s\n--- module ---\n%s", g, w)
 	}
-	for _, want := range []string{`__import_name__("[constructor]scan-runs")`, `__import_name__("[method]find-tok.next")`,
-		"rx_stream_err_", "cabi_realloc"} {
+	wants := []string{`__import_name__("[constructor]scan-runs")`, `__import_name__("[method]find-tok.next")`,
+		"rx_stream_err_", "cabi_realloc"}
+	if wasi == config.WasiP3 {
+		wants = append(wants, `__import_name__("[stream-new-0][constructor]scan-runs")`,
+			`__import_name__("[async-lower][stream-write-0][constructor]find-tok")`,
+			`__import_name__("[stream-cancel-write-0][constructor]match-tok")`,
+			`__import_name__("[stream-drop-writable-0][constructor]runs-scan-any")`)
+		if !strings.Contains(componentRust, "start_write") || !strings.Contains(componentRust, "wit_bindgen::StreamWriter<u8>") {
+			t.Error("the 0.3.0 Rust stub does not write its chunks to a stream<u8>")
+		}
+	}
+	for _, want := range wants {
 		if !strings.Contains(componentC, want) {
 			t.Errorf("component .c lacks %s", want)
 		}
+	}
+}
+
+// Under wasi: 0.3.0 every stream resource's names carry its input stream's
+// three built-ins, and no other resource's do.
+func TestComponentStreamNamesP3(t *testing.T) {
+	cfg := streamParityCfg()
+	cfg.Patterns = append(cfg.Patterns, config.PatternEntry{Regexp: `x+`, FindFunc: "plain_find"})
+	for _, p3 := range []bool{false, true} {
+		cfg.Wasi = ""
+		if p3 {
+			cfg.Wasi = config.WasiP3
+		}
+		_, _, names, _, _, err := ComponentArtifactsWithSets(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams := 0
+		for f, n := range names {
+			k := strings.TrimPrefix(n.Constructor[strings.Index(n.Constructor, "#"):], "#[constructor]")
+			want := PatternResourceNames{}
+			if p3 && n.Stream {
+				streams++
+				want = PatternResourceNames{InputStream: true,
+					StreamRead:         "[async-lower][stream-read-0][constructor]" + k,
+					StreamCancelRead:   "[stream-cancel-read-0][constructor]" + k,
+					StreamDropReadable: "[stream-drop-readable-0][constructor]" + k}
+			}
+			got := PatternResourceNames{InputStream: n.InputStream, StreamRead: n.StreamRead,
+				StreamCancelRead: n.StreamCancelRead, StreamDropReadable: n.StreamDropReadable}
+			if got != want {
+				t.Errorf("p3 %v %s: %+v, want %+v", p3, f, got, want)
+			}
+		}
+		if p3 && streams != 7 {
+			t.Errorf("%d stream resources, want 7 (find, match, the set's five)", streams)
+		}
+	}
+}
+
+// The 0.3.0 Rust stream edits refuse a template they do not fit, rather than
+// emitting a stub half edited.
+func TestRustStreamP3RefusesAnUnknownTemplate(t *testing.T) {
+	for _, c := range []struct{ name, src, want string }{
+		{"no constructor", "pub struct S {\n    inner: x,\n}\n", "no single resource constructor"},
+		{"two constructors", "{ inner: a::B::new(), } { inner: a::B::new(), }", "no single resource constructor"},
+		{"a missing edit", "{ inner: a::B::new(), }", "occurs 0 times"},
+	} {
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), c.want) {
+					t.Errorf("%s: panic %v, want %q", c.name, r, c.want)
+				}
+			}()
+			rustStreamP3(c.src, true)
+		}()
+	}
+	if got := rustStreamP3("anything", false); got != "anything" {
+		t.Errorf("0.2 changed the template: %q", got)
 	}
 }
 

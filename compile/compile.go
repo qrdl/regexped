@@ -3385,11 +3385,13 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 	// index — so every DEFINED function starts past them, pattern bodies
 	// included. Their internal `call` targets all derive from baseIdx, so the
 	// offset reaches them without any emitter knowing about it.
+	// Under wasi: 0.3.0 each stream resource also imports the three builtins
+	// it reads its input stream with, after every `[resource-new]`.
 	numFuncImports := 0
 	var resources []patternResource
 	if opts.Component {
 		resources = orderedPatternResources(patterns, opts.PatternResources, 0)
-		numFuncImports = len(resources)
+		numFuncImports = len(resources) + streamInputImports(resources)
 	}
 
 	// Pass 1: assign base function indices, past the imports.
@@ -3405,7 +3407,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 	var adapters []componentAdapter
 	reallocIdx, freeIdx, postIdx, firstAdapterIdx := -1, -1, -1, -1
 	if opts.Component {
-		adapters = componentAdapters(patterns, opts.ExportNames, opts.PatternResources, numFuncImports)
+		adapters = componentAdapters(patterns, opts.ExportNames, opts.PatternResources, numFuncImports, len(resources))
 		reallocIdx = total
 		freeIdx = total + 1
 		postIdx = total + 2
@@ -3551,6 +3553,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			importSec = append(importSec, 0x00) // kind: function
 			importSec = utils.AppendULEB128(importSec, uint32(nextTypeIdx))
 		}
+		importSec = appendStreamInputImports(importSec, resources, 0x02, nextTypeIdx, postTypeIdx)
 		out = appendSection(out, 2, importSec)
 	}
 
@@ -3633,7 +3636,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			case adapterPatDtor:
 				fs = append(fs, byte(postTypeIdx)) // (rep) → ()
 			case adapterStreamCtor, adapterStreamPush, adapterStreamNext, adapterStreamFinish, adapterStreamRebase, adapterStreamDtor:
-				fs = append(fs, byte([]int{streamCtorTypeIdx, 0x02, nextTypeIdx, 0x00, postTypeIdx}[a.kind.streamType()]))
+				fs = append(fs, byte([]int{streamCtorTypeIdx, 0x02, nextTypeIdx, 0x00, postTypeIdx}[a.streamType()]))
 			default:
 				fs = append(fs, 0x02) // (i32,i32,i32)→i32 — find and groups alike
 			}

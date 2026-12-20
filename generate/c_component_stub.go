@@ -183,7 +183,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 					field = "groups_func"
 				}
 				needAlloc = needAlloc || cComponentStreamListed(field)
-				cparts = append(cparts, genCComponentStream(importModule, field, f, names[f], sizes[f].Stream))
+				cparts = append(cparts, genCComponentStream(importModule, field, f, names[f], sizes[f].Stream, cfg.WasiP3()))
 			}
 			if re.GroupsFunc != "" {
 				cparts = append(cparts, cGroupsNameTable(re.GroupsFunc, groups.num, groups.named))

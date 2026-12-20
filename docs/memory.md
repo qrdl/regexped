@@ -60,7 +60,12 @@ the component keeps them as long as it needs them: a `find` resource for its
 whole scan, a find stream until it has read them. Everything else lives there
 too, on the component's own heap, and is freed when the resource is dropped
 (or, for a finished scan, when it ends). `max_memory` caps the component's
-memory; an input that does not fit traps the allocator. A WASM program that
+memory; an input that does not fit traps the allocator. Under `wasi: 0.3.0` a
+stream's `push` is the exception: its chunk comes through a `stream<u8>`, and
+the host copies it once, from the caller's bytes straight into the stream's
+input buffer (a one-shot stream: a block freed after the push), so the chunk
+is not held twice
+([component.md](component.md#wasi-030-the-input-through-a-streamu8)). A WASM program that
 wants to avoid the copy can merge a MODULE into its core module before it
 becomes a component — see
 [component.md](component.md#avoiding-the-copy), "Avoiding the copy".

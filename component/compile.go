@@ -179,6 +179,11 @@ func toCompilePatternResources(in map[string]generate.PatternResourceNames) map[
 			Push:           n.Push,
 			Finish:         n.Finish,
 			Rebase:         n.Rebase,
+
+			InputStream:        n.InputStream,
+			StreamRead:         n.StreamRead,
+			StreamCancelRead:   n.StreamCancelRead,
+			StreamDropReadable: n.StreamDropReadable,
 		}
 	}
 	return out

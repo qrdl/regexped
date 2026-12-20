@@ -9,6 +9,7 @@ package generate
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/qrdl/regexped/compile"
@@ -17,7 +18,81 @@ import (
 
 // genRustComponentStream is one streaming export's wrapper; iface is the WIT
 // interface's module (matcher or sets).
-func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSize) string {
+//
+// p3 (wasi: 0.3.0): the type also holds the input stream's writer, the
+// resource is built over its reading end, and push writes the chunk to it
+// straight from the caller's bytes and calls the resource's push with the
+// length (rx_stream_push) — no copy in the guest.
+func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
+	return rustStreamP3(genRustComponentStreamP2(iface, field, f, kebab, sz), p3)
+}
+
+// rustStreamP3 turns a stream wrapper into its wasi 0.3.0 form: the edits are
+// the same for every stream kind.
+func rustStreamP3(src string, p3 bool) string {
+	if !p3 {
+		return src
+	}
+	// The resource's constructor: `{ inner: <iface>::<Res>::new(), `.
+	ctor := rustStreamCtor.FindString(src)
+	if ctor == "" || strings.Count(src, ctor) != 1 {
+		panic("generate: no single resource constructor in a stream template")
+	}
+	return replaceEachOnce(src,
+		"{\n    inner: ", "{\n    w: wit_bindgen::StreamWriter<u8>,\n    inner: ",
+		"> {\n    Ok(", "> {\n    let (w, r) = super::wit_stream::new::<u8>();\n    Ok(",
+		ctor, strings.Replace(strings.Replace(ctor, "{ inner: ", "{ w, inner: ", 1), "::new(), ", "::new(r), ", 1),
+		"self.inner.push(chunk)", "rx_stream_push(&self.w, chunk, |n| self.inner.push(n))",
+	)
+}
+
+// rustStreamCtor finds a stream wrapper's resource constructor.
+var rustStreamCtor = regexp.MustCompile(`\{ inner: [A-Za-z0-9_:]+::new\(\), `)
+
+// replaceEachOnce replaces each (old, new) pair of pairs in src, every old
+// occurring exactly once: a template that changed under it panics at
+// generation, in every test, rather than emitting a stub half edited.
+func replaceEachOnce(src string, pairs ...string) string {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if n := strings.Count(src, pairs[i]); n != 1 {
+			panic(fmt.Sprintf("generate: %q occurs %d times in a stream template, want 1", pairs[i], n))
+		}
+		src = strings.Replace(src, pairs[i], pairs[i+1], 1)
+	}
+	return src
+}
+
+// rustStreamPushHelper is the one function every wasi 0.3.0 stream's push
+// calls: the chunk written straight from the caller's bytes by the raw
+// stream.write builtin (wit-bindgen's write takes an owned Vec, which would
+// copy it), the resource's push run while the write waits — the component
+// reads what it takes — and what it did not take withdrawn.
+const rustStreamPushHelper = `/// Writes chunk to the input stream w straight from its bytes, calls push with
+/// its length — the component reads what it takes, in that call — and
+/// withdraws the rest of the write.
+fn rx_stream_push<T>(w: &wit_bindgen::StreamWriter<u8>, chunk: &[u8], push: impl FnOnce(u32) -> T) -> T {
+    if chunk.is_empty() {
+        return push(0);
+    }
+    let vt = <u8 as super::wit_stream::StreamPayload>::VTABLE;
+    let h = w.handle();
+    // SAFETY: the write reads chunk only until it completes or cancel_write
+    // below ends it, both before chunk's borrow ends; chunk is u8, whose
+    // canonical form is its own bytes.
+    let r = unsafe { (vt.start_write)(h, chunk.as_ptr(), chunk.len()) };
+    let out = push(chunk.len() as u32);
+    if r == u32::MAX {
+        // SAFETY: a write of this stream is pending (BLOCKED above).
+        unsafe {
+            (vt.cancel_write)(h);
+        }
+    }
+    out
+}
+
+`
+
+func genRustComponentStreamP2(iface, field, f, kebab string, sz *compile.StreamSize) string {
 	t := streamTypeName(f)
 	res := rustResourceType(kebab)
 	r := strings.NewReplacer("{I}", iface, "{F}", f, "{T}", t, "{R}", res)

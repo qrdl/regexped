@@ -1,4 +1,11 @@
-output:        "final.wasm"
+# A COMPONENT under WASI 0.3: the guest (Rust, wasm32-wasip3) and the regexp
+# component are composed with `regexped merge` (wac) and run on wasmtime.
+# Under `wasi: 0.3.0` a stream's push hands its chunk over as a stream<u8>:
+# the component reads what it takes straight from the program's bytes into its
+# input buffer, one copy.
+wasm_format:   component
+wasi:          0.3.0
+output:        "composed.wasm"
 wasm_file:     "errors.wasm"
 import_module: "errors"
 stub_file:     "stub.rs"

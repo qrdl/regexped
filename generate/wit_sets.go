@@ -167,7 +167,7 @@ func renderWitSets(cfg config.BuildConfig, sets []witSet) string {
 			for _, line := range strings.Split(c.doc, "\n") {
 				fmt.Fprintf(&b, "    /// %s\n", line)
 			}
-			b.WriteString(streamResource(c.kebab, c.field, "set-step"))
+			b.WriteString(streamResource(c.kebab, c.field, "set-step", cfg.WasiP3()))
 		}
 		if s.resource != "" {
 			fmt.Fprintf(&b, `

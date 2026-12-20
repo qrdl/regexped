@@ -66,6 +66,81 @@ sets:
 type streamHarness struct {
 	*setHarness
 	names map[string]generate.PatternResourceNames
+	// pipes stand in a wasi 0.3.0 component's input streams; readers is each
+	// open resource's reading end. nil under 0.2.
+	pipes   *streamPipes
+	readers map[int32]int32
+}
+
+// open constructs a stream resource: under wasi 0.3.0 over a new pipe's
+// reading end.
+func (h *streamHarness) open(n generate.PatternResourceNames) int32 {
+	if !n.InputStream {
+		return h.call(n.Constructor)
+	}
+	r := h.pipes.open()
+	handle := h.call(n.Constructor, r)
+	if h.readers == nil {
+		h.readers = map[int32]int32{}
+	}
+	h.readers[handle] = r
+	return handle
+}
+
+// push calls a stream resource's push with chunk — lowered as a list under
+// 0.2, written to its pipe under 0.3.0 — and answers the result area and the
+// bytes the component read from the pipe during the call (−1 under 0.2).
+func (h *streamHarness) push(n generate.PatternResourceNames, handle int32, chunk []byte) (int32, int) {
+	if !n.InputStream {
+		ptr, l := h.lower(chunk)
+		return h.call(n.Push, handle, ptr, l), -1
+	}
+	r := h.readers[handle]
+	h.pipes.write(r, chunk)
+	ret := h.call(n.Push, handle, int32(len(chunk))) //nolint:gosec // short chunks
+	return ret, h.pipes.cancelWrite(r)
+}
+
+// newStreamHarness builds cfgYAML as a component's core module — under
+// wasi: 0.3.0 when p3, its stream inputs through the harness's pipes — and
+// its harness.
+func newStreamHarness(t *testing.T, cfgYAML string, p3 bool) *streamHarness {
+	t.Helper()
+	if p3 {
+		cfgYAML = "wasi: 0.3.0\n" + cfgYAML
+	}
+	var cfg config.BuildConfig
+	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WasiP3() != p3 {
+		t.Fatalf("wasi: 0.3.0 is %v, want %v", cfg.WasiP3(), p3)
+	}
+	core, _, err := component.Core(cfg, nil)
+	if err != nil {
+		t.Fatalf("component core: %v", err)
+	}
+	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, inst, mem, pipes := instantiateCoreModulePipes(t, compileCore(t, core))
+	return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names, pipes: pipes}
+}
+
+// forWasi runs f under wasi 0.2 and 0.3.0.
+func forWasi(t *testing.T, f func(t *testing.T, p3 bool)) {
+	for _, p3 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "wasi-0.2", true: "wasi-0.3.0"}[p3], func(t *testing.T) { f(t, p3) })
+	}
+}
+
+// dtor drops a stream resource; under 0.3.0 its reading end must be dropped.
+func (h *streamHarness) dtor(n generate.PatternResourceNames, handle int32) {
+	h.call(n.Dtor, handle)
+	if n.InputStream && !h.pipes.dropped[h.readers[handle]] {
+		h.t.Errorf("%s: the dtor left the input stream's reading end open", n.Dtor)
+	}
 }
 
 func (h *streamHarness) post(name string, ret int32) { h.call("cabi_post_"+name, ret) }
@@ -119,7 +194,7 @@ func (h *streamHarness) groupsDriveRebase(res string, chunks [][]byte, rebase bo
 // each result {id, start, end}, a groups stream's its groups' starts and ends.
 func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byte, rebase bool) (got [][]uint32, capped bool, taken uint32, err error) {
 	n := h.names[res]
-	handle := h.call(n.Constructor)
+	handle := h.open(n)
 	// base: the input offset of stream position 0; pushed: the bytes taken.
 	base, pushed := uint32(0), uint32(0)
 	step := func(finished bool) error {
@@ -187,8 +262,7 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 	for _, ch := range chunks {
 		rest := ch
 		for stuck := 0; ; {
-			ptr, l := h.lower(rest)
-			ret := h.call(n.Push, handle, ptr, l)
+			ret, read := h.push(n, handle, rest)
 			if h.b8(ret) == 1 {
 				return nil, false, pushed, fmt.Errorf("push: error %d", h.b8(ret+4))
 			}
@@ -197,6 +271,9 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 			h.post(n.Push, ret)
 			if complete {
 				break
+			}
+			if read >= 0 && read != took {
+				return nil, false, pushed, fmt.Errorf("push read %d bytes of its stream and answered taken(%d)", read, took)
 			}
 			rest = rest[took:]
 			pushed += uint32(took) //nolint:gosec // inputs under 4 GiB
@@ -222,13 +299,12 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 		return got, capped, pushed, err
 	}
 	// A push after finish: stream-finished.
-	ptr, l := h.lower([]byte("x"))
-	ret = h.call(n.Push, handle, ptr, l)
+	ret, _ = h.push(n, handle, []byte("x"))
 	if h.b8(ret) != 1 || h.b8(ret+4) != witStreamFinished {
 		return nil, false, pushed, fmt.Errorf("push after finish: %d %d", h.b8(ret), h.b8(ret+4))
 	}
 	h.post(n.Push, ret)
-	h.call(n.Dtor, handle)
+	h.dtor(n, handle)
 	return got, false, pushed, nil
 }
 
@@ -238,14 +314,16 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 // it the answer moves with the origin, which prefixDrive undoes.
 func (h *streamHarness) prefixDrive(res string, chunks [][]byte, r *rand.Rand) (int64, error) {
 	n := h.names[res]
-	handle := h.call(n.Constructor)
+	handle := h.open(n)
 	var got []int64
 	pushed, origin := int64(0), int64(0)
 	for _, ch := range chunks {
-		ptr, l := h.lower(ch)
-		ret := h.call(n.Push, handle, ptr, l)
+		ret, read := h.push(n, handle, ch)
 		if h.b8(ret) == 1 {
 			return 0, fmt.Errorf("push: error %d", h.b8(ret+4))
+		}
+		if read >= 0 && read != len(ch) {
+			return 0, fmt.Errorf("push read %d bytes of its stream, of %d", read, len(ch))
 		}
 		kind, v := h.b8(ret+4), h.u32(ret+8)
 		h.post(n.Push, ret)
@@ -286,7 +364,7 @@ func (h *streamHarness) prefixDrive(res string, chunks [][]byte, r *rand.Rand) (
 		got = append(got, int64(h.u32(ret+8))+origin)
 	}
 	h.post(n.Finish, ret)
-	h.call(n.Dtor, handle)
+	h.dtor(n, handle)
 	switch len(got) {
 	case 0:
 		return -1, nil
@@ -300,14 +378,16 @@ func (h *streamHarness) prefixDrive(res string, chunks [][]byte, r *rand.Rand) (
 // match_func's end) its pushes and finish answered.
 func (h *streamHarness) oneShotDrive(res, field string, chunks [][]byte) ([]uint32, error) {
 	n := h.names[res]
-	handle := h.call(n.Constructor)
+	handle := h.open(n)
 	var got []uint32
 	small := field == "match_func" || field == "match_any"
 	for _, ch := range chunks {
-		ptr, l := h.lower(ch)
-		ret := h.call(n.Push, handle, ptr, l)
+		ret, read := h.push(n, handle, ch)
 		if h.b8(ret) == 1 {
 			return nil, fmt.Errorf("push: error")
+		}
+		if read >= 0 && read != len(ch) {
+			return nil, fmt.Errorf("push read %d bytes of its stream, of %d", read, len(ch))
 		}
 		var complete bool
 		switch {
@@ -348,7 +428,7 @@ func (h *streamHarness) oneShotDrive(res, field string, chunks [][]byte) ([]uint
 		return nil, fmt.Errorf("finish after finish: %d %d", h.b8(ret), h.b8(ret+4))
 	}
 	h.post(n.Finish, ret)
-	h.call(n.Dtor, handle)
+	h.dtor(n, handle)
 	sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
 	return got, nil
 }
@@ -367,8 +447,10 @@ func chunkings(in []byte) [][][]byte {
 }
 
 func TestComponentStreams(t *testing.T) {
-	runComponentStreams(t, componentStreamConfig, []string{`foo[0-9]+`, `a\w*z|a`, `(?:ab)+`},
-		[]string{"", "foo1", "foo1 foo22 x", "aaaaz ab abab foo7", "abab", strings.Repeat("a", 600) + "z" + strings.Repeat("a", 300)})
+	forWasi(t, func(t *testing.T, p3 bool) {
+		runComponentStreams(t, componentStreamConfig, []string{`foo[0-9]+`, `a\w*z|a`, `(?:ab)+`},
+			[]string{"", "foo1", "foo1 foo22 x", "aaaaz ab abab foo7", "abab", strings.Repeat("a", 600) + "z" + strings.Repeat("a", 300)}, p3)
+	})
 }
 
 // The same in Unicode mode, over multi-byte characters (valid UTF-8: Go is
@@ -377,26 +459,15 @@ func TestComponentStreamsUnicode(t *testing.T) {
 	cfg := strings.NewReplacer("'foo[0-9]+'", "'\\p{Cyrillic}+[0-9]'", "'a\\w*z|a'", "'ж[^,]*,|ж'", "'(?:ab)+'", "'(?:日本)+'",
 		"patterns: [a, b, c]", "patterns: [a, b, c]\n    unicode: true", "patterns: [a, c]", "patterns: [a, c]\n    unicode: true", "max_input_buffer: 8", "max_input_buffer: 16").Replace(componentStreamConfig)
 	cfg = strings.ReplaceAll(cfg, "    regexp:", "    unicode: true\n    regexp:")
-	runComponentStreams(t, cfg, []string{`\p{Cyrillic}+[0-9]`, `ж[^,]*,|ж`, `(?:日本)+`},
-		[]string{"", "имя7", "жжж, имя1 日本日本 ж", "日本語,ж日本", strings.Repeat("ж", 300) + "," + strings.Repeat("ж", 100)})
+	forWasi(t, func(t *testing.T, p3 bool) {
+		runComponentStreams(t, cfg, []string{`\p{Cyrillic}+[0-9]`, `ж[^,]*,|ж`, `(?:日本)+`},
+			[]string{"", "имя7", "жжж, имя1 日本日本 ж", "日本語,ж日本", strings.Repeat("ж", 300) + "," + strings.Repeat("ж", 100)}, p3)
+	})
 }
 
-func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string) {
+func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string, p3 bool) {
 	t.Helper()
-	var cfg config.BuildConfig
-	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	core, _, err := component.Core(cfg, nil)
-	if err != nil {
-		t.Fatalf("component core: %v", err)
-	}
-	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, inst, mem := instantiateCore(t, core)
-	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	h := newStreamHarness(t, cfgYAML, p3)
 	var pats []*regexp.Regexp
 	for _, p := range patterns {
 		pats = append(pats, regexp.MustCompile(p))
@@ -514,24 +585,14 @@ func runComponentStreams(t *testing.T, cfgYAML string, patterns, inputs []string
 // writes no id at it. It wrote the completing push's ids there — past the end
 // of a list allocated for none, over the allocator's next block.
 func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
-	var cfg config.BuildConfig
-	if err := yaml.Unmarshal([]byte(componentStreamConfig), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	core, _, err := component.Core(cfg, nil)
-	if err != nil {
-		t.Fatalf("component core: %v", err)
-	}
-	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, inst, mem := instantiateCore(t, core)
-	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
-	n := names["ssl"]
-	handle := h.call(n.Constructor)
-	ptr, l := h.lower([]byte("ab foo1 a x"))
-	ret := h.call(n.Push, handle, ptr, l)
+	forWasi(t, testComponentStreamAllFinishAfterComplete)
+}
+
+func testComponentStreamAllFinishAfterComplete(t *testing.T, p3 bool) {
+	h := newStreamHarness(t, componentStreamConfig, p3)
+	n := h.names["ssl"]
+	handle := h.open(n)
+	ret, _ := h.push(n, handle, []byte("ab foo1 a x"))
 	if h.b8(ret) != 0 || h.b8(ret+12) != 1 || h.u32(ret+8) != 3 {
 		t.Fatalf("push: %v, want 3 ids and complete", h.mem.UnsafeData(h.store)[ret:ret+16])
 	}
@@ -545,7 +606,7 @@ func TestComponentStreamAllFinishAfterComplete(t *testing.T) {
 		t.Errorf("finish wrote the ids 0, 1, 2 at its empty list %d", p)
 	}
 	h.post(n.Finish, ret)
-	h.call(n.Dtor, handle)
+	h.dtor(n, handle)
 }
 
 // A one-shot stream's push after finish answers err(stream-finished) — an
@@ -561,41 +622,33 @@ func TestComponentStreamPushAfterFinish(t *testing.T) {
     streaming: true
 sets:
 `, 1)
-	var cfg config.BuildConfig
-	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	core, _, err := component.Core(cfg, nil)
-	if err != nil {
-		t.Fatalf("component core: %v", err)
-	}
-	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, inst, mem := instantiateCore(t, core)
-	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
+	forWasi(t, func(t *testing.T, p3 bool) {
+		testComponentStreamPushAfterFinish(t, cfgYAML, p3)
+	})
+}
+
+func testComponentStreamPushAfterFinish(t *testing.T, cfgYAML string, p3 bool) {
+	h := newStreamHarness(t, cfgYAML, p3)
 	for _, c := range []struct {
 		fn  string
 		off int32 // the error payload's offset
 	}{{"am", 1}, {"pm", 4}, {"ssa", 4}, {"ssl", 4}, {"sma", 1}, {"sml", 4}} {
-		n, ok := names[c.fn]
+		n, ok := h.names[c.fn]
 		if !ok {
 			t.Fatalf("%s: no resource", c.fn)
 		}
-		handle := h.call(n.Constructor)
+		handle := h.open(n)
 		ret := h.call(n.Finish, handle)
 		if h.b8(ret) != 0 {
 			t.Fatalf("%s finish: error %d", c.fn, h.b8(ret+4))
 		}
 		h.post(n.Finish, ret)
-		ptr, l := h.lower([]byte("foo1"))
-		ret = h.call(n.Push, handle, ptr, l)
+		ret, _ = h.push(n, handle, []byte("foo1"))
 		if h.b8(ret) != 1 || h.b8(ret+c.off) != 3 {
 			t.Errorf("%s push after finish: %v, want err(stream-finished)", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16])
 		}
 		h.post(n.Push, ret)
-		h.call(n.Dtor, handle)
+		h.dtor(n, handle)
 	}
 }
 
@@ -603,32 +656,30 @@ sets:
 // answers out-of-memory with nothing taken, and a smaller push afterwards is
 // taken (D10 (b)); the stream is not dead.
 func TestComponentStreamOutOfMemory(t *testing.T) {
-	cfgYAML := "max_memory: 1500KB\n" + componentStreamConfig
-	var cfg config.BuildConfig
-	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {
-		t.Fatal(err)
+	forWasi(t, testComponentStreamOutOfMemory)
+}
+
+func testComponentStreamOutOfMemory(t *testing.T, p3 bool) {
+	h := newStreamHarness(t, "max_memory: 1500KB\n"+componentStreamConfig, p3)
+	n := h.names["af"]
+	handle := h.open(n)
+	// Under 0.2 the chunk is lowered into the component's memory beside the
+	// input buffer it is copied to; under 0.3.0 it is read straight into that
+	// buffer, so 900 KB fits and the chunk must be larger to overflow.
+	size := 900 << 10
+	if p3 {
+		size = 1400 << 10
 	}
-	core, _, err := component.Core(cfg, nil)
-	if err != nil {
-		t.Fatalf("component core: %v", err)
-	}
-	_, _, names, _, _, err := generate.ComponentArtifactsWithSets(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, inst, mem := instantiateCore(t, core)
-	h := &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names}
-	n := names["af"]
-	handle := h.call(n.Constructor)
-	big := []byte(strings.Repeat("x", 900<<10))
-	ptr, l := h.lower(big)
-	ret := h.call(n.Push, handle, ptr, l)
+	big := []byte(strings.Repeat("x", size))
+	ret, read := h.push(n, handle, big)
 	if h.b8(ret) != 1 || h.b8(ret+4) != 0 {
 		t.Fatalf("a push past max_memory: %v", h.mem.UnsafeData(h.store)[ret:ret+12])
 	}
+	if read > 0 {
+		t.Errorf("a push answering out-of-memory read %d bytes of its stream", read)
+	}
 	h.post(n.Push, ret)
-	ptr, l = h.lower([]byte("foo12 "))
-	ret = h.call(n.Push, handle, ptr, l)
+	ret, _ = h.push(n, handle, []byte("foo12 "))
 	if h.b8(ret) != 0 || h.b8(ret+4) != 0 || h.u32(ret+8) != 6 {
 		t.Fatalf("the push after it: %v", h.mem.UnsafeData(h.store)[ret:ret+12])
 	}
@@ -638,7 +689,7 @@ func TestComponentStreamOutOfMemory(t *testing.T) {
 		t.Fatalf("next: %v", h.mem.UnsafeData(h.store)[ret:ret+16])
 	}
 	h.post(n.Next, ret)
-	h.call(n.Dtor, handle)
+	h.dtor(n, handle)
 }
 
 // TestUnicodeModeOutputKindsStreams is TestUnicodeModeOutputKinds for

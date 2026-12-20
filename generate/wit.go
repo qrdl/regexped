@@ -226,7 +226,7 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				if c.kind == witKindStreamGroups {
 					step = "groups-step"
 				}
-				f.sig = streamResource(kebab, shape, step)
+				f.sig = streamResource(kebab, shape, step, cfg.WasiP3())
 			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
@@ -310,7 +310,7 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 		return "", nil, nil, nil, "", err
 	}
 	prefix = interfacePrefix(pkg, cfg.WitVersion)
-	resources := resourceNamesFrom(prefix, funcs)
+	resources := resourceNamesFrom(prefix, funcs, cfg.WasiP3())
 	// A streaming set's capabilities are stream resources too, keyed by
 	// their configured names, in the sets interface.
 	setsPrefix := setsInterfacePrefix(pkg, cfg.WitVersion)
@@ -319,7 +319,7 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 			if resources == nil {
 				resources = map[string]PatternResourceNames{}
 			}
-			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field)
+			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field, cfg.WasiP3())
 		}
 	}
 	return renderWit(cfg, pkg, world, funcs, sets),
@@ -388,11 +388,21 @@ type PatternResourceNames struct {
 	Push   string
 	Finish string
 	Rebase string
+	// InputStream marks a stream resource under `wasi: 0.3.0`: its
+	// constructor takes the input's reading end and its push the chunk's
+	// length. StreamRead, StreamCancelRead and StreamDropReadable are the
+	// fields of the canon builtins it reads that stream with, imported from
+	// ResourceImport; the `-0` is the stream's place among the types the
+	// constructor names.
+	InputStream        bool
+	StreamRead         string
+	StreamCancelRead   string
+	StreamDropReadable string
 }
 
 // resourceNamesFrom builds the per-resource name table for the iterating
 // exports, keyed by the config's own func name.
-func resourceNamesFrom(prefix string, funcs []witFunc) map[string]PatternResourceNames {
+func resourceNamesFrom(prefix string, funcs []witFunc, p3 bool) map[string]PatternResourceNames {
 	var out map[string]PatternResourceNames
 	for _, f := range funcs {
 		if !f.kind.iterates() {
@@ -402,7 +412,7 @@ func resourceNamesFrom(prefix string, funcs []witFunc) map[string]PatternResourc
 			out = map[string]PatternResourceNames{}
 		}
 		if f.kind.stream() {
-			out[f.origin] = streamResourceNames(prefix, f.kebab, f.field)
+			out[f.origin] = streamResourceNames(prefix, f.kebab, f.field, p3)
 			continue
 		}
 		out[f.origin] = PatternResourceNames{
@@ -528,8 +538,9 @@ func streamDoc(field string) string {
 }
 
 // streamResource is a stream resource's WIT; step is the find stream's step
-// type.
-func streamResource(kebab, field, step string) string {
+// type. p3 (wasi: 0.3.0): the constructor takes the input's reading end and
+// push the length of the chunk the caller has started writing to it.
+func streamResource(kebab, field, step string, p3 bool) string {
 	var push, finish string
 	rebase := false
 	switch field {
@@ -547,7 +558,15 @@ func streamResource(kebab, field, step string) string {
 		push, finish = "result<ids-push, error-code>", "result<list<u32>, error-code>"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+	if p3 {
+		fmt.Fprintf(&b, "    resource %s {\n"+
+			"        /// data: the input. Its writer starts writing a chunk, then calls push.\n"+
+			"        constructor(data: stream<u8>);\n"+
+			"        /// Takes the chunk being written to data, at most len bytes.\n"+
+			"        push: func(len: u32) -> %s;\n", kebab, push)
+	} else {
+		fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+	}
 	if config.IsFindStreamField(field) {
 		fmt.Fprintf(&b, "        next: func() -> result<%s, error-code>;\n", step)
 	}
@@ -560,12 +579,18 @@ func streamResource(kebab, field, step string) string {
 }
 
 // streamResourceNames is a stream resource's canonical names.
-func streamResourceNames(prefix, kebab, field string) PatternResourceNames {
+func streamResourceNames(prefix, kebab, field string, p3 bool) PatternResourceNames {
 	n := PatternResourceNames{Stream: true, Field: field,
 		Constructor: prefix + "#[constructor]" + kebab,
 		Push:        prefix + "#[method]" + kebab + ".push",
 		Finish:      prefix + "#[method]" + kebab + ".finish",
 		Dtor:        prefix + "#[dtor]" + kebab, ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + kebab}
+	if p3 {
+		n.InputStream = true
+		n.StreamRead = "[async-lower][stream-read-0][constructor]" + kebab
+		n.StreamCancelRead = "[stream-cancel-read-0][constructor]" + kebab
+		n.StreamDropReadable = "[stream-drop-readable-0][constructor]" + kebab
+	}
 	if config.IsFindStreamField(field) {
 		n.Next = prefix + "#[method]" + kebab + ".next"
 	}

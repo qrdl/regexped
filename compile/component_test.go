@@ -2,6 +2,7 @@ package compile
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -138,7 +139,7 @@ func TestComponentAdaptersSelection(t *testing.T) {
 	compiled := compileForTest(t, entries)
 	names := canonicalNames(entries)
 
-	got := componentAdapters(compiled, names, nil, 0)
+	got := componentAdapters(compiled, names, nil, 0, 0)
 	if len(got) != 3 {
 		t.Fatalf("got %d adapters, want 3: %+v", len(got), got)
 	}
@@ -157,11 +158,11 @@ func TestComponentAdaptersSelection(t *testing.T) {
 
 	// Drop one name: that function keeps its raw export and gains no adapter.
 	delete(names, "f")
-	if got := componentAdapters(compiled, names, nil, 0); len(got) != 2 {
+	if got := componentAdapters(compiled, names, nil, 0, 0); len(got) != 2 {
 		t.Errorf("with one name missing, got %d adapters, want 2", len(got))
 	}
 	// No names at all: no adapters.
-	if got := componentAdapters(compiled, nil, nil, 0); len(got) != 0 {
+	if got := componentAdapters(compiled, nil, nil, 0, 0); len(got) != 0 {
 		t.Errorf("with no names, got %d adapters", len(got))
 	}
 }
@@ -1036,8 +1037,21 @@ func streamResourceNamesForTest(prefix, name, field string) ComponentPatternReso
 // set's find and its four one-shot capabilities, beside a whole-input export
 // — assembles into a VALID core module with each resource's exports, and only
 // those: a one-shot stream has no next, and only find and match_func rebase.
-// (tools/fuzz drives them: TestComponentStreams.)
+// Under wasi 0.2 and 0.3.0 (each stream resource then imports its input
+// stream's read, cancel-read and drop-readable built-ins), with the set and
+// without it (the pattern assembler). (tools/fuzz drives them:
+// TestComponentStreams.)
 func TestComponentStreamsAssembleAndValidate(t *testing.T) {
+	for _, p3 := range []bool{false, true} {
+		for _, withSet := range []bool{true, false} {
+			t.Run(fmt.Sprintf("p3=%v set=%v", p3, withSet), func(t *testing.T) {
+				testComponentStreamsAssembleAndValidate(t, p3, withSet)
+			})
+		}
+	}
+}
+
+func testComponentStreamsAssembleAndValidate(t *testing.T, p3, withSet bool) {
 	on := config.StreamingConfig{On: true}
 	unb, err := config.ParseMemorySize("64KiB")
 	if err != nil {
@@ -1070,6 +1084,23 @@ func TestComponentStreamsAssembleAndValidate(t *testing.T) {
 		"s_many":     streamResourceNamesForTest(sets, "s_many", "match_any"),
 		"s_mall":     streamResourceNamesForTest(sets, "s_mall", "match_all"),
 	}
+	if !withSet {
+		cfg.Sets = nil
+		for _, k := range []string{"s_find", "s_any", "s_all", "s_many", "s_mall"} {
+			delete(resources, k)
+		}
+	}
+	if p3 {
+		cfg.Wasi = config.WasiP3
+		for name, r := range resources {
+			k := strings.ReplaceAll(name, "_", "-")
+			r.InputStream = true
+			r.StreamRead = "[async-lower][stream-read-0][constructor]" + k
+			r.StreamCancelRead = "[stream-cancel-read-0][constructor]" + k
+			r.StreamDropReadable = "[stream-drop-readable-0][constructor]" + k
+			resources[name] = r
+		}
+	}
 	names := map[string]string{"plain_match": pat + "#plain-match"}
 	core, _, err := CompileFileComponent(cfg, pat, names, resources, nil, nil)
 	if err != nil {
@@ -1078,8 +1109,14 @@ func TestComponentStreamsAssembleAndValidate(t *testing.T) {
 	validateWASM(t, core)
 	s := string(core)
 	for name, r := range resources {
-		for _, want := range []string{r.Constructor, r.Push, r.Finish, r.Dtor, r.ResourceNew,
-			"cabi_post_" + r.Push, "cabi_post_" + r.Finish} {
+		wants := []string{r.Constructor, r.Push, r.Finish, r.Dtor, r.ResourceNew,
+			"cabi_post_" + r.Push, "cabi_post_" + r.Finish}
+		if p3 {
+			wants = append(wants, r.StreamRead, r.StreamCancelRead, r.StreamDropReadable)
+		} else if strings.Contains(s, "[stream-read-0]") {
+			t.Errorf("a 0.2 core imports a stream built-in")
+		}
+		for _, want := range wants {
 			if !strings.Contains(s, want) {
 				t.Errorf("%s: no %q", name, want)
 			}

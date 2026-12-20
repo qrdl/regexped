@@ -90,15 +90,101 @@ func compileCore(t *testing.T, core []byte) *wasmtime.Module {
 // instantiateCoreModule is instantiateCore over a compiled module.
 func instantiateCoreModule(t *testing.T, mod *wasmtime.Module) (*wasmtime.Store, *wasmtime.Instance, *wasmtime.Memory) {
 	t.Helper()
+	store, inst, mem, _ := instantiateCoreModulePipes(t, mod)
+	return store, inst, mem
+}
+
+// streamPipes stands in the stream builtins a wasi 0.3.0 component's stream
+// resources import: each reading end is a pipe whose WRITE the test starts
+// before a push (write) and withdraws after it (cancelWrite), as a stub does;
+// the component's read copies from the waiting write into its memory.
+type streamPipes struct {
+	t       *testing.T
+	next    int32
+	pending map[int32][]byte // the bytes of the waiting write, per reading end
+	taken   map[int32]int    // what reads took of the current write
+	dropped map[int32]bool
+}
+
+// open is a new pipe's reading end.
+func (p *streamPipes) open() int32 {
+	p.next++
+	h := 1<<20 + p.next
+	p.pending[h], p.taken[h] = nil, 0
+	return h
+}
+
+// write starts a write of chunk on the pipe h.
+func (p *streamPipes) write(h int32, chunk []byte) {
+	p.pending[h], p.taken[h] = chunk, 0
+}
+
+// cancelWrite withdraws the write and answers the bytes the reads took.
+func (p *streamPipes) cancelWrite(h int32) int {
+	n := p.taken[h]
+	p.pending[h], p.taken[h] = nil, 0
+	return n
+}
+
+// read is the async-lowered stream.read: what the waiting write holds, up to
+// n, copied to ptr and COMPLETED (count << 4); BLOCKED (−1) with no write
+// waiting. A zero-length read is refused: the adapters never make one.
+func (p *streamPipes) read(c *wasmtime.Caller, h, ptr, n int32) int32 {
+	if _, ok := p.pending[h]; !ok || p.dropped[h] {
+		p.t.Errorf("stream.read on %d: not an open reading end", h)
+		return 1 // DROPPED, count 0
+	}
+	if n <= 0 {
+		p.t.Errorf("stream.read on %d of %d bytes", h, n)
+		return 0
+	}
+	w := p.pending[h]
+	if len(w) == 0 {
+		return -1
+	}
+	k := min(int(n), len(w))
+	copy(c.GetExport("memory").Memory().UnsafeData(c)[ptr:], w[:k])
+	p.pending[h] = w[k:]
+	p.taken[h] += k
+	return int32(k) << 4 //nolint:gosec // short chunks
+}
+
+// instantiateCoreModulePipes is instantiateCoreModule that also answers the
+// stream builtins a wasi 0.3.0 component imports, through the pipes it
+// returns; every other import is `[resource-new]`, the identity.
+func instantiateCoreModulePipes(t *testing.T, mod *wasmtime.Module) (*wasmtime.Store, *wasmtime.Instance, *wasmtime.Memory, *streamPipes) {
+	t.Helper()
 	engine, _ := sharedEngine()
 	store := wasmtime.NewStore(engine)
 	store.SetEpochDeadline(1 << 40)
+	pipes := &streamPipes{t: t, pending: map[int32][]byte{}, taken: map[int32]int{}, dropped: map[int32]bool{}}
 	var externs []wasmtime.AsExtern
 	for _, imp := range mod.Imports() {
 		if imp.Type().FuncType() == nil {
 			t.Fatalf("unexpected non-function import %v", imp.Name())
 		}
-		externs = append(externs, wasmtime.WrapFunc(store, func(rep int32) int32 { return rep }))
+		name := ""
+		if imp.Name() != nil {
+			name = *imp.Name()
+		}
+		switch {
+		case strings.HasPrefix(name, "[async-lower][stream-read-"):
+			externs = append(externs, wasmtime.WrapFunc(store, pipes.read))
+		case strings.HasPrefix(name, "[stream-cancel-read-"):
+			// Reached only after a BLOCKED read: nothing was read, CANCELLED.
+			externs = append(externs, wasmtime.WrapFunc(store, func(int32) int32 { return 2 }))
+		case strings.HasPrefix(name, "[stream-drop-readable-"):
+			externs = append(externs, wasmtime.WrapFunc(store, func(h int32) {
+				if pipes.dropped[h] {
+					t.Errorf("stream %d's reading end dropped twice", h)
+				}
+				pipes.dropped[h] = true
+			}))
+		case strings.HasPrefix(name, "[stream-"), strings.HasPrefix(name, "[async-lower]"):
+			t.Fatalf("a stream builtin the harness does not stand in: %s", name)
+		default:
+			externs = append(externs, wasmtime.WrapFunc(store, func(rep int32) int32 { return rep }))
+		}
 	}
 	inst, err := wasmtime.NewInstance(store, mod, externs)
 	if err != nil {
@@ -108,7 +194,7 @@ func instantiateCoreModule(t *testing.T, mod *wasmtime.Module) (*wasmtime.Store,
 	if memExp == nil || memExp.Memory() == nil {
 		t.Fatal("component core module does not export its memory")
 	}
-	return store, inst, memExp.Memory()
+	return store, inst, memExp.Memory(), pipes
 }
 
 func (h *setHarness) fn(name string) *wasmtime.Func {
