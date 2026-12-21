@@ -82,8 +82,10 @@ func TestWasiInCodeRefusedFirst(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "new", "o.wasm")
 	var rep bytes.Buffer
+	_, _, coreErr := component.Core(comp, nil)
 	for name, err := range map[string]error{
 		"check":             Run(comp, &rep, compile.VerboseBrief, compile.VerbosePlain),
+		"component core":    coreErr,
 		"component compile": component.CmdCompileReport(comp, out, &rep, compile.VerboseBrief, compile.VerbosePlain),
 		"module compile":    compile.CmdCompileReport(mod, out, &rep, compile.VerboseBrief, compile.VerbosePlain),
 		"generate":          generate.CmdGenerateStub(config.BuildConfig{WasmFormat: "component", ImportModule: "m", Wasi: "0.3", StubFile: "s.rs", Patterns: stream}, filepath.Join(dir, "new", "s.rs")),

@@ -23,15 +23,7 @@ import (
 // push's COMPLETE, the stream errors (derived names: the abi constants') and
 // the allocator switch.
 func cStreamPreamble(cfg config.BuildConfig) string {
-	return cStreamPreambleBase() + cPendingStartsCap(cfg) + cInputClosed()
-}
-
-// cInputClosed is a wasi 0.3.0 component stream's own error, defined by every
-// stream header all the same (the API must not change with the wasi version
-// or the output kind; guarded: another header defines it too).
-func cInputClosed() string {
-	e := streamErrorNamed(inputClosed)
-	return fmt.Sprintf("#ifndef RX_ERR_INPUT_CLOSED\n#define RX_ERR_INPUT_CLOSED         (%d) /* push after the writer of the stream's input was dropped: nothing taken */\n#endif\n\n", e.code)
+	return cStreamPreambleBase() + cPendingStartsCap(cfg)
 }
 
 // cPendingStartsCap is the overlapping set find stream's own error, defined

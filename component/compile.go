@@ -132,6 +132,11 @@ func CmdCompileReport(cfg config.BuildConfig, output string, report io.Writer, l
 //
 // rep may be nil.
 func Core(cfg config.BuildConfig, rep *compile.Reporter) (core []byte, witText string, err error) {
+	// For a caller with a config built in code (the harnesses): a `wasi:`
+	// value WasiP3 does not know would silently build the 0.2 core.
+	if err := cfg.CheckWasi(); err != nil {
+		return nil, "", err
+	}
 	if !cfg.Component() {
 		return nil, "", fmt.Errorf("component.Core called for wasm_format: %q", cfg.WasmFormat)
 	}

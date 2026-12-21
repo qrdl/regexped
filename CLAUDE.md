@@ -1353,15 +1353,16 @@ wasi:          0.2                   # optional, component only: 0.2 (default, p
                                      #   chunk first); a raw one-shot push reads len, unchecked (documented).
                                      #   Every refusal is tested BEFORE the read (a refused push reads nothing);
                                      #   a read answering DROPPED is kept in the rep (rep + 4 past the stream
-                                     #   handle) and every later push of bytes answers input-closed (abi −19,
-                                     #   WIT case 9, 10 beside pending-starts-cap) without reading again —
-                                     #   a host traps on that. EVERY stream stub declares InputClosed /
-                                     #   RX_ERR_INPUT_CLOSED: the API does not change with wasi or the output
-                                     #   kind. push is an `async func` in the 0.3.0 WIT (a host-written
-                                     #   stream's read must wait; the core lift stays sync). A config built
+                                     #   handle) and every later push of bytes answers input-closed (WIT
+                                     #   case 9, 10 beside pending-starts-cap) without reading again —
+                                     #   a host traps on that. NO stub names input-closed: a stub keeps the
+                                     #   writer, so only a raw-WIT caller can get it (the 0.3.0 Rust and C
+                                     #   stubs map the case to StreamFinished / RX_ERR_STREAM_FINISHED).
+                                     #   push is a plain `func`: a stream the HOST writes (stdin's) is NOT
+                                     #   supported — see "Output kinds" for why. A config built
                                      #   in code takes p3/p2 too (WasiP3 reads the alias); any other value is
-                                     #   refused by compile, generate and check before any work
-                                     #   (BuildConfig.CheckWasi). A failed wasm-tools run on a 0.3.0
+                                     #   refused by compile, generate, check and component.Core before
+                                     #   any work (BuildConfig.CheckWasi). A failed wasm-tools run on a 0.3.0
                                      #   streaming config adds a hint naming wasm-tools 1.258.0 (1.215.0
                                      #   cannot encode stream<u8>). --verbose full: "(input: stream<u8>)"
                                      #   on each stream line, JSON `input`. The layout check
@@ -2231,23 +2232,41 @@ that same core module into a Component Model component:
   cut a one-shot chunk into such pieces, a find push takes no more; a push
   the core would refuse reads nothing (the find core's `push(a, 0, 0)` probe
   plus the position test); after the writer is dropped a push answers
-  `input-closed` (−19), declared by every stream stub of every kind and
-  version. Tests: tools/fuzz's harness plays the stream built-ins over pipes
+  `input-closed` — a WIT case only: no stub names it (a stub keeps the writer
+  and cannot receive it; the 0.3.0 Rust and C stubs map it to StreamFinished /
+  `RX_ERR_STREAM_FINISHED`), and `abi` has no number for it. Tests: tools/fuzz's harness plays the stream built-ins over pipes
   (`instantiateCoreModulePipes`) as strictly as a host — a read over 64 MiB,
   past memory or after DROPPED fails the test —, every component stream test runs both versions,
   FuzzStreamCuts builds half its component cases under 0.3.0, and TestStreamStubs
-  runs Rust (`wasm32-wasip3`: from `main`, inside a plain exported func, and
-  over stdin's own stream) and C guests under `wasmtime -S p3 -W
-  component-model-async` — LOCALLY only: CI has no wasmtime, so those legs skip
+  runs Rust (`wasm32-wasip3`: from `main` and inside a plain exported func)
+  and C guests under `wasmtime -S p3 -W
+  component-model-async` — each also pushes ONE match_func chunk of 65 MiB + 1
+  (taken whole, in two pieces) and the same chunk where its first piece fits
+  below 2³² − 1 and the whole does not (position overflow, nothing scanned) —
+  LOCALLY only: CI has no wasmtime, so those legs skip
   there (hand-run recipe in tools/README.md "Notes"; TODO 156); they also skip,
   saying why, on a wasmtime without `-S p3` or a `wasm-tools` below 1.258.0.
-  `push` is an `async func` in the 0.3.0 WIT (the core lifts it synchronously):
-  a read of a stream the HOST writes (stdin's) must wait for the host's cancel,
-  which traps in a caller that may not wait; while it waits the whole regexp
-  component waits. The Rust stub calls it through a plain import of the method
-  (`push_raw`), not the bindings' `async fn` (`block_on` cost +36% at 4 KiB
-  chunks); the C stub's import is plain already. Break-even against 0.2 about 768 B chunks, 0.36-0.41×
-  the time at 64 KiB (docs/component.md).
+  `TestInputClosedCaseIsItsPlaceInTheWIT` (generate) pins `input-closed`'s and
+  `pending-starts-cap`'s places in the WIT enum against `inputClosedCase`, the
+  C stub's case numbers and the Rust stub's StreamFinished arm. The 0.3.0 C stub keeps a match_func stream's
+  position in `a[1]`: `cOneShotPieces` panics at generation if the state block
+  is 8 bytes or less.
+  `push` is a plain `func` and reads only what is already written. A stream
+  the HOST writes (stdin's, handed to the constructor) is NOT supported, and
+  that was decided on measurements (2026-12-21; docs/component.md has the
+  note): its read may find nothing and must wait, which only an `async func`
+  may do, and wasmtime 52 runs every call of an async-TYPED func through its
+  task scheduler — about 1.3 µs more per push, the stubs' pushes too (find at
+  256 B chunks 3.3 → 7.8 ns/byte; sync lift, callback lift and the bindings'
+  `async fn` all cost the same). The gain was small: a 16 MiB log on stdin,
+  against a guest that reads stdin itself and pushes through the stub, 5-20%
+  faster at 16-64 KiB reads, 14-21% slower at 4 KiB, 2.9× slower at 1 KiB; and
+  the caller never sees the bytes, so it suits only match / no-match and
+  matched-pattern answers. Leaving a read pending in a plain push (no cancel)
+  reads correctly but cannot be shut down: a stream with a pending read cannot
+  be dropped or cancelled from a plain func. `push` was an `async func`
+  between two commits of the wasip3 branch, never released. Break-even against
+  0.2 about 768 B chunks, 0.36-0.41× the time at 64 KiB (docs/component.md).
 - **A `wasm_format: module` build is byte-identical to what it always was**, and
   that is the gate: `make byteident`, plus `component/byteident_test.go` pinning
   the component CORE module's bytes (not the wrapped component, whose bytes

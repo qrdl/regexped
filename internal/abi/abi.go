@@ -443,10 +443,6 @@ const (
 	// more pending match starts than its unbounded_buffer allows (the
 	// memory they take, 16 bytes each). FATAL: the stream is dead.
 	StreamPendingStartsCap = -18
-	// StreamInputClosed: a `wasi: 0.3.0` component stream's push with bytes
-	// to read after the writer of its input stream was dropped; nothing
-	// taken. The component answers it, never the module.
-	StreamInputClosed = -19
 )
 
 // StreamPieceBytes is the most a `wasi: 0.3.0` component stream reads in one

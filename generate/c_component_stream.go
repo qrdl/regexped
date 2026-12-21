@@ -38,14 +38,17 @@ static int rx_stream_err_(unsigned char code) {
 `
 
 // cComponentStreamErrOf is cComponentStreamErr for cfg: the overlapping set
-// find stream's case and input-closed only where the WIT has them.
+// find stream's case and input-closed only where the WIT has them. The
+// header has no name for input-closed (push after the input's writer was
+// dropped): the stub keeps the writer for the stream's life, so it cannot
+// receive it, and RX_ERR_STREAM_FINISHED stands for it.
 func cComponentStreamErrOf(cfg config.BuildConfig) string {
 	psc := ""
 	if cfg.AnyOverlappingStream() {
 		psc = "    case 9: return RX_ERR_PENDING_STARTS_CAP;\n"
 	}
 	if cfg.WasiP3() {
-		psc += fmt.Sprintf("    case %d: return RX_ERR_INPUT_CLOSED;\n", inputClosedCase(cfg))
+		psc += fmt.Sprintf("    case %d: return RX_ERR_STREAM_FINISHED;\n", inputClosedCase(cfg))
 	}
 	return strings.Replace(cComponentStreamErr, "{PSC}", psc, 1)
 }
@@ -112,9 +115,9 @@ extern int %snew(void);
 	case "find_func", "groups_func", "find":
 		b.WriteString(r.Replace(cStreamP3(cComponentFindStream(f, field == "find", sz, p3), p3)))
 	case "match_func":
-		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3), p3, true)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3), sz, p3, true)))
 	default:
-		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(cComponentIDStream(field, sz), p3), p3, false)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(cComponentIDStream(field, sz), p3), sz, p3, false)))
 	}
 	if p3 {
 		b.WriteString(r.Replace(`/* The writing end, then the resource; cleared, so a second close does
@@ -178,14 +181,19 @@ func cStreamP3(src string, p3 bool) string {
 // match_func stream (pos) keeps its position — the bytes taken since open
 // or rebase, in a[1], which a component's stream leaves free — and answers
 // position-overflow for the whole chunk, as the component does for one
-// piece, before any byte is scanned.
-func cOneShotPieces(src string, p3, pos bool) string {
+// piece, before any byte is scanned. a has a second word only when the state
+// block (sz) is over 8 bytes, as a match_func stream's is: a smaller one is
+// refused here, where the stub would write past the array.
+func cOneShotPieces(src string, sz *compile.StreamSize, p3, pos bool) string {
 	if !p3 {
 		return src
 	}
 	piece := fmt.Sprint(abi.StreamPieceBytes)
 	check, count := "", ""
 	if pos {
+		if sz != nil && (sz.StateBytes+7)/8 < 2 {
+			panic(fmt.Sprintf("generate: a match_func stream's state block is %d bytes: the wasi 0.3.0 C stub keeps the stream's position in a[1], which needs a block over 8 bytes", sz.StateBytes))
+		}
 		check = `    /* The position check of every piece, made for the whole chunk before
        the first: no piece is scanned when the chunk cannot be taken. */
     if (len > ` + piece + `u && !s->complete && !s->finished && s->a[1] + len > 0xFFFFFFFFu) {

@@ -38,7 +38,7 @@ func goStreamShared(cfg config.BuildConfig) string {
 		"{STEPNEED}", ns("StepNeedInput"), "{STEPDONE}", ns("StepDone"), "{SPAN}", ns("StreamSpan"),
 		"{EFIN}", ns("ErrStreamFinished"), "{EFLOOR}", ns("ErrBelowFloor"), "{EPOS}", ns("ErrPositionOverflow"),
 		"{ECAP}", ns("ErrUnboundedBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
-		"{ECLOSED}", ns("ErrInputClosed"), "{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd, "{EPSCVAR}", epscVar, "{EPSCCASE}", epscCase).Replace(`// {STEPKIND} is what a stream's Step yields.
+		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd, "{EPSCVAR}", epscVar, "{EPSCCASE}", epscCase).Replace(`// {STEPKIND} is what a stream's Step yields.
 type {STEPKIND} int
 
 const (
@@ -77,10 +77,6 @@ var (
 	{ENOW} = errors.New("{MSG:RebaseNotNow}")
 	// {EOLD}: a match attempt has been alive for more than 2 GiB. The stream is dead.
 	{EOLD} = errors.New("{MSG:AttemptTooOld}")
-	// {ECLOSED}: Push after the writer of the stream's input was dropped;
-	// nothing taken. Only a wasi 0.3.0 component answers it, which a Go stub
-	// never drives; declared so every stub's API is the same.
-	{ECLOSED} = errors.New("{MSG:InputClosed}")
 {EPSCVAR}	// {ESTATUS}: a stream status this stub does not know — the module was built from another config.
 	{ESTATUS} = errors.New("{STATUS}")
 )
@@ -99,8 +95,6 @@ func rxStreamError(code int32) error {
 		return {ENOW}
 	case {CODE:AttemptTooOld}:
 		return {EOLD}
-	case {CODE:InputClosed}:
-		return {ECLOSED}
 {EPSCCASE}	}
 	return {ESTATUS}
 }

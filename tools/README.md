@@ -41,8 +41,8 @@ root `Makefile` wraps the ones used as gates.
 - **The stream stubs on a real host are a hand run.** CI has no wasmtime, so
   `generate`'s `TestStreamStubs` and `TestStreamStubMemory` skip there: every
   stub language built, run and compared with Go, and the component legs under
-  `wasi: 0.2` and `0.3.0` (the 0.3.0 Rust guest from `main`, inside a plain
-  exported function, and reading stdin's own stream). Run them before a change
+  `wasi: 0.2` and `0.3.0` (the 0.3.0 Rust guest from `main` and inside a plain
+  exported function). Run them before a change
   to streams, components or `wasi:` is merged:
 
   ```

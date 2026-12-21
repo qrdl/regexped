@@ -351,9 +351,7 @@ free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,
 `StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
-`RebaseNotNow`, `AttemptTooOld`, `InputClosed` (only a `wasi: 0.3.0`
-component answers it; every stub declares it, so the API does not change with
-the output kind or the WASI version), and — only in a config with an
+`RebaseNotNow`, `AttemptTooOld`, and — only in a config with an
 overlapping streaming set — `PendingStartsCap`. A synchronous loop is
 [stream-errors](../examples/wasmtime/rust/stream-errors) (a `wasi: 0.3.0`
 component); an async one, with

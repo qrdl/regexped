@@ -143,18 +143,11 @@ var streamErrors = []streamError{
 	{"RebaseNotNow", abi.StreamRebaseNotNow, "regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte"},
 	{"AttemptTooOld", abi.StreamAttemptTooOld, "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
 	{"PendingStartsCap", abi.StreamPendingStartsCap, "regexped: the overlapping stream would hold more pending match starts than its unbounded_buffer allows; the stream is dead"},
-	{"InputClosed", abi.StreamInputClosed, "regexped: push after the writer of the stream's input was dropped; nothing taken"},
 }
 
 // pendingStartsCap is the stream error only an overlapping set find stream
 // answers: a config without one does not name it (cfg.AnyOverlappingStream).
 const pendingStartsCap = "PendingStartsCap"
-
-// inputClosed is the stream error only a `wasi: 0.3.0` component stream
-// answers. Every stream stub names it all the same: a stub's API must not
-// change with the wasi version or the output kind (a Rust match listing
-// every variant would break).
-const inputClosed = "InputClosed"
 
 // streamErrorNamed is streamErrors' entry called name.
 func streamErrorNamed(name string) streamError {

@@ -46,9 +46,6 @@ export const RX_ERR_POSITION_OVERFLOW: i32 = {CODE:PositionOverflow};
 export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = {CODE:UnboundedBufferCap};
 export const RX_ERR_REBASE_NOT_NOW: i32 = {CODE:RebaseNotNow};
 export const RX_ERR_ATTEMPT_TOO_OLD: i32 = {CODE:AttemptTooOld};
-/** Push after the writer of the stream's input was dropped: only a wasi 0.3.0
- *  component answers it; declared so every stub's API is the same. */
-export const RX_ERR_INPUT_CLOSED: i32 = {CODE:InputClosed};
 {PSC}
 `)
 }

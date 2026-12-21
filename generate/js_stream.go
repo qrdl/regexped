@@ -107,8 +107,7 @@ const _streamErrors = new Map([
     [{CODE:PositionOverflow}, '{MSG:PositionOverflow}'],
     [{CODE:UnboundedBufferCap}, '{MSG:UnboundedBufferCap}'],
     [{CODE:RebaseNotNow}, '{MSG:RebaseNotNow}'],
-    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],
-    [{CODE:InputClosed}, "{MSG:InputClosed}"],{PSC}
+    [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],{PSC}
 ]);
 // The exports, untyped: TS's WebAssembly.Exports is not callable.
 function _ex()/*: any */ { return _exp; }

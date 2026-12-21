@@ -767,8 +767,8 @@ func TestCmdCompileWasiP3(t *testing.T) {
 		t.Error("the 0.3.0 core imports a stream builtin for a find that does not stream")
 	}
 	// Line by line, doc lines aside: 0.2's constructor and push lines become
-	// 0.3.0's (push an async func, so a read of a host's stream may wait), the
-	// error enum gains input-closed; nothing else differs.
+	// 0.3.0's (push a plain func still: it never waits), the error enum gains
+	// input-closed; nothing else differs.
 	code := func(wit string) []string {
 		var out []string
 		for _, l := range strings.Split(wit, "\n") {
@@ -782,7 +782,7 @@ func TestCmdCompileWasiP3(t *testing.T) {
 	if len(rest3) != len(l2) {
 		t.Fatalf("0.3.0's WIT has %d lines past its doc lines, 0.2's %d:\n%s", len(rest3), len(l2), wit3)
 	}
-	for _, want := range []string{"input-closed —", "keep a chunk under 64 MiB", "/// data: the input.", "a caller that may not wait traps"} {
+	for _, want := range []string{"input-closed —", "keep a chunk under 64 MiB", "/// data: the input.", "a stream the host writes"} {
 		if !strings.Contains(wit3, want) {
 			t.Errorf("0.3.0's WIT does not say %q", want)
 		}
@@ -797,7 +797,7 @@ func TestCmdCompileWasiP3(t *testing.T) {
 		case strings.TrimSpace(l2[i]) == "constructor();" && strings.TrimSpace(rest3[i]) == "constructor(data: stream<u8>);":
 			ctors++
 		case strings.HasPrefix(strings.TrimSpace(l2[i]), "push: func(chunk: list<u8>)") &&
-			strings.TrimSpace(rest3[i]) == strings.Replace(strings.Replace(strings.TrimSpace(l2[i]), "chunk: list<u8>", "len: u32", 1), "push: func", "push: async func", 1):
+			strings.TrimSpace(rest3[i]) == strings.Replace(strings.TrimSpace(l2[i]), "chunk: list<u8>", "len: u32", 1):
 			pushes++
 		default:
 			t.Errorf("line %d: 0.2 %q, 0.3.0 %q", i+1, l2[i], rest3[i])
@@ -821,8 +821,11 @@ func TestCmdCompileWasiP3(t *testing.T) {
 	if n := strings.Count(string(printed), "constructor(data: stream<u8>);"); n != len(streams) {
 		t.Errorf("the component's interface has %d stream constructors, want %d:\n%s", n, len(streams), printed)
 	}
-	if n := strings.Count(string(printed), "push: async func(len: u32)"); n != len(streams) {
-		t.Errorf("the component's interface has %d async pushes, want %d:\n%s", n, len(streams), printed)
+	if n := strings.Count(string(printed), "push: func(len: u32)"); n != len(streams) {
+		t.Errorf("the component's interface has %d pushes of a length, want %d:\n%s", n, len(streams), printed)
+	}
+	if strings.Contains(string(printed), "async func") {
+		t.Errorf("the component's interface has an async func:\n%s", printed)
 	}
 }
 

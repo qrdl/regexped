@@ -193,7 +193,7 @@ func genCStubFilesCounted(entries []config.PatternEntry, importModule, hBasename
 	hb.WriteString(cTypesPreambleNotes(wantCache, anySearchBlock(sizes)))
 	for _, re := range entries {
 		if re.Streaming.On {
-			hb.WriteString(cStreamPreambleBase() + cInputClosed())
+			hb.WriteString(cStreamPreambleBase())
 			break
 		}
 	}

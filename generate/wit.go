@@ -593,10 +593,11 @@ func streamResource(kebab, field, step string, p3 bool) string {
 			"        /// Takes the chunk being written to data, at most len bytes: len is\n"+
 			"        /// the length of that write. Memory for len bytes is reserved before\n"+
 			"        /// they are read. A read too large for the host traps (wasmtime 52:\n"+
-			"        /// above 128 MiB by default): keep a chunk under 64 MiB. async: a\n"+
-			"        /// read of a stream the host writes (stdin) must wait for the host\n"+
-			"        /// to end it, and a caller that may not wait traps.\n"+
-			"        push: async func(len: u32) -> %s;\n", kebab, push)
+			"        /// above 128 MiB by default): keep a chunk under 64 MiB. The write\n"+
+			"        /// must be started before the call: a stream the host writes\n"+
+			"        /// (stdin's) is not supported — its read would have to wait, and\n"+
+			"        /// push may not.\n"+
+			"        push: func(len: u32) -> %s;\n", kebab, push)
 	} else {
 		fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
 	}

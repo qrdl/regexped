@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 )
@@ -1799,13 +1800,14 @@ func testComponentStreamStubsHaveIdenticalAPI(t *testing.T, wasi config.WasiVers
 			t.Errorf("component .c lacks %s", want)
 		}
 	}
-	// Every stream stub declares input-closed, though only a 0.3.0 component
-	// answers it: the API does not change with the wasi version.
-	if !strings.Contains(strings.Join(got, "\n"), "pub enum Error :: InputClosed") {
-		t.Error("the component Rust stub does not declare Error::InputClosed")
+	// No stub names the WIT's input-closed: a stub keeps its input's writer
+	// for the stream's life, so it cannot receive it (the 0.3.0 component
+	// stubs answer StreamFinished for it).
+	if strings.Contains(strings.Join(got, "\n"), "InputClosed") || strings.Contains(strings.Join(want, "\n"), "InputClosed") {
+		t.Error("a Rust stub's public API names InputClosed")
 	}
-	if !strings.Contains(componentH, "#define RX_ERR_INPUT_CLOSED") || !strings.Contains(moduleH, "#define RX_ERR_INPUT_CLOSED") {
-		t.Error("a C header does not define RX_ERR_INPUT_CLOSED")
+	if strings.Contains(componentH, "INPUT_CLOSED") || strings.Contains(moduleH, "INPUT_CLOSED") {
+		t.Error("a C header names RX_ERR_INPUT_CLOSED")
 	}
 	// Under 0.3.0 a push reads at most abi.StreamPieceBytes of its stream:
 	// a find stream's push hands over at most that much, a one-shot
@@ -1819,9 +1821,8 @@ func testComponentStreamStubsHaveIdenticalAPI(t *testing.T, wasi config.WasiVers
 		{componentC, "_push_piece_(s, buf + done, n)"},
 		{componentC, piece + "u"},
 		{componentRust, "chunk.len().min(" + piece + ")"},
-		// 0.3.0's push is an async func, called through a plain import.
-		{componentRust, "fn push_raw(&self, len: u32)"},
-		{componentRust, "|n| self.push_raw(n)"},
+		// 0.3.0's push takes the length of the write the stub started.
+		{componentRust, "|n| self.inner.push(n)"},
 		{componentH, "Run: wasmtime run -S p3 -W component-model-async <composed>.wasm"},
 	} {
 		if got := strings.Contains(c.src, c.what); got != (wasi == config.WasiP3) {
@@ -1950,6 +1951,95 @@ func TestWitSetStreamKebabPanicsOnDisagreement(t *testing.T) {
 		}
 	}()
 	witSetStreamKebab(witSet{}, "nope")
+}
+
+// The wasi 0.3.0 C stub keeps a match_func stream's position in a[1]: a state
+// block of 8 bytes or less gives the struct one word, and is refused at
+// generation. A stream that keeps no position, and a 0.2 stub, are not.
+func TestCOneShotPiecesNeedsASecondStateWord(t *testing.T) {
+	small := &compile.StreamSize{StateBytes: 8}
+	if got := cOneShotPieces("x", small, false, true); got != "x" {
+		t.Errorf("a 0.2 stub was changed: %q", got)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "a[1]") {
+			t.Errorf("no panic naming a[1] for an 8-byte state block: %v", r)
+		}
+	}()
+	cOneShotPieces("x", small, true, true)
+}
+
+// The error-code enum's case numbers are written in three places: the WIT's
+// enum line (errorCodeEnum), inputClosedCase — the number a wasi 0.3.0
+// component answers — and the C stub's `case` lines. Under wasi 0.3.0, with
+// and without an overlapping streaming set: input-closed's place in each
+// interface's enum is inputClosedCase, every stream resource carries it, and
+// the C stub reads that number as RX_ERR_STREAM_FINISHED (no stub names
+// input-closed: it cannot receive it), as the Rust stub does;
+// pending-starts-cap's place, where the enum has it, is the number the C stub
+// reads it at.
+func TestInputClosedCaseIsItsPlaceInTheWIT(t *testing.T) {
+	for _, overlapping := range []bool{false, true} {
+		cfg := streamParityCfg()
+		cfg.Wasi = config.WasiP3
+		cfg.Sets[0].Overlapping = overlapping
+		wit, _, res, _, _, err := ComponentArtifactsWithSets(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cStub := cComponentStreamErrOf(cfg)
+		enums := 0
+		for _, l := range strings.Split(wit, "\n") {
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "enum error-code { ") {
+				continue
+			}
+			enums++
+			cases := strings.Split(strings.TrimSuffix(strings.TrimPrefix(l, "enum error-code { "), " }"), ", ")
+			closed, psc := -1, -1
+			for i, c := range cases {
+				switch c {
+				case "input-closed":
+					closed = i
+				case "pending-starts-cap":
+					psc = i
+				}
+			}
+			if closed < 0 || uint32(closed) != inputClosedCase(cfg) { //nolint:gosec // a small index
+				t.Errorf("overlapping %v: input-closed is case %d of %q, inputClosedCase is %d", overlapping, closed, l, inputClosedCase(cfg))
+			}
+			if want := fmt.Sprintf("    case %d: return RX_ERR_STREAM_FINISHED;\n", closed); !strings.Contains(cStub, want) {
+				t.Errorf("overlapping %v: the C stub has no %q:\n%s", overlapping, want, cStub)
+			}
+			if (psc >= 0) != overlapping {
+				t.Errorf("overlapping %v: pending-starts-cap is case %d of %q", overlapping, psc, l)
+			}
+			if want := fmt.Sprintf("    case %d: return RX_ERR_PENDING_STARTS_CAP;\n", psc); overlapping && !strings.Contains(cStub, want) {
+				t.Errorf("the C stub has no %q:\n%s", want, cStub)
+			}
+		}
+		if enums != 2 {
+			t.Errorf("overlapping %v: %d error-code enums in the WIT, want 2 (matcher, sets):\n%s", overlapping, enums, wit)
+		}
+		streams := 0
+		for name, r := range res {
+			if !r.InputStream {
+				continue
+			}
+			streams++
+			if r.InputClosedCode != inputClosedCase(cfg) {
+				t.Errorf("overlapping %v: %s answers input-closed as %d, inputClosedCase is %d", overlapping, name, r.InputClosedCode, inputClosedCase(cfg))
+			}
+		}
+		if streams == 0 {
+			t.Errorf("overlapping %v: no resource takes its input as a stream", overlapping)
+		}
+		for _, iface := range []string{"matcher", "sets"} {
+			if want := iface + "::ErrorCode::InputClosed => Error::StreamFinished,\n"; !strings.Contains(rustComponentStreamErrors(iface, cfg), want) {
+				t.Errorf("overlapping %v: the Rust stub has no %q", overlapping, want)
+			}
+		}
+	}
 }
 
 // Every stream resource gets its canonical names: rebase where the kind has

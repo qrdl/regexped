@@ -32,7 +32,7 @@ The Makefile installs nothing. Install these first:
 | `wac` | a [release](https://github.com/bytecodealliance/wac/releases) (the `wac-cli-<platform>` binary, renamed to `wac`) on `PATH`, or `cargo install --locked wac-cli` |
 | `wasmtime` 49 or later, with `-S p3` | `curl https://wasmtime.dev/install.sh -sSf \| bash` — see [wasmtime.dev](https://wasmtime.dev) |
 
-Tested with Rust 1.100, `wasm-tools` 1.258.0, `wac` 0.11.0 and wasmtime 49.0.2.
+Tested with Rust 1.100, `wasm-tools` 1.264.0, `wac` 0.12.1 and wasmtime 52.0.0.
 
 | Target | What it does | Needs |
 |---|---|---|

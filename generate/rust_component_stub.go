@@ -73,15 +73,8 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 	}
 	inner += genRustComponentSetInner(cfg, sets)
 	if cfg.AnyStreaming() {
-		// The streams (rust_component_stream.go), with their sizes; imod is
-		// an interface's import name, a 0.3.0 push's plain import.
+		// The streams (rust_component_stream.go), with their sizes.
 		sizes := searchSizesFor(cfg)
-		imod := func(iface string) string {
-			if cfg.WitVersion != "" {
-				return "regexped:" + pkg + "/" + iface + "@" + cfg.WitVersion
-			}
-			return "regexped:" + pkg + "/" + iface
-		}
 		names := kebabNames(funcs)
 		for _, re := range cfg.Patterns {
 			if !re.Streaming.On {
@@ -89,13 +82,13 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 			}
 			for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 				if x[1] != "" {
-					inner += genRustComponentStream("matcher", imod("matcher"), x[0], x[1], names[x[1]], sizes[x[1]].Stream, cfg.WasiP3())
+					inner += genRustComponentStream("matcher", x[0], x[1], names[x[1]], sizes[x[1]].Stream, cfg.WasiP3())
 				}
 			}
 		}
 		for _, ws := range sets {
 			for _, c := range ws.streams {
-				inner += genRustComponentStream("sets", imod("sets"), c.field, c.origin, c.kebab, sizes[c.origin].Stream, cfg.WasiP3())
+				inner += genRustComponentStream("sets", c.field, c.origin, c.kebab, sizes[c.origin].Stream, cfg.WasiP3())
 			}
 		}
 	}

@@ -671,10 +671,11 @@ resource error-lines {
     /// Takes the chunk being written to data, at most len bytes: len is
     /// the length of that write. Memory for len bytes is reserved before
     /// they are read. A read too large for the host traps (wasmtime 52:
-    /// above 128 MiB by default): keep a chunk under 64 MiB. async: a
-    /// read of a stream the host writes (stdin) must wait for the host
-    /// to end it, and a caller that may not wait traps.
-    push: async func(len: u32) -> result<push-result, error-code>;
+    /// above 128 MiB by default): keep a chunk under 64 MiB. The write
+    /// must be started before the call: a stream the host writes
+    /// (stdin's) is not supported — its read would have to wait, and
+    /// push may not.
+    push: func(len: u32) -> result<push-result, error-code>;
     next: func() -> result<find-step, error-code>;
     finish: func() -> result<_, error-code>;
     rebase: func(origin: u32) -> result<_, error-code>;
@@ -683,11 +684,8 @@ resource error-lines {
 
 The generated Rust and C stubs keep their API; their `push` starts writing the
 caller's chunk to the stream FROM THE CALLER'S BYTES, calls `push(len)`, and
-the component reads what it takes straight into its own buffer. `push` is an
-`async func` (see "A stream the host writes" below); the stubs call it as a
-plain function — the Rust bindings would make it an `async fn` needing an
-executor for every call, +36% time at 4 KiB chunks — and it never waits for
-them, since their bytes are already written when it reads. What a push
+the component reads what it takes straight into its own buffer. `push` never
+waits: the stub's bytes are already written when it reads. What a push
 copies:
 
 | | `wasi: 0.2` | `wasi: 0.3.0` |
@@ -729,8 +727,8 @@ enables the same in its `Config`). The guest is built for it too: Rust with
 needs its default `async` feature), C as before — `clang` with no WASI 0.3
 support needed, the stream built-ins are plain imports the stub declares.
 `compile` needs a `wasm-tools` that encodes stream types: 1.215.0 cannot, and
-fails with a hint naming the version. Tested with wasmtime 49.0.2,
-`wasm-tools` 1.258.0, `wac` 0.11.0 and Rust 1.100. In a
+fails with a hint naming the version. Tested with wasmtime 52.0.0,
+`wasm-tools` 1.264.0, `wac` 0.12.1 and Rust 1.100. In a
 config with no streaming export `0.3.0` changes nothing, and `compile` warns.
 `wasi:` in a `wasm_format: module` config is a load error: a module imports no
 WASI and runs under every version.
@@ -767,25 +765,34 @@ bytes it leaves: they are never copied. What it must know:
   nothing taken — every later one too, without reading the stream again (a
   host traps on a read after the one that told it the writer was gone). A push
   of `len` 0 is not refused, and a stream already decided answers `complete`
-  first. `finish` still works.
+  first. `finish` still works. The Rust and C stubs have no name for
+  `input-closed`: a stub keeps the writer for as long as its stream lives, so
+  it cannot receive it (were it to, it answers its stream-finished error).
 
-**A stream the host writes** — stdin's, from `wasi:cli/stdin`'s
-`read-via-stream` — can be handed to the constructor directly: no copy in the
-guest at all. Then `push(len)` may find no bytes written yet; it reads what
-the host has written, up to `len`, and must wait for the host to end the read
-before it returns. That is why `push` is an `async func`, and it decides who
-can make such a call:
+**A stream the host writes is not supported.** Stdin's stream, from
+`wasi:cli/stdin`'s `read-via-stream`, could be handed to the constructor, so
+that the host's bytes reach the component with no copy in the guest. It was
+considered, built and measured, and left out:
 
-- **A caller that may wait** — a program's `main`, or an `async` export —
-  calls `push` as the bindings give it (Rust: `wit_bindgen::block_on(r.push(len))`),
-  then `next`, and pushes again; `taken(0)` means nothing had arrived. When
-  stdin ends, a push answers `input-closed`: call `finish`.
-- **A caller that may not wait** — a plain exported `func` — traps on such a
-  push ("cannot block a synchronous task before returning"). It can still use
-  the stubs, whose pushes never wait.
-- **While `push` waits, the whole regexp component waits with it**: every
-  other call into it — `next`, another stream — waits until `push` returns.
-  Other components keep running.
+- **Its use is limited.** The bytes never reach the caller, so a `find` or
+  `groups` stream reports positions in a text the program cannot read. It suits
+  only the capabilities that answer match or no match, or which patterns
+  matched (`match_func`, `match_any`, `match_all`, `scan_any`, `scan_all`).
+- **It is only slightly faster with large chunks, and slower with small
+  ones.** A 16 MiB log on stdin, wasmtime 52.0.0, against a guest that reads
+  stdin itself (`std::io::stdin().read`) and pushes the bytes through the
+  stub, the whole drive timed: 5% to 20% faster at reads of 16 KiB and
+  64 KiB, 14% to 21% slower at 4 KiB, 2.9× slower at 1 KiB.
+- **It would cost every push.** A read of a stream the host writes may find
+  no bytes yet and must wait for the host, and only an `async func` may wait.
+  wasmtime 52 runs every call of an `async func` through its task scheduler:
+  about 1.3 µs more per push, for the stubs' pushes too, which never wait.
+
+So `push` is a plain `func`, and it reads only what is already written. A
+program that takes its input from stdin reads it into a buffer of its own and
+pushes that, as [stream-errors](../examples/wasmtime/rust/stream-errors) does.
+Handing a host-written stream to the constructor traps at the first push that
+finds no bytes written ("cannot block a synchronous task before returning").
 
 ## Costs
 

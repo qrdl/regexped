@@ -367,9 +367,7 @@ nothing more can be reported. It copies the chunk, so the slice is free when it
 returns. `Close` is mandatory: it gives the stream's buffers back, and with
 `max_memory` set, their bytes to the count. The stream errors are `ErrOutOfMemory`, `ErrStreamFinished`,
 `ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`,
-`ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrInputClosed` (declared for the
-same API in every stub; only a `wasi: 0.3.0` component answers it, which a Go
-stub never drives), and — only in a config with an overlapping streaming set —
+`ErrRebaseNotNow`, `ErrAttemptTooOld`, and — only in a config with an overlapping streaming set —
 `ErrPendingStartsCap`; test with `errors.Is`. A stream behind
 goroutines and channels is [csv-stream](../examples/wasmtime/go/csv-stream);
 one stopped at its first answer, its reader cancelled, is

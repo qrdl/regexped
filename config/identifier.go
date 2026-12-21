@@ -690,8 +690,7 @@ var stubSharedSymbols = map[string][]string{
 	"as": {"SetMatch", "RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ITER_ERROR",
 		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE", "GROUP_UNSET",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
-		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP",
-		"RX_ERR_INPUT_CLOSED"},
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP"},
 	"c": {
 		"rx_match_t", "rx_group_t", "rx_set_match_t",
 		"RX_ERR_OUT_OF_MEMORY", "RX_ERR_MALFORMED_CACHE", "RX_ERR_OUT_OF_ORDER", "RX_ERR_NULL_ARG", "RX_ERR_RANGE",
@@ -699,7 +698,6 @@ var stubSharedSymbols = map[string][]string{
 		"RX_STREAM_DEFINED", "RX_STREAM_ALLOC", "RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE",
 		"RX_PUSH_COMPLETE", "RX_ERR_BLOCK_TOO_SMALL", "RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR",
 		"RX_ERR_POSITION_OVERFLOW", "RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP",
-		"RX_ERR_INPUT_CLOSED",
 		"rx_stream_copy_", "RX_STREAM_COPY_", "RX_STREAM_MOVE_",
 		"rx_stream_group_t", "RX_GROUP_UNSET",
 	},
@@ -814,13 +812,12 @@ var streamSharedSymbols = map[string][]string{
 	"rust": {"Step", "Pushed"},
 	"go": {"Step", "StepKind", "StepMatch", "StepNeedInput", "StepDone", "StreamSpan",
 		"ErrStreamFinished", "ErrBelowFloor", "ErrPositionOverflow", "ErrUnboundedBufferCap",
-		"ErrRebaseNotNow", "ErrAttemptTooOld", "ErrPendingStartsCap", "ErrInputClosed", "ErrStreamStatus"},
+		"ErrRebaseNotNow", "ErrAttemptTooOld", "ErrPendingStartsCap", "ErrStreamStatus"},
 	"js": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
 	"ts": {"STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE"},
 	"as": {"Step", "STEP_MATCH", "STEP_NEED_INPUT", "STEP_DONE", "PUSH_COMPLETE",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
-		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP",
-		"RX_ERR_INPUT_CLOSED"},
+		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD", "RX_ERR_PENDING_STARTS_CAP"},
 	"c": {"RX_STEP_MATCH", "RX_STEP_NEED_INPUT", "RX_STEP_DONE", "RX_PUSH_COMPLETE"},
 }
 

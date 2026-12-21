@@ -328,9 +328,7 @@ calls `_next` again with it; N is never freed while the stream lives. Errors:
 −12 stream finished, −13 below floor, −14 position overflow, −15
 unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
 −18 pending-starts cap (fatal; an overlapping set's `find` only, whose notes
-hold its pending match starts, 16 bytes each); −19, input closed, is no
-module's answer — the stubs' code for a `wasi: 0.3.0` component's
-`input-closed`;
+hold its pending match starts, 16 bytes each);
 a find stream answers −2 from no call of its own — out of memory is the
 caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
 2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a
@@ -425,9 +423,9 @@ while alive), `@24` A, then B 8-aligned after it, then a `find` stream's
   per-call chain (a one-shot stream). Every refusal is tested before the read,
   so a refused push reads nothing. A read that answers DROPPED sets the closed
   flag: the end is never read again, and a later push with bytes to read
-  answers `input-closed`. The WIT declares `push` an `async func` (a read of a
-  stream the host writes must wait for the host to end it); the core lifts it
-  synchronously.
+  answers `input-closed`. `push` is a plain `func`: it reads what is already
+  written and never waits, so the stream must be one the caller writes, not
+  the host (see [component.md](component.md#wasi-030-the-input-through-a-streamu8)).
 - Each such resource imports three built-ins from
   `[export]regexped:<pkg>/<interface>[@<ver>]`, AFTER every `[resource-new]`,
   so a 0.2 component's indices do not move:
