@@ -21,7 +21,7 @@
 - [Gcore FastEdge](fastedge.md) — CDN apps (embedded WASM, Rust stubs, merge workflow) and HTTP apps as components, in Rust, Go (componentize-go) and JavaScript (FastEdge JS SDK)
 
 **Component Model**
-- [Components](component.md) — `wasm_format: component`: the WIT interface, naming, versioning, stubs and costs
+- [Components](component.md) — `wasm_format: component`: the WIT interface, naming, versioning, WASI versions (WASIp2, WASIp3), stubs and costs
 
 **Sets**
 - [Pattern sets](sets.md) — multi-pattern composition, YAML schema, output format, frontend selection

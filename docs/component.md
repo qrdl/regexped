@@ -791,8 +791,8 @@ considered, built and measured, and left out:
 So `push` is a plain `func`, and it reads only what is already written. A
 program that takes its input from stdin reads it into a buffer of its own and
 pushes that, as [stream-errors](../examples/wasmtime/rust/stream-errors) does.
-Handing a host-written stream to the constructor traps at the first push that
-finds no bytes written ("cannot block a synchronous task before returning").
+Nothing stops a caller from handing a host-written stream to the constructor,
+but what `push` then does is not tested.
 
 ## Costs
 

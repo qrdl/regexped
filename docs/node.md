@@ -112,3 +112,16 @@ if (id !== null) {
 ```
 
 See [sets.md](sets.md) for the full `sets:` schema and output format.
+
+## Streaming examples
+
+Two examples read their input as a **stream**, in chunks, each match reported
+as soon as it is decided ([streaming.md](streaming.md)):
+
+- [`examples/node/log-accounts/`](../examples/node/log-accounts/): a streaming
+  `find_func` through the JS stub. `createReadStream` delivers a log in 4 KiB
+  chunks, an async generator pushes them, and a whole-input groups search
+  parses each line found.
+- [`examples/node/secrets-stream/`](../examples/node/secrets-stream/): a set's
+  `find` as a stream, from async Rust built for `wasm32-wasip2`. The regexp
+  side is a component composed with `wac`, and jco runs the result on Node.js.
