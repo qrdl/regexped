@@ -726,6 +726,24 @@ func TestCoreBuildsStreamingSet(t *testing.T) {
 // stream<u8> and their pushes a length, the core imports each one's read,
 // cancel-read and drop-readable builtins, and every other line of the WIT is
 // 0.2's. The component validates and prints with the stream types.
+// A config built in code with a `wasi:` value regexped does not build for is
+// refused by CmdCompileReport and Core before anything else, no tool needed.
+func TestUnknownWasiRefusedFirst(t *testing.T) {
+	cfg := coreSetCfg()
+	cfg.Wasi = "0.3"
+	const want = `wasi: "0.3" is not a WASI version`
+	if _, _, err := Core(cfg, nil); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("Core: %v, want %q", err, want)
+	}
+	out := filepath.Join(t.TempDir(), "new", "o.wasm")
+	if err := CmdCompileReport(cfg, out, nil, compile.VerboseBrief, compile.VerbosePlain); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("CmdCompileReport: %v, want %q", err, want)
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
+		t.Errorf("CmdCompileReport made %s before refusing: %v", filepath.Dir(out), err)
+	}
+}
+
 func TestCmdCompileWasiP3(t *testing.T) {
 	tool := needWasmToolsP3(t)
 	cfg := coreSetCfg()

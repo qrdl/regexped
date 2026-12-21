@@ -1371,6 +1371,16 @@ func TestWasiVersion(t *testing.T) {
 			t.Errorf("wasi: %s: err = %v, want %q", c.in, err, c.want)
 		}
 	}
+	// A config built in code: CheckWasi refuses what WasiP3 does not know,
+	// and passes every known spelling and the default.
+	for _, w := range []WasiVersion{"", WasiP2, WasiP3, "p2", "p3"} {
+		if err := (BuildConfig{Wasi: w}).CheckWasi(); err != nil {
+			t.Errorf("CheckWasi(%q): %v", w, err)
+		}
+	}
+	if err := (BuildConfig{Wasi: "0.3"}).CheckWasi(); err == nil || err.Error() != `wasi: "0.3" is not a WASI version regexped builds for: 0.2 (the default, also p2) or 0.3.0 (also p3)` {
+		t.Errorf(`CheckWasi("0.3"): %v`, err)
+	}
 	// A module config: refused at the key's line, whatever the value.
 	for _, v := range []string{"0.2", "0.3.0"} {
 		_, err := loadCfgSrc(t, "import_module: m\nwasi: "+v+"\n"+streamPattern)

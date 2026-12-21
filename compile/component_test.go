@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -1068,6 +1069,7 @@ func testComponentStreamsAssembleAndValidate(t *testing.T, p3, withSet bool) {
 				Streaming: config.StreamingConfig{On: true, MaxInputBuffer: mib, ResultsPerCall: 4}},
 			{Name: "c", Regexp: `foo[0-9]+`, MatchFunc: "plain_match"},
 			{Name: "d", Regexp: `(fo+)(?:([0-9])|x)?`, GroupsFunc: "fo_groups", Streaming: config.StreamingConfig{On: true, ResultsPerCall: 2}},
+			{Name: "e", Regexp: `ab+c`, MatchFunc: "pre_match", MatchPrefix: true, Streaming: on},
 		},
 		Sets: []config.SetConfig{{Name: "s", Patterns: config.PatternSelector{Names: []string{"b", "c"}},
 			Find: "s_find", ScanAny: "s_any", ScanAll: "s_all", MatchAny: "s_many", MatchAll: "s_mall", Streaming: on}},
@@ -1078,6 +1080,7 @@ func testComponentStreamsAssembleAndValidate(t *testing.T, p3, withSet bool) {
 		"mail_find":  streamResourceNamesForTest(pat, "mail_find", "find_func"),
 		"mail_match": streamResourceNamesForTest(pat, "mail_match", "match_func"),
 		"fo_groups":  streamResourceNamesForTest(pat, "fo_groups", "groups_func"),
+		"pre_match":  streamResourceNamesForTest(pat, "pre_match", "match_func"),
 		"s_find":     streamResourceNamesForTest(sets, "s_find", "find"),
 		"s_any":      streamResourceNamesForTest(sets, "s_any", "scan_any"),
 		"s_all":      streamResourceNamesForTest(sets, "s_all", "scan_all"),
@@ -1102,11 +1105,43 @@ func testComponentStreamsAssembleAndValidate(t *testing.T, p3, withSet bool) {
 		}
 	}
 	names := map[string]string{"plain_match": pat + "#plain-match"}
-	core, _, err := CompileFileComponent(cfg, pat, names, resources, nil, nil)
+	rep := &Reporter{}
+	core, _, err := CompileFileComponent(cfg, pat, names, resources, nil, rep)
 	if err != nil {
 		t.Fatalf("CompileFileComponent: %v", err)
 	}
 	validateWASM(t, core)
+	// The report names every stream's input: a stream<u8> under 0.3.0
+	// only, in the full text too.
+	rep.NoteCompile(cfg, core, true)
+	full := rep.Report(VerboseFull)
+	nStreams := 0
+	for _, x := range full.Patterns {
+		for _, st := range x.Streams {
+			nStreams++
+			if (st.Input == "stream<u8>") != p3 {
+				t.Errorf("%s: stream %s input %q", x.Name, st.Export, st.Input)
+			}
+		}
+	}
+	for _, x := range full.Sets {
+		for _, st := range x.Streams {
+			nStreams++
+			if (st.Input == "stream<u8>") != p3 {
+				t.Errorf("set %s: stream %s input %q", x.Name, st.Export, st.Input)
+			}
+		}
+	}
+	if nStreams == 0 {
+		t.Error("the report has no stream")
+	}
+	var text bytes.Buffer
+	if err := rep.Write(&text, VerboseFull, VerbosePlain); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Contains(text.String(), "(input: stream<u8>)"); got != p3 {
+		t.Errorf("the full report says (input: stream<u8>) %v, want %v:\n%s", got, p3, text.String())
+	}
 	s := string(core)
 	for name, r := range resources {
 		wants := []string{r.Constructor, r.Push, r.Finish, r.Dtor, r.ResourceNew,

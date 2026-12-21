@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -207,16 +209,17 @@ func TestReportHelpers(t *testing.T) {
 	r := &Reporter{}
 	r.Begin("p", "x")
 	r.Note("kept")
+	r.scan("scalar literal", "prefix scan: kept, recorded before the mark")
 	mark := r.noteMark()
 	r.scan("Teddy", "prefix scan: 1-byte Teddy")
 	r.truncateNotes(mark)
 	r.End()
-	if p := r.Patterns[0]; len(p.scans) != 0 || len(p.Notes) != 1 {
+	if p := r.Patterns[0]; len(p.scans) != 1 || p.scans[0].kind != "scalar literal" || len(p.Notes) != 2 {
 		t.Errorf("truncate left %+v", p)
 	}
 	// An assembly-time body reports to an ended pattern.
 	r.scanFor(1, "SIMD literal", "prefix scan: hybrid SIMD, 3-byte prefix")
-	if p := r.Patterns[0]; len(p.scans) != 1 || p.scans[0].kind != "SIMD literal" {
+	if p := r.Patterns[0]; len(p.scans) != 2 || p.scans[1].kind != "SIMD literal" {
 		t.Errorf("scanFor: %+v", p)
 	}
 	(*Reporter)(nil).scanFor(1, "", "")
@@ -378,6 +381,16 @@ func TestReportWriteFails(t *testing.T) {
 	}
 	if kind, _ := (prefixScanParams{Prefix: []byte("ééééééééé"), UTF8Text: true}).strategyNote(); kind != "scalar literal" {
 		t.Errorf("a 17-byte prefix: %q", kind)
+	}
+	// A config built in code with a `wasi:` value regexped does not build
+	// for is refused before anything is made.
+	cfg.Wasi = "0.3"
+	out := filepath.Join(t.TempDir(), "new", "o.wasm")
+	if err := CmdCompileReport(cfg, out, io.Discard, VerboseBrief, VerbosePlain); err == nil || !strings.HasPrefix(err.Error(), `wasi: "0.3" is not a WASI version`) {
+		t.Errorf("an unknown wasi: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
+		t.Errorf("CmdCompileReport made %s before refusing: %v", filepath.Dir(out), err)
 	}
 }
 

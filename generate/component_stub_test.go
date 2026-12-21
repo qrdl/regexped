@@ -1969,6 +1969,63 @@ func TestCOneShotPiecesNeedsASecondStateWord(t *testing.T) {
 	cOneShotPieces("x", small, true, true)
 }
 
+// A wasi 0.3.0 find stream's push hands over at most the smaller of
+// max_input_buffer and abi.StreamPieceBytes; with no max_input_buffer, the
+// piece; under 0.2, max_input_buffer or no limit.
+func TestRustComponentFindPushLimit(t *testing.T) {
+	size := func(s string) *compile.StreamSize {
+		if s == "" {
+			return &compile.StreamSize{}
+		}
+		m, err := config.ParseMemorySize(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &compile.StreamSize{MaxInputBuffer: m}
+	}
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	for _, c := range []struct {
+		buf  string
+		p3   bool
+		want string
+	}{
+		{"64KiB", true, "65536"},
+		{"128MiB", true, piece},
+		{"", true, piece},
+		{"64KiB", false, "65536"},
+		{"", false, "usize::MAX"},
+	} {
+		src := genRustComponentStreamP2("matcher", "find_func", "f", "f", size(c.buf), c.p3)
+		if want := "chunk.len().min(" + c.want + ")"; !strings.Contains(src, want) {
+			t.Errorf("max_input_buffer %q, p3 %v: no %q", c.buf, c.p3, want)
+		}
+	}
+}
+
+// streamErrorNamed panics on a name streamErrors does not have.
+func TestStreamErrorNamedPanicsOnUnknown(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no stream error nope") {
+			t.Errorf("no panic naming the error: %v", r)
+		}
+	}()
+	streamErrorNamed("nope")
+}
+
+// A config built in code with a `wasi:` value regexped does not build for is
+// refused before any stub is written.
+func TestGenerateRefusesUnknownWasi(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "new", "s.rs")
+	cfg := config.BuildConfig{WasmFormat: "component", ImportModule: "m", Wasi: "0.3", StubFile: "s.rs",
+		Patterns: []config.PatternEntry{{Regexp: "a", FindFunc: "f"}}}
+	if err := CmdGenerateStub(cfg, out); err == nil || !strings.HasPrefix(err.Error(), `wasi: "0.3" is not a WASI version`) {
+		t.Errorf("CmdGenerateStub: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
+		t.Errorf("CmdGenerateStub made %s before refusing: %v", filepath.Dir(out), err)
+	}
+}
+
 // The error-code enum's case numbers are written in three places: the WIT's
 // enum line (errorCodeEnum), inputClosedCase — the number a wasi 0.3.0
 // component answers — and the C stub's `case` lines. Under wasi 0.3.0, with
