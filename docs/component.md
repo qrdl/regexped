@@ -634,8 +634,8 @@ resource error-lines {
 
 `error-code` gains the stream cases — `stream-finished`, `below-floor`,
 `position-overflow`, `unbounded-buffer-cap`, `rebase-not-now`,
-`attempt-too-old`, and `pending-starts-cap` where an overlapping set's `find`
-streams — ONLY in a config that streams: a non-streaming config's WIT
+`attempt-too-old`, `pending-starts-cap` where an overlapping set's `find`
+streams, and `input-closed` under `wasi: 0.3.0` — ONLY in a config that streams: a non-streaming config's WIT
 and component are unchanged. The component holds every stream's memory itself,
 on its own heap, and frees it when the resource is dropped (a find stream's
 input and notes as soon as `next` answers `done` or an error).
@@ -668,8 +668,13 @@ only the two calls that carry the input:
 resource error-lines {
     /// data: the input. Its writer starts writing a chunk, then calls push.
     constructor(data: stream<u8>);
-    /// Takes the chunk being written to data, at most len bytes.
-    push: func(len: u32) -> result<push-result, error-code>;
+    /// Takes the chunk being written to data, at most len bytes: len is
+    /// the length of that write. Memory for len bytes is reserved before
+    /// they are read. A read too large for the host traps (wasmtime 52:
+    /// above 128 MiB by default): keep a chunk under 64 MiB. async: a
+    /// read of a stream the host writes (stdin) must wait for the host
+    /// to end it, and a caller that may not wait traps.
+    push: async func(len: u32) -> result<push-result, error-code>;
     next: func() -> result<find-step, error-code>;
     finish: func() -> result<_, error-code>;
     rebase: func(origin: u32) -> result<_, error-code>;
@@ -678,7 +683,11 @@ resource error-lines {
 
 The generated Rust and C stubs keep their API; their `push` starts writing the
 caller's chunk to the stream FROM THE CALLER'S BYTES, calls `push(len)`, and
-the component reads what it takes straight into its own buffer. What a push
+the component reads what it takes straight into its own buffer. `push` is an
+`async func` (see "A stream the host writes" below); the stubs call it as a
+plain function — the Rust bindings would make it an `async fn` needing an
+executor for every call, +36% time at 4 KiB chunks — and it never waits for
+them, since their bytes are already written when it reads. What a push
 copies:
 
 | | `wasi: 0.2` | `wasi: 0.3.0` |
@@ -718,7 +727,10 @@ wasmtime 49 and later with `-S p3 -W component-model-async`
 enables the same in its `Config`). The guest is built for it too: Rust with
 `--target wasm32-wasip3` (Rust 1.100 and later; the stub's `wit-bindgen`
 needs its default `async` feature), C as before — `clang` with no WASI 0.3
-support needed, the stream built-ins are plain imports the stub declares. In a
+support needed, the stream built-ins are plain imports the stub declares.
+`compile` needs a `wasm-tools` that encodes stream types: 1.215.0 cannot, and
+fails with a hint naming the version. Tested with wasmtime 49.0.2,
+`wasm-tools` 1.258.0, `wac` 0.11.0 and Rust 1.100. In a
 config with no streaming export `0.3.0` changes nothing, and `compile` warns.
 `wasi:` in a `wasm_format: module` config is a load error: a module imports no
 WASI and runs under every version.
@@ -728,7 +740,52 @@ write of the chunk to the writer whose reading end it gave the constructor,
 call `push(len)` with the chunk's length, then cancel the write if it has not
 completed — what the stream did not take is the rest of the chunk, to push
 again. Under 0.3.0 a chunk larger than the stream takes costs nothing for the
-bytes it leaves: they are never copied.
+bytes it leaves: they are never copied. What it must know:
+
+- **`len` is the length of the write.** `push` reserves memory for `len` bytes
+  BEFORE it reads (a find stream: no more than its input buffer can still
+  take) and reads at most that many; fewer written is fine, the stream takes
+  what was written. A `len` larger than the write only reserves memory for
+  nothing.
+- **Keep a chunk under 64 MiB.** The host traps a read that is too large, and
+  where the limit is depends on the host: wasmtime 52 traps above 128 MiB by
+  default (`-S hostcall-fuel=N` raises it), and the canonical ABI refuses
+  256 MiB and more anywhere. A find
+  stream's `push` reads at most 64 MiB whatever `len` says — a larger chunk is
+  taken in part, the rest pushed again, as under `max_input_buffer`. A one-shot
+  stream's `push` reads all `len` bytes in one read and checks nothing: a too
+  large chunk traps. The Rust and C stubs cut every chunk into pieces of at
+  most 64 MiB themselves.
+- **`push` reads what is already written; with no write waiting it answers
+  `taken(0)`.** Start the write first, then call `push`.
+- **A push that answers an error or `complete` reads nothing** of the stream:
+  the write is still whole, to cancel.
+- **Keep the writer open until the resource is dropped.** The end of the
+  input is `finish`, not dropping the writer: once it is dropped, a push of
+  bytes answers `input-closed`.
+- **After the writer is dropped**, a push of bytes answers `input-closed`,
+  nothing taken — every later one too, without reading the stream again (a
+  host traps on a read after the one that told it the writer was gone). A push
+  of `len` 0 is not refused, and a stream already decided answers `complete`
+  first. `finish` still works.
+
+**A stream the host writes** — stdin's, from `wasi:cli/stdin`'s
+`read-via-stream` — can be handed to the constructor directly: no copy in the
+guest at all. Then `push(len)` may find no bytes written yet; it reads what
+the host has written, up to `len`, and must wait for the host to end the read
+before it returns. That is why `push` is an `async func`, and it decides who
+can make such a call:
+
+- **A caller that may wait** — a program's `main`, or an `async` export —
+  calls `push` as the bindings give it (Rust: `wit_bindgen::block_on(r.push(len))`),
+  then `next`, and pushes again; `taken(0)` means nothing had arrived. When
+  stdin ends, a push answers `input-closed`: call `finish`.
+- **A caller that may not wait** — a plain exported `func` — traps on such a
+  push ("cannot block a synchronous task before returning"). It can still use
+  the stubs, whose pushes never wait.
+- **While `push` waits, the whole regexp component waits with it**: every
+  other call into it — `next`, another stream — waits until `push` returns.
+  Other components keep running.
 
 ## Costs
 

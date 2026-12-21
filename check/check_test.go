@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/qrdl/regexped/compile"
+	"github.com/qrdl/regexped/component"
 	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/generate"
 )
 
 func load(t *testing.T, src string) config.BuildConfig {
@@ -69,6 +71,42 @@ func TestRun(t *testing.T) {
 }
 
 // TestRunErrors: what compile or generate would refuse, check refuses.
+// A `wasi:` value set in code that is not a version: compile, generate and
+// check refuse it before any work — no report, no output directory, no stub.
+// p3 / p2 are the aliases they are in YAML.
+func TestWasiInCodeRefusedFirst(t *testing.T) {
+	stream := []config.PatternEntry{{Regexp: `abc`, FindFunc: "f", Streaming: config.StreamingConfig{On: true}}}
+	comp := config.BuildConfig{WasmFormat: "component", ImportModule: "m", Wasi: "0.3", Patterns: stream}
+	mod := config.BuildConfig{ImportModule: "m", Wasi: "p4", Patterns: stream}
+	const want = "is not a WASI version regexped builds for"
+	dir := t.TempDir()
+	out := filepath.Join(dir, "new", "o.wasm")
+	var rep bytes.Buffer
+	for name, err := range map[string]error{
+		"check":             Run(comp, &rep, compile.VerboseBrief, compile.VerbosePlain),
+		"component compile": component.CmdCompileReport(comp, out, &rep, compile.VerboseBrief, compile.VerbosePlain),
+		"module compile":    compile.CmdCompileReport(mod, out, &rep, compile.VerboseBrief, compile.VerbosePlain),
+		"generate":          generate.CmdGenerateStub(config.BuildConfig{WasmFormat: "component", ImportModule: "m", Wasi: "0.3", StubFile: "s.rs", Patterns: stream}, filepath.Join(dir, "new", "s.rs")),
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", name, err, want)
+		}
+	}
+	if rep.Len() != 0 {
+		t.Errorf("a report was written:\n%s", rep.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); err == nil {
+		t.Error("the output directory was made")
+	}
+	for v, p3 := range map[config.WasiVersion]bool{"p3": true, "0.3.0": true, "p2": false, "0.2": false, "": false} {
+		c := comp
+		c.Wasi = v
+		if c.CheckWasi() != nil || c.WasiP3() != p3 {
+			t.Errorf("wasi %q: CheckWasi %v, WasiP3 %v, want nil, %v", v, c.CheckWasi(), c.WasiP3(), p3)
+		}
+	}
+}
+
 func TestRunErrors(t *testing.T) {
 	cfg := config.BuildConfig{Patterns: []config.PatternEntry{{Regexp: `a{2000}`, FindFunc: "f"}}}
 	if err := Run(cfg, &bytes.Buffer{}, compile.VerboseBrief, compile.VerbosePlain); err == nil {

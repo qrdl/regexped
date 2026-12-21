@@ -348,6 +348,7 @@ are its own.
 | unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
 | pending-starts cap | an overlapping set's `find`: more pending match starts than `unbounded_buffer` holds | FATAL |
+| input closed | a `wasi: 0.3.0` component's `push` after the writer of the stream's input was dropped | nothing taken; the stream answers it to every later push of bytes |
 
 Their names per language:
 
@@ -361,9 +362,14 @@ Their names per language:
 | rebase not now | `RebaseNotNow` | `ErrRebaseNotNow` | `RX_ERR_REBASE_NOT_NOW` | `rebase is allowed only …` | `rebase-not-now` |
 | attempt too old | `AttemptTooOld` | `ErrAttemptTooOld` | `RX_ERR_ATTEMPT_TOO_OLD` | `… alive for more than 2 GiB …` | `attempt-too-old` |
 | pending-starts cap | `PendingStartsCap` | `ErrPendingStartsCap` | `RX_ERR_PENDING_STARTS_CAP` | `… more pending match starts than its unbounded_buffer …` | `pending-starts-cap` |
+| input closed | `InputClosed` | `ErrInputClosed` | `RX_ERR_INPUT_CLOSED` | `push after the writer of the stream's input was dropped …` | `input-closed` |
 
 The pending-starts cap is named only by the stubs and WIT of a config with an
-overlapping streaming set, the only stream that can answer it.
+overlapping streaming set, the only stream that can answer it. Input closed is
+in the WIT of a `wasi: 0.3.0` component only, the only one that can answer it,
+but EVERY stream stub declares it: a stub's API does not change with the output
+kind or the WASI version, so code written against one builds against the
+others.
 
 ## Memory
 

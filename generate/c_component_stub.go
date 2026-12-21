@@ -238,6 +238,7 @@ func genCComponentStubFiles(cfg config.BuildConfig, hBasename string) (hContent,
 		"     wasm-tools component embed wit core.wasm --world " + consumerWorld(world) + " -o embedded.wasm\n" +
 		"     wasm-tools component new embedded.wasm -o guest.wasm\n" +
 		"     regexped merge --config=<config>.yaml --main=guest.wasm " + filepath.Base(cfg.WasmFile) + "\n\n" +
+		cP3RunLine(cfg) +
 		"   The last step is the SAME `regexped merge` a module build runs: it\n" +
 		"   dispatches on wasm_format and shells out to wac here, to wasm-merge\n" +
 		"   there. The two wasm-tools steps above are yours, not regexped's —\n" +
@@ -597,4 +598,13 @@ func genCComponentGroups(importModule, funcName, witFunc string, numGroups int, 
 
 `, funcName, iterType, ffi, funcUpper)
 	return sb.String()
+}
+
+// cP3RunLine is the C header's run line under wasi: 0.3.0, whose components
+// load only with the WASI 0.3 interfaces and component-model async on.
+func cP3RunLine(cfg config.BuildConfig) string {
+	if !cfg.WasiP3() {
+		return ""
+	}
+	return "   Run: wasmtime run " + wasmtimeP3Flags(cfg) + "<composed>.wasm\n\n"
 }

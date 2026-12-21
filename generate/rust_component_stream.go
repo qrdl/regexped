@@ -14,6 +14,7 @@ import (
 
 	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
+	"github.com/qrdl/regexped/internal/abi"
 )
 
 // genRustComponentStream is one streaming export's wrapper; iface is the WIT
@@ -22,9 +23,128 @@ import (
 // p3 (wasi: 0.3.0): the type also holds the input stream's writer, the
 // resource is built over its reading end, and push writes the chunk to it
 // straight from the caller's bytes and calls the resource's push with the
-// length (rx_stream_push) — no copy in the guest.
-func genRustComponentStream(iface, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
-	return rustStreamP3(genRustComponentStreamP2(iface, field, f, kebab, sz), p3)
+// length (rx_stream_push) — no copy in the guest. The resource's push is an
+// `async func` there, which the bindings make an `async fn`; the stub calls
+// it through a plain import of the method instead (push_raw, imod the WIT
+// interface's import name): driven by wit_bindgen::block_on it cost +36%
+// wall time at 4 KiB chunks.
+func genRustComponentStream(iface, imod, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
+	src := genRustComponentStreamP2(iface, field, f, kebab, sz, p3)
+	if !p3 {
+		return src
+	}
+	if !config.IsFindStreamField(field) {
+		src = rustOneShotPieces(src, field == "match_func")
+	}
+	prefix := field == "match_func" && sz != nil && sz.Prefix
+	impl := "impl " + streamTypeName(f) + " {\n"
+	src = replaceEachOnce(src, impl, impl+rustRawPush(iface, imod, kebab, field, prefix))
+	return rustStreamP3(src, p3)
+}
+
+// rustRawPush is a wasi 0.3.0 stream's push_raw: the resource's push, an
+// `async func` in the WIT, called through a plain (synchronous) import of the
+// method, its result read from the return area as the canonical ABI lays it
+// out (result discriminant at 0, the payload at 4 — at 1 for a bool).
+func rustRawPush(iface, imod, kebab, field string, prefix bool) string {
+	var rt, ok, errAt string
+	switch {
+	case config.IsFindStreamField(field):
+		rt, errAt = iface+"::PushResult", "4"
+		ok = `match a.0[4] {
+            0 => ` + iface + `::PushResult::Taken(w(8)),
+            _ => ` + iface + `::PushResult::Complete,
+        }`
+	case prefix:
+		rt, errAt = iface+"::PrefixPush", "4"
+		ok = `match a.0[4] {
+            0 => ` + iface + `::PrefixPush::NeedInput(w(8)),
+            1 => ` + iface + `::PrefixPush::Matched(w(8)),
+            _ => ` + iface + `::PrefixPush::Complete,
+        }`
+	case field == "match_func" || field == "match_any":
+		rt, errAt, ok = "bool", "1", "a.0[1] != 0"
+	case field == "scan_any":
+		rt, errAt = iface+"::ScanPush", "4"
+		ok = iface + `::ScanPush {
+            found: if a.0[4] != 0 { Some(w(8)) } else { None },
+            complete: a.0[12] != 0,
+        }`
+	default: // scan_all, match_all
+		rt, errAt = iface+"::IdsPush", "4"
+		ok = `{
+            let (ptr, len) = (w(4) as usize, w(8) as usize);
+            // SAFETY: the list was allocated in this module's memory through
+            // its cabi_realloc for the call, as the bindings' own lifts take it.
+            let found = unsafe { Vec::from_raw_parts(ptr as *mut u32, len, len) };
+            ` + iface + `::IdsPush { found, complete: a.0[12] != 0 }
+        }`
+	}
+	return fmt.Sprintf(`    // The resource's push, an async func in the WIT, called synchronously:
+    // the bindings' async fn would need an executor for each call.
+    fn push_raw(&self, len: u32) -> std::result::Result<%[1]s, %[2]s::ErrorCode> {
+        #[link(wasm_import_module = "%[3]s")]
+        unsafe extern "C" {
+            #[link_name = "[method]%[4]s.push"]
+            fn import(h: i32, len: i32, ret: *mut u8);
+        }
+        #[repr(align(4))]
+        struct Area([u8; 16]);
+        let mut a = Area([0; 16]);
+        // SAFETY: the import writes its result, at most 16 bytes, to a.
+        unsafe { import(self.inner.handle() as i32, len as i32, a.0.as_mut_ptr()) };
+        #[allow(unused)]
+        let w = |o: usize| u32::from_le_bytes([a.0[o], a.0[o + 1], a.0[o + 2], a.0[o + 3]]);
+        if a.0[0] != 0 {
+            // SAFETY: a case of the error enum, written by the component.
+            return Err(unsafe { %[2]s::ErrorCode::_lift(a.0[%[5]s]) });
+        }
+        Ok(%[6]s)
+    }
+
+`, rt, iface, imod, kebab, errAt, ok)
+}
+
+// rustOneShotPieces turns a one-shot stream's wasi 0.3.0 push into pieces:
+// the component reads at most abi.StreamPieceBytes in one push (a larger read
+// traps the host), so the public push writes a larger chunk as several
+// pushes of one call. Every check is made before the first piece: a
+// match_func stream (pos) keeps its position — the bytes taken since open or
+// rebase — and answers PositionOverflow for the whole chunk, as the component
+// does for one piece, before any byte is scanned.
+func rustOneShotPieces(src string, pos bool) string {
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	check, count := "", ""
+	if pos {
+		check = `        // The position check of every piece, made for the whole chunk
+        // before the first: no piece is scanned when the chunk cannot be taken.
+        if chunk.len() > ` + piece + ` && !self.complete && !self.finished && self.pos + chunk.len() as u64 > u64::from(u32::MAX) {
+            return Err(Error::PositionOverflow);
+        }
+`
+		count = "            self.pos += piece.len() as u64;\n"
+		src = replaceEachOnce(src,
+			"    complete: bool,\n    finished: bool,\n", "    complete: bool,\n    finished: bool,\n    // The position: the bytes taken since open or rebase.\n    pos: u64,\n",
+			"complete: false, finished: false", "complete: false, finished: false, pos: 0",
+			"        self.inner.rebase(y as u32).map_err(Error::from)\n", "        self.inner.rebase(y as u32).map_err(Error::from)?;\n        self.pos = y as u64;\n        Ok(())\n")
+	}
+	return replaceEachOnce(src,
+		"    pub fn push(&mut self, chunk: &[u8]) -> Result<Pushed> {\n", `    pub fn push(&mut self, chunk: &[u8]) -> Result<Pushed> {
+        // At most `+piece+` bytes cross in one push: a larger chunk is
+        // pushed in pieces, in this one call.
+        if chunk.is_empty() {
+            return self.push_piece(chunk);
+        }
+`+check+`        for piece in chunk.chunks(`+piece+`) {
+            if let Pushed::Complete = self.push_piece(piece)? {
+                return Ok(Pushed::Complete);
+            }
+`+count+`        }
+        Ok(Pushed::Taken(chunk.len()))
+    }
+
+    fn push_piece(&mut self, chunk: &[u8]) -> Result<Pushed> {
+`)
 }
 
 // rustStreamP3 turns a stream wrapper into its wasi 0.3.0 form: the edits are
@@ -42,7 +162,7 @@ func rustStreamP3(src string, p3 bool) string {
 		"{\n    inner: ", "{\n    w: wit_bindgen::StreamWriter<u8>,\n    inner: ",
 		"> {\n    Ok(", "> {\n    let (w, r) = super::wit_stream::new::<u8>();\n    Ok(",
 		ctor, strings.Replace(strings.Replace(ctor, "{ inner: ", "{ w, inner: ", 1), "::new(), ", "::new(r), ", 1),
-		"self.inner.push(chunk)", "rx_stream_push(&self.w, chunk, |n| self.inner.push(n))",
+		"self.inner.push(chunk)", "rx_stream_push(&self.w, chunk, |n| self.push_raw(n))",
 	)
 }
 
@@ -92,7 +212,7 @@ fn rx_stream_push<T>(w: &wit_bindgen::StreamWriter<u8>, chunk: &[u8], push: impl
 
 `
 
-func genRustComponentStreamP2(iface, field, f, kebab string, sz *compile.StreamSize) string {
+func genRustComponentStreamP2(iface, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
 	t := streamTypeName(f)
 	res := rustResourceType(kebab)
 	r := strings.NewReplacer("{I}", iface, "{F}", f, "{T}", t, "{R}", res)
@@ -100,6 +220,15 @@ func genRustComponentStreamP2(iface, field, f, kebab string, sz *compile.StreamS
 		limit := "usize::MAX"
 		if sz != nil && sz.MaxInputBuffer.IsSet() {
 			limit = fmt.Sprint(sz.MaxInputBuffer.Bytes())
+		}
+		if p3 {
+			// One push reads at most abi.StreamPieceBytes: the component
+			// takes no more, and a larger write traps the host.
+			lim := uint64(abi.StreamPieceBytes)
+			if sz != nil && sz.MaxInputBuffer.IsSet() {
+				lim = min(lim, sz.MaxInputBuffer.Bytes())
+			}
+			limit = fmt.Sprint(lim)
 		}
 		item, raw, step, conv := "(usize, usize)", "(u32, u32)", "FindStep", "(x.0 as usize, x.1 as usize)"
 		switch field {
@@ -348,6 +477,9 @@ func rustComponentStreamErrors(iface string, cfg config.BuildConfig) string {
 	}
 	var b strings.Builder
 	for _, e := range streamErrorsOf(cfg) {
+		if e.name == inputClosed && !cfg.WasiP3() {
+			continue // the stub declares it, a 0.2 WIT has no such case
+		}
 		fmt.Fprintf(&b, "            %s::ErrorCode::%s => Error::%s,\n", iface, e.name, e.name)
 	}
 	return b.String()

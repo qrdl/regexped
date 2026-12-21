@@ -38,3 +38,20 @@ root `Makefile` wraps the ones used as gates.
   for `wasm32-wasip1` by their `harnesses` target.
 - Tests that need `wasm-merge`, `wasm-tools`, `wac`, a Rust or C toolchain or
   Node.js skip without them, so a green run on a machine missing them checked less.
+- **The stream stubs on a real host are a hand run.** CI has no wasmtime, so
+  `generate`'s `TestStreamStubs` and `TestStreamStubMemory` skip there: every
+  stub language built, run and compared with Go, and the component legs under
+  `wasi: 0.2` and `0.3.0` (the 0.3.0 Rust guest from `main`, inside a plain
+  exported function, and reading stdin's own stream). Run them before a change
+  to streams, components or `wasi:` is merged:
+
+  ```
+  go test -p 1 ./generate -run 'TestStreamStubs|TestStreamStubMemory' -v -timeout 30m
+  ```
+
+  They need wasmtime 49 or later (with `-S p3` for the 0.3.0 legs), `wasm-merge`,
+  `wasm-tools` 1.258.0 or later, `wac`, cargo with the `wasm32-wasip1`,
+  `wasm32-wasip2` and `wasm32-wasip3` targets and `wit-bindgen` 0.61 in its
+  cache (the builds are `--offline`), a clang that targets `wasm32-wasi`, Node.js
+  and `asc`. Each leg skips, saying why, when its tools are missing: read the
+  `-v` output for `SKIP` before calling a run green.

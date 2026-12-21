@@ -328,7 +328,9 @@ calls `_next` again with it; N is never freed while the stream lives. Errors:
 −12 stream finished, −13 below floor, −14 position overflow, −15
 unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
 −18 pending-starts cap (fatal; an overlapping set's `find` only, whose notes
-hold its pending match starts, 16 bytes each);
+hold its pending match starts, 16 bytes each); −19, input closed, is no
+module's answer — the stubs' code for a `wasi: 0.3.0` component's
+`input-closed`;
 a find stream answers −2 from no call of its own — out of memory is the
 caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
 2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a
@@ -392,6 +394,53 @@ from the synthetic module `[export]regexped:<pkg>/sets` — which shifts every
 defined function index past it. The raw find tuple layout `{id, start, end}` IS
 the canonical layout of `record set-match`, so `next` hands the buffer over
 without converting anything.
+
+**Streaming exports are resources too**, one per streaming export, over the
+same core stream exports a module build has ([Streams](#streams)). The
+component holds the stream's memory: its adapters do what a stub does in a
+module build.
+
+| Export | Signature | Role |
+|---|---|---|
+| `…#[constructor]<res>` | `() → handle` | allocates the representation, the state block A and the answer area B, then calls the core `_open` |
+| `…#[method]<res>.push` | `(rep, ptr, len) → retptr` | a `find` stream: makes room in its input buffer I and copies the chunk in, then the core `_push`; a one-shot stream: the core `_push` over the lowered chunk, in place |
+| `…#[method]<res>.next` | `(rep) → retptr` | `find` streams only: the core `_next`, a notes request answered inside |
+| `…#[method]<res>.finish` | `(rep) → retptr` | the core `_finish` |
+| `…#[method]<res>.rebase` | `(rep, origin) → retptr` | `find` streams and `match_func` |
+| `…#[dtor]<res>` | `(rep) → ()` | frees the notes N, I and the representation |
+
+The representation: `@0` I's address, `@4` I's capacity, `@8` the bytes I
+holds, `@12` N's address, `@16` N's capacity, `@20` dead (the error code + 1, 0
+while alive), `@24` A, then B 8-aligned after it, then a `find` stream's
+16-byte `next` result area and a `groups` stream's lowered results.
+
+**Under `wasi: 0.3.0`** the input is a `stream<u8>`:
+
+- The constructor is `(i32 stream) → handle`: it takes the stream's reading
+  end and keeps it in the representation after its last 0.2 field (`inOff`:
+  the representation's size rounded up to 4), followed by a closed flag.
+- `push` is `(rep, len) → retptr`. The caller has started a write of `len`
+  bytes to the stream; `push` reads what it takes straight into I's free tail
+  (a `find` stream, at most 64 MiB) or into a block of `len` bytes on the
+  per-call chain (a one-shot stream). Every refusal is tested before the read,
+  so a refused push reads nothing. A read that answers DROPPED sets the closed
+  flag: the end is never read again, and a later push with bytes to read
+  answers `input-closed`. The WIT declares `push` an `async func` (a read of a
+  stream the host writes must wait for the host to end it); the core lifts it
+  synchronously.
+- Each such resource imports three built-ins from
+  `[export]regexped:<pkg>/<interface>[@<ver>]`, AFTER every `[resource-new]`,
+  so a 0.2 component's indices do not move:
+
+  | Import | Signature |
+  |---|---|
+  | `[async-lower][stream-read-0][constructor]<res>` | `(i32 handle, i32 ptr, i32 n) → i32` |
+  | `[stream-cancel-read-0][constructor]<res>` | `(i32 handle) → i32` |
+  | `[stream-drop-readable-0][constructor]<res>` | `(i32 handle) → ()` |
+
+  A read answers BLOCKED (−1) or `count << 4 | status`; status 1 is DROPPED.
+  A BLOCKED read is cancelled before `push` returns. The dtor drops the
+  reading end.
 
 Adapters are retptr-shaped: every return type has more than one flat value, so
 the adapter allocates a result area through `cabi_realloc`, calls the existing

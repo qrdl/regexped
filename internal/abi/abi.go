@@ -443,7 +443,18 @@ const (
 	// more pending match starts than its unbounded_buffer allows (the
 	// memory they take, 16 bytes each). FATAL: the stream is dead.
 	StreamPendingStartsCap = -18
+	// StreamInputClosed: a `wasi: 0.3.0` component stream's push with bytes
+	// to read after the writer of its input stream was dropped; nothing
+	// taken. The component answers it, never the module.
+	StreamInputClosed = -19
 )
+
+// StreamPieceBytes is the most a `wasi: 0.3.0` component stream reads in one
+// push: a find stream's push takes at most this much, and the generated
+// stubs push a one-shot stream's larger chunk in pieces of it. One
+// stream.read of 2^28 bytes or more traps on every host (the canonical
+// ABI's limit), and wasmtime 52 on its default settings traps above 128 MiB.
+const StreamPieceBytes = 64 << 20
 
 // A `find` stream's next (<f>_next(a, i, n, n_size, out, cap) -> i32): n ≥ 1
 // results written to out, 0 NEED INPUT with the keep count (u32) in out,

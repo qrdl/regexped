@@ -270,6 +270,9 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 			took := int(h.u32(ret + 8))
 			h.post(n.Push, ret)
 			if complete {
+				if read > 0 {
+					return nil, false, pushed, fmt.Errorf("a push answering complete read %d bytes of its stream", read)
+				}
 				break
 			}
 			if read >= 0 && read != took {
@@ -298,10 +301,13 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 	if err := step(true); err != nil {
 		return got, capped, pushed, err
 	}
-	// A push after finish: stream-finished.
-	ret, _ = h.push(n, handle, []byte("x"))
+	// A push after finish: stream-finished, nothing read of the stream.
+	ret, read := h.push(n, handle, []byte("x"))
 	if h.b8(ret) != 1 || h.b8(ret+4) != witStreamFinished {
 		return nil, false, pushed, fmt.Errorf("push after finish: %d %d", h.b8(ret), h.b8(ret+4))
+	}
+	if read > 0 {
+		return nil, false, pushed, fmt.Errorf("a push after finish read %d bytes of its stream", read)
 	}
 	h.post(n.Push, ret)
 	h.dtor(n, handle)
@@ -317,19 +323,30 @@ func (h *streamHarness) prefixDrive(res string, chunks [][]byte, r *rand.Rand) (
 	handle := h.open(n)
 	var got []int64
 	pushed, origin := int64(0), int64(0)
+	// decided: a push answered matched. A later push answers without
+	// reading its stream (a decided stream takes nothing).
+	decided := false
 	for _, ch := range chunks {
 		ret, read := h.push(n, handle, ch)
 		if h.b8(ret) == 1 {
 			return 0, fmt.Errorf("push: error %d", h.b8(ret+4))
 		}
-		if read >= 0 && read != len(ch) {
-			return 0, fmt.Errorf("push read %d bytes of its stream, of %d", read, len(ch))
-		}
 		kind, v := h.b8(ret+4), h.u32(ret+8)
+		// A push to a stream decided before it reads nothing: after matched,
+		// or answering complete (a stream may be decided at open, which the
+		// drive cannot tell: complete reads nothing or the whole chunk).
+		want := len(ch)
+		if decided || (kind == 2 && read == 0) {
+			want = 0
+		}
+		if read >= 0 && read != want {
+			return 0, fmt.Errorf("push read %d bytes of its stream, of %d (decided before: %v)", read, len(ch), decided)
+		}
 		h.post(n.Push, ret)
 		pushed += int64(len(ch))
 		if kind == 1 { // matched
 			got = append(got, int64(v)+origin)
+			decided = true
 		}
 		if kind == 2 { // complete
 			break
@@ -386,9 +403,6 @@ func (h *streamHarness) oneShotDrive(res, field string, chunks [][]byte) ([]uint
 		if h.b8(ret) == 1 {
 			return nil, fmt.Errorf("push: error")
 		}
-		if read >= 0 && read != len(ch) {
-			return nil, fmt.Errorf("push read %d bytes of its stream, of %d", read, len(ch))
-		}
 		var complete bool
 		switch {
 		case small:
@@ -404,6 +418,11 @@ func (h *streamHarness) oneShotDrive(res, field string, chunks [][]byte) ([]uint
 				got = append(got, h.u32(p+4*i))
 			}
 			complete = h.b8(ret+12) == 1
+		}
+		// A push to a stream decided before it (complete: possibly at open,
+		// which the drive cannot tell) reads nothing; any other reads it all.
+		if read >= 0 && read != len(ch) && !(complete && read == 0) {
+			return nil, fmt.Errorf("push read %d bytes of its stream, of %d", read, len(ch))
 		}
 		h.post(n.Push, ret)
 		if complete {
@@ -643,9 +662,86 @@ func testComponentStreamPushAfterFinish(t *testing.T, cfgYAML string, p3 bool) {
 			t.Fatalf("%s finish: error %d", c.fn, h.b8(ret+4))
 		}
 		h.post(n.Finish, ret)
-		ret, _ = h.push(n, handle, []byte("foo1"))
+		ret, read := h.push(n, handle, []byte("foo1"))
 		if h.b8(ret) != 1 || h.b8(ret+c.off) != 3 {
 			t.Errorf("%s push after finish: %v, want err(stream-finished)", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16])
+		}
+		if read > 0 {
+			t.Errorf("%s push after finish read %d bytes of its stream", c.fn, read)
+		}
+		h.post(n.Push, ret)
+		h.dtor(n, handle)
+	}
+}
+
+// Under wasi: 0.3.0 a push after the writer of the stream's input was
+// dropped answers err(input-closed), nothing taken — the first one learns
+// it from its read, every later one without reading (a host traps on a read
+// after it answered DROPPED; the harness's pipes fail the test). Every
+// streaming resource: the find streams (a pattern's, a groups stream, a
+// set's) and every one-shot shape. A push of an empty chunk asks for nothing
+// and is not refused, nor is a push to a decided stream: it answers
+// complete, checked first.
+func TestComponentStreamInputClosed(t *testing.T) {
+	cfgYAML := strings.Replace(componentStreamConfig, "sets:\n", `  - name: p
+    regexp: 'foo[0-9]+'
+    match_func: pm
+    match_prefix: true
+    streaming: true
+sets:
+`, 1)
+	h := newStreamHarness(t, cfgYAML, true)
+	for _, c := range []struct {
+		fn  string
+		off int32 // the error payload's offset
+	}{{"af", 4}, {"dg", 4}, {"sf", 4}, {"am", 1}, {"pm", 4}, {"ssa", 4}, {"ssl", 4}, {"sma", 1}, {"sml", 4}} {
+		n, ok := h.names[c.fn]
+		if !ok {
+			t.Fatalf("%s: no resource", c.fn)
+		}
+		if n.InputClosedCode == 0 {
+			t.Fatalf("%s: no input-closed code", c.fn)
+		}
+		handle := h.open(n)
+		// "fo" leaves every stream undecided: a decided one answers its
+		// answer (complete) before it looks at the writer.
+		ret, read := h.push(n, handle, []byte("fo"))
+		if h.b8(ret) != 0 || read != 2 {
+			t.Fatalf("%s push: %v, read %d", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16], read)
+		}
+		h.post(n.Push, ret)
+		h.pipes.closeWrite(h.readers[handle])
+		for i := range 3 {
+			ret = h.call(n.Push, handle, 4)
+			if h.b8(ret) != 1 || uint32(h.b8(ret+c.off)) != n.InputClosedCode {
+				t.Errorf("%s push %d after the writer was dropped: %v, want err(input-closed) = %d",
+					c.fn, i, h.mem.UnsafeData(h.store)[ret:ret+16], n.InputClosedCode)
+			}
+			h.post(n.Push, ret)
+		}
+		ret = h.call(n.Push, handle, 0)
+		if h.b8(ret) != 0 {
+			t.Errorf("%s an empty push after the writer was dropped: %v, want ok", c.fn, h.mem.UnsafeData(h.store)[ret:ret+16])
+		}
+		h.post(n.Push, ret)
+		h.dtor(n, handle)
+	}
+}
+
+// Under wasi: 0.3.0 a find stream's push reads at most abi.StreamPieceBytes
+// of its stream whatever its len says (a larger read traps a host: the
+// harness's pipes fail the test): len = 2^28 over a 6-byte write takes the 6.
+func TestComponentStreamFindPushHugeLen(t *testing.T) {
+	h := newStreamHarness(t, componentStreamConfig, true)
+	for _, fn := range []string{"af", "dg", "sf"} {
+		n := h.names[fn]
+		handle := h.open(n)
+		r := h.readers[handle]
+		h.pipes.write(r, []byte("x foo1"))
+		ret := h.call(n.Push, handle, 1<<28)
+		read := h.pipes.cancelWrite(r)
+		if h.b8(ret) != 0 || h.b8(ret+4) != 0 || h.u32(ret+8) != 6 || read != 6 {
+			t.Errorf("%s push(2^28) over 6 bytes: %v, read %d; want taken(6)", fn, h.mem.UnsafeData(h.store)[ret:ret+12], read)
 		}
 		h.post(n.Push, ret)
 		h.dtor(n, handle)

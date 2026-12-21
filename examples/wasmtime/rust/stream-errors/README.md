@@ -28,9 +28,11 @@ The Makefile installs nothing. Install these first:
 |---|---|
 | `regexped` | run `make` in the repo root |
 | Rust 1.100 or later with the `wasm32-wasip3` target | [rustup.rs](https://rustup.rs), then `rustup target add wasm32-wasip3` |
-| `wasm-tools` | a [release](https://github.com/bytecodealliance/wasm-tools/releases) on `PATH`, or `cargo install --locked wasm-tools` |
+| `wasm-tools` 1.258.0 or later (older ones cannot encode `stream<u8>`) | a [release](https://github.com/bytecodealliance/wasm-tools/releases) on `PATH`, or `cargo install --locked wasm-tools` |
 | `wac` | a [release](https://github.com/bytecodealliance/wac/releases) (the `wac-cli-<platform>` binary, renamed to `wac`) on `PATH`, or `cargo install --locked wac-cli` |
-| `wasmtime` 49 or later | `curl https://wasmtime.dev/install.sh -sSf \| bash` — see [wasmtime.dev](https://wasmtime.dev) |
+| `wasmtime` 49 or later, with `-S p3` | `curl https://wasmtime.dev/install.sh -sSf \| bash` — see [wasmtime.dev](https://wasmtime.dev) |
+
+Tested with Rust 1.100, `wasm-tools` 1.258.0, `wac` 0.11.0 and wasmtime 49.0.2.
 
 | Target | What it does | Needs |
 |---|---|---|

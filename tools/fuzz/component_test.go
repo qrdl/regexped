@@ -97,13 +97,18 @@ func instantiateCoreModule(t *testing.T, mod *wasmtime.Module) (*wasmtime.Store,
 // streamPipes stands in the stream builtins a wasi 0.3.0 component's stream
 // resources import: each reading end is a pipe whose WRITE the test starts
 // before a push (write) and withdraws after it (cancelWrite), as a stub does;
-// the component's read copies from the waiting write into its memory.
+// the component's read copies from the waiting write into its memory. It is
+// as strict as a real host (wasmtime): a read of more than
+// abi.StreamPieceBytes, past the end of memory, or after it reported the
+// writer gone fails the test.
 type streamPipes struct {
 	t       *testing.T
 	next    int32
 	pending map[int32][]byte // the bytes of the waiting write, per reading end
 	taken   map[int32]int    // what reads took of the current write
 	dropped map[int32]bool
+	closed  map[int32]bool // the writing end dropped (closeWrite)
+	told    map[int32]bool // a read answered DROPPED: no read may follow
 }
 
 // open is a new pipe's reading end.
@@ -126,24 +131,49 @@ func (p *streamPipes) cancelWrite(h int32) int {
 	return n
 }
 
+// closeWrite drops the writing end of pipe h: the next read answers DROPPED,
+// and a read after that fails the test, as a host traps on it.
+func (p *streamPipes) closeWrite(h int32) {
+	p.pending[h], p.taken[h] = nil, 0
+	p.closed[h] = true
+}
+
 // read is the async-lowered stream.read: what the waiting write holds, up to
 // n, copied to ptr and COMPLETED (count << 4); BLOCKED (−1) with no write
-// waiting. A zero-length read is refused: the adapters never make one.
+// waiting; DROPPED (1) once the writer is gone. A zero-length read is
+// refused: the adapters never make one.
 func (p *streamPipes) read(c *wasmtime.Caller, h, ptr, n int32) int32 {
 	if _, ok := p.pending[h]; !ok || p.dropped[h] {
 		p.t.Errorf("stream.read on %d: not an open reading end", h)
 		return 1 // DROPPED, count 0
 	}
+	if p.told[h] {
+		p.t.Errorf("stream.read on %d after it answered DROPPED: a host traps", h)
+		return 1
+	}
 	if n <= 0 {
 		p.t.Errorf("stream.read on %d of %d bytes", h, n)
 		return 0
+	}
+	if n > abi.StreamPieceBytes {
+		p.t.Errorf("stream.read on %d of %d bytes: more than %d traps a host", h, n, abi.StreamPieceBytes)
+		return 0
+	}
+	if p.closed[h] {
+		p.told[h] = true
+		return 1
 	}
 	w := p.pending[h]
 	if len(w) == 0 {
 		return -1
 	}
 	k := min(int(n), len(w))
-	copy(c.GetExport("memory").Memory().UnsafeData(c)[ptr:], w[:k])
+	mem := c.GetExport("memory").Memory().UnsafeData(c)
+	if int(uint32(ptr))+k > len(mem) { //nolint:gosec // an address
+		p.t.Errorf("stream.read on %d into [%d, %d): past the end of memory (%d), a host traps", h, uint32(ptr), int(uint32(ptr))+k, len(mem)) //nolint:gosec // an address
+		return 0
+	}
+	copy(mem[uint32(ptr):], w[:k]) //nolint:gosec // an address
 	p.pending[h] = w[k:]
 	p.taken[h] += k
 	return int32(k) << 4 //nolint:gosec // short chunks
@@ -157,7 +187,8 @@ func instantiateCoreModulePipes(t *testing.T, mod *wasmtime.Module) (*wasmtime.S
 	engine, _ := sharedEngine()
 	store := wasmtime.NewStore(engine)
 	store.SetEpochDeadline(1 << 40)
-	pipes := &streamPipes{t: t, pending: map[int32][]byte{}, taken: map[int32]int{}, dropped: map[int32]bool{}}
+	pipes := &streamPipes{t: t, pending: map[int32][]byte{}, taken: map[int32]int{}, dropped: map[int32]bool{},
+		closed: map[int32]bool{}, told: map[int32]bool{}}
 	var externs []wasmtime.AsExtern
 	for _, imp := range mod.Imports() {
 		if imp.Type().FuncType() == nil {

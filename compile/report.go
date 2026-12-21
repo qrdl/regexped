@@ -175,6 +175,10 @@ type ReportStream struct {
 	// Window, a set's find stream: set_switch_window, or "no effect" when
 	// the find is one automaton.
 	Window string `json:"set_switch_window,omitempty"`
+	// Input is how the input reaches the stream when not by push's chunk:
+	// "stream<u8>" in a wasi 0.3.0 component (the constructor takes the
+	// reading end, push the chunk's length).
+	Input string `json:"input,omitempty"`
 }
 
 // ReportSet is one set. The embedded SetDiag (full only) carries everything
@@ -290,8 +294,11 @@ type moduleReport struct {
 	patternsTotal, inSet  int
 	prefixPool            int
 	set                   bool // filled by a compile
-	setMembers            map[string]int
-	setCode               map[string]int
+	// inputStream: a wasi 0.3.0 component, whose streams take their input
+	// as a stream<u8>.
+	inputStream bool
+	setMembers  map[string]int
+	setCode     map[string]int
 }
 
 // setMemReport is one set's memory.
@@ -491,6 +498,7 @@ func (r *Reporter) NoteCompile(cfg config.BuildConfig, wasm []byte, component bo
 	m.set = true
 	m.bytes = len(wasm)
 	m.component = component
+	m.inputStream = component && cfg.WasiP3()
 	m.standalone = cfg.Output == "" || component
 	switch {
 	case component:
@@ -1192,6 +1200,18 @@ func (r *Reporter) Report(level VerboseLevel) Report {
 		rep.Sets = append(rep.Sets, buildSetReport(&d, sm, m, full))
 	}
 	rep.Sets = append(rep.Sets, r.streamSets...)
+	if m.inputStream {
+		for _, p := range rep.Patterns {
+			for i := range p.Streams {
+				p.Streams[i].Input = "stream<u8>"
+			}
+		}
+		for _, s := range rep.Sets {
+			for i := range s.Streams {
+				s.Streams[i].Input = "stream<u8>"
+			}
+		}
+	}
 	return rep
 }
 
@@ -1550,8 +1570,12 @@ func writeFull(w io.Writer, rep Report) {
 
 // writeStream writes one streaming export's lines.
 func writeStream(w io.Writer, indent string, st ReportStream) {
+	shape := st.Shape
+	if st.Input != "" {
+		shape += " (input: " + st.Input + ")"
+	}
 	fmt.Fprintf(w, "%sstream: %s %s — %s, %s, %d states, %d byte classes; per open stream: state block %d B, answer area %d B\n",
-		indent, st.Of, st.Export, st.Shape, st.Automaton, st.States, st.Classes, st.StateBytes, st.OutBytes)
+		indent, st.Of, st.Export, shape, st.Automaton, st.States, st.Classes, st.StateBytes, st.OutBytes)
 	if st.LoopSkip != "" {
 		fmt.Fprintf(w, "%s        in a looping state: %s\n", indent, st.LoopSkip)
 	}

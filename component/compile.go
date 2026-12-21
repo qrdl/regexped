@@ -33,6 +33,9 @@ func CmdCompile(cfg config.BuildConfig, output string, report io.Writer) error {
 // CmdCompileReport is CmdCompile writing the --verbose report to report (nil:
 // none) at level, in format.
 func CmdCompileReport(cfg config.BuildConfig, output string, report io.Writer, level compile.VerboseLevel, format compile.VerboseFormat) error {
+	if err := cfg.CheckWasi(); err != nil {
+		return err
+	}
 	if !cfg.Component() {
 		return fmt.Errorf("component.CmdCompile called for wasm_format: %q", cfg.WasmFormat)
 	}
@@ -184,6 +187,7 @@ func toCompilePatternResources(in map[string]generate.PatternResourceNames) map[
 			StreamRead:         n.StreamRead,
 			StreamCancelRead:   n.StreamCancelRead,
 			StreamDropReadable: n.StreamDropReadable,
+			InputClosedCode:    n.InputClosedCode,
 		}
 	}
 	return out

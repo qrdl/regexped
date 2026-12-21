@@ -4152,6 +4152,9 @@ func CmdCompileVerbose(cfg config.BuildConfig, output string, report io.Writer) 
 // two outcomes a user must act on are otherwise silent — a pattern demoted to
 // Backtracking by a state limit, and a pattern dropped from a set.
 func CmdCompileReport(cfg config.BuildConfig, output string, report io.Writer, level VerboseLevel, format VerboseFormat) error {
+	if err := cfg.CheckWasi(); err != nil {
+		return err
+	}
 	if output != "-" {
 		// As `generate` and a component compile do: a build that names a
 		// directory not made yet should not fail at its last step.

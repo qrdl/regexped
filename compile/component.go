@@ -239,7 +239,12 @@ func componentAdapters(patterns []*compiledPattern, names map[string]string,
 	for _, r := range orderedPatternResources(patterns, resources, firstFuncIdx) {
 		if r.stream != nil {
 			if r.res.InputStream {
-				r.stream.in = &streamIn{read: uint32(in), cancel: uint32(in + 1), drop: uint32(in + 2)} //nolint:gosec // import indices
+				// Set here, the one write in a function that otherwise only
+				// reads: the built-ins' import indices are known only here.
+				// allocBytes, inOff and every adapter body read it, so none
+				// of them may be called before this.
+				r.stream.in = &streamIn{read: uint32(in), cancel: uint32(in + 1), drop: uint32(in + 2), //nolint:gosec // import indices
+					closed: r.res.InputClosedCode}
 				in += streamInImports
 			}
 			out = append(out, streamAdapters(r, resIdx[r.funcName])...)
@@ -1107,6 +1112,9 @@ type ComponentPatternResource struct {
 	StreamRead         string
 	StreamCancelRead   string
 	StreamDropReadable string
+	// InputClosedCode is the WIT error-code's input-closed case: what such a
+	// push answers once the input's writer is gone.
+	InputClosedCode uint32
 }
 
 // Scanner representation for a single pattern's iterating export. Allocated by

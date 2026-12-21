@@ -47,7 +47,11 @@ Under `wasi: 0.3.0` the API is still the same; build for `wasm32-wasip3`
 your chunk to the stream's `stream<u8>` from your slice, with no copy of its
 own, and the component reads it straight into its buffer — one copy, where `0.2`
 makes two for a find stream. The stub needs `wit-bindgen` with its default features (they
-include `async`). See
+include `async`). The 0.3.0 stub is tied to `wit-bindgen` 0.61: it writes the
+stream through items that crate marks `#[doc(hidden)]` (the stream's vtable), so
+`wit-bindgen = "0.61"` — which cargo reads as `>=0.61.0, <0.62.0` — is the
+version it is generated for; regenerate the stub when regexped moves to a later
+one. See
 [component.md](component.md#wasi-030-the-input-through-a-streamu8).
 
 Sets work too, with the same public API: `match_any`/`scan_any` return
@@ -347,8 +351,10 @@ free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,
 `StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
-`RebaseNotNow`, `AttemptTooOld`, and — only in a config with an overlapping
-streaming set — `PendingStartsCap`. A synchronous loop is
+`RebaseNotNow`, `AttemptTooOld`, `InputClosed` (only a `wasi: 0.3.0`
+component answers it; every stub declares it, so the API does not change with
+the output kind or the WASI version), and — only in a config with an
+overlapping streaming set — `PendingStartsCap`. A synchronous loop is
 [stream-errors](../examples/wasmtime/rust/stream-errors) (a `wasi: 0.3.0`
 component); an async one, with
 `futures`, [secrets-stream](../examples/node/secrets-stream).

@@ -65,8 +65,20 @@ func (w *WasiVersion) UnmarshalYAML(node ast.Node) error {
 }
 
 // WasiP3 reports whether a component's streams take their input as a
-// `stream<u8>` (wasi: 0.3.0). Always false for a module.
-func (c BuildConfig) WasiP3() bool { return c.Component() && c.Wasi == WasiP3 }
+// `stream<u8>` (wasi: 0.3.0, or p3 — a config built in code keeps the
+// spelling it was given). Always false for a module.
+func (c BuildConfig) WasiP3() bool { return c.Component() && wasiValues[string(c.Wasi)] == WasiP3 }
+
+// CheckWasi refuses a `wasi:` value that is not a version regexped builds
+// for. A config loaded from YAML has one already (UnmarshalYAML); compile,
+// generate and check call it first, for a config built in code, where a
+// value WasiP3 does not know would silently mean 0.2.
+func (c BuildConfig) CheckWasi() error {
+	if _, ok := wasiValues[string(c.Wasi)]; c.Wasi != "" && !ok {
+		return fmt.Errorf("wasi: %q is not a WASI version regexped builds for: %s", c.Wasi, wasiValid)
+	}
+	return nil
+}
 
 // validateWasi refuses `wasi:` in a module config, at its line when raw (the
 // file) has it, and warns when 0.3.0 changes nothing: the version changes
@@ -88,7 +100,7 @@ func validateWasi(raw []byte, cfg *BuildConfig, warnf func(string, ...any)) erro
 		}
 		return fmt.Errorf("%s", msg)
 	}
-	if cfg.Wasi == WasiP3 && !cfg.AnyStreaming() {
+	if cfg.WasiP3() && !cfg.AnyStreaming() {
 		warnf("wasi: %s changes only streaming exports, and this config has none: the component is the %s one",
 			WasiP3, WasiP2)
 	}

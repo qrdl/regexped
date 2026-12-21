@@ -1799,6 +1799,35 @@ func testComponentStreamStubsHaveIdenticalAPI(t *testing.T, wasi config.WasiVers
 			t.Errorf("component .c lacks %s", want)
 		}
 	}
+	// Every stream stub declares input-closed, though only a 0.3.0 component
+	// answers it: the API does not change with the wasi version.
+	if !strings.Contains(strings.Join(got, "\n"), "pub enum Error :: InputClosed") {
+		t.Error("the component Rust stub does not declare Error::InputClosed")
+	}
+	if !strings.Contains(componentH, "#define RX_ERR_INPUT_CLOSED") || !strings.Contains(moduleH, "#define RX_ERR_INPUT_CLOSED") {
+		t.Error("a C header does not define RX_ERR_INPUT_CLOSED")
+	}
+	// Under 0.3.0 a push reads at most abi.StreamPieceBytes of its stream:
+	// a find stream's push hands over at most that much, a one-shot
+	// stream's push sends a larger chunk in pieces of it. Not under 0.2.
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	for _, c := range []struct {
+		src, what string
+	}{
+		{componentRust, "chunk.chunks(" + piece + ")"},
+		{componentRust, "fn push_piece("},
+		{componentC, "_push_piece_(s, buf + done, n)"},
+		{componentC, piece + "u"},
+		{componentRust, "chunk.len().min(" + piece + ")"},
+		// 0.3.0's push is an async func, called through a plain import.
+		{componentRust, "fn push_raw(&self, len: u32)"},
+		{componentRust, "|n| self.push_raw(n)"},
+		{componentH, "Run: wasmtime run -S p3 -W component-model-async <composed>.wasm"},
+	} {
+		if got := strings.Contains(c.src, c.what); got != (wasi == config.WasiP3) {
+			t.Errorf("a component stub has %q: %v, want %v", c.what, got, wasi == config.WasiP3)
+		}
+	}
 }
 
 // Under wasi: 0.3.0 every stream resource's names carry its input stream's

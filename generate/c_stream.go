@@ -23,7 +23,15 @@ import (
 // push's COMPLETE, the stream errors (derived names: the abi constants') and
 // the allocator switch.
 func cStreamPreamble(cfg config.BuildConfig) string {
-	return cStreamPreambleBase() + cPendingStartsCap(cfg)
+	return cStreamPreambleBase() + cPendingStartsCap(cfg) + cInputClosed()
+}
+
+// cInputClosed is a wasi 0.3.0 component stream's own error, defined by every
+// stream header all the same (the API must not change with the wasi version
+// or the output kind; guarded: another header defines it too).
+func cInputClosed() string {
+	e := streamErrorNamed(inputClosed)
+	return fmt.Sprintf("#ifndef RX_ERR_INPUT_CLOSED\n#define RX_ERR_INPUT_CLOSED         (%d) /* push after the writer of the stream's input was dropped: nothing taken */\n#endif\n\n", e.code)
 }
 
 // cPendingStartsCap is the overlapping set find stream's own error, defined
@@ -33,7 +41,7 @@ func cPendingStartsCap(cfg config.BuildConfig) string {
 	if !cfg.AnyOverlappingStream() {
 		return ""
 	}
-	e := streamErrors[len(streamErrors)-1]
+	e := streamErrorNamed(pendingStartsCap)
 	return fmt.Sprintf("#ifndef RX_ERR_PENDING_STARTS_CAP\n#define RX_ERR_PENDING_STARTS_CAP   (%d) /* more pending match starts than unbounded_buffer (an overlapping set find): the stream is dead */\n#endif\n\n", e.code)
 }
 

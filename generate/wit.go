@@ -322,6 +322,14 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field, cfg.WasiP3())
 		}
 	}
+	if cfg.WasiP3() {
+		for k, n := range resources {
+			if n.InputStream {
+				n.InputClosedCode = inputClosedCase(cfg)
+				resources[k] = n
+			}
+		}
+	}
 	return renderWit(cfg, pkg, world, funcs, sets),
 		exportNamesFrom(prefix, funcs),
 		resources,
@@ -398,6 +406,10 @@ type PatternResourceNames struct {
 	StreamRead         string
 	StreamCancelRead   string
 	StreamDropReadable string
+	// InputClosedCode is the error-code enum's input-closed case
+	// (inputClosedCase), which such a push answers once the input's writer
+	// is gone.
+	InputClosedCode uint32
 }
 
 // resourceNamesFrom builds the per-resource name table for the iterating
@@ -469,6 +481,13 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 		psc = "; pending-starts-cap —\n    /// more pending match starts than unbounded_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
 		pscCase = ", pending-starts-cap"
 	}
+	// input-closed only under wasi 0.3.0, after every other case: a stream's
+	// input is then a stream<u8> whose writer can be dropped.
+	icCase := ""
+	if cfg.WasiP3() {
+		psc = strings.TrimSuffix(psc, ".\n") + "; input-closed —\n    /// push after the writer of the stream's input was dropped, nothing\n    /// taken.\n"
+		icCase = ", input-closed"
+	}
 	doc := "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
 		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
@@ -476,7 +495,16 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
 		"    /// attempt alive for more than 2 GiB, the stream is dead" + psc
-	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + " }\n"
+	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + icCase + " }\n"
+}
+
+// inputClosedCase is the error-code enum's input-closed case under wasi
+// 0.3.0: its last, after pending-starts-cap where that is there.
+func inputClosedCase(cfg config.BuildConfig) uint32 {
+	if cfg.AnyOverlappingStream() {
+		return 10
+	}
+	return 9
 }
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.
@@ -562,8 +590,13 @@ func streamResource(kebab, field, step string, p3 bool) string {
 		fmt.Fprintf(&b, "    resource %s {\n"+
 			"        /// data: the input. Its writer starts writing a chunk, then calls push.\n"+
 			"        constructor(data: stream<u8>);\n"+
-			"        /// Takes the chunk being written to data, at most len bytes.\n"+
-			"        push: func(len: u32) -> %s;\n", kebab, push)
+			"        /// Takes the chunk being written to data, at most len bytes: len is\n"+
+			"        /// the length of that write. Memory for len bytes is reserved before\n"+
+			"        /// they are read. A read too large for the host traps (wasmtime 52:\n"+
+			"        /// above 128 MiB by default): keep a chunk under 64 MiB. async: a\n"+
+			"        /// read of a stream the host writes (stdin) must wait for the host\n"+
+			"        /// to end it, and a caller that may not wait traps.\n"+
+			"        push: async func(len: u32) -> %s;\n", kebab, push)
 	} else {
 		fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
 	}

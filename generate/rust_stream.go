@@ -40,6 +40,7 @@ var rustStreamErrorDocs = map[string]string{
 	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
 	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
 	"PendingStartsCap":   "an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.",
+	"InputClosed":        "push after the writer of the stream's input was dropped (a wasi 0.3.0 component); nothing taken.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;

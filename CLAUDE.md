@@ -1346,7 +1346,26 @@ wasi:          0.2                   # optional, component only: 0.2 (default, p
                                      #   bytes, the component reads what it takes (stream-read built-ins
                                      #   imported after every [resource-new], compile/component_stream.go),
                                      #   then the stub cancels the rest. One copy where 0.2 makes two (find);
-                                     #   faster from ~768 B chunks (docs/component.md). Load error in a module
+                                     #   faster from ~768 B chunks (docs/component.md). A push reads at most
+                                     #   abi.StreamPieceBytes (64 MiB; a larger read traps a host — wasmtime 52
+                                     #   above 128 MiB): a find push takes at most that, the stubs send a
+                                     #   one-shot chunk in pieces of it (C/Rust position check on the WHOLE
+                                     #   chunk first); a raw one-shot push reads len, unchecked (documented).
+                                     #   Every refusal is tested BEFORE the read (a refused push reads nothing);
+                                     #   a read answering DROPPED is kept in the rep (rep + 4 past the stream
+                                     #   handle) and every later push of bytes answers input-closed (abi −19,
+                                     #   WIT case 9, 10 beside pending-starts-cap) without reading again —
+                                     #   a host traps on that. EVERY stream stub declares InputClosed /
+                                     #   RX_ERR_INPUT_CLOSED: the API does not change with wasi or the output
+                                     #   kind. push is an `async func` in the 0.3.0 WIT (a host-written
+                                     #   stream's read must wait; the core lift stays sync). A config built
+                                     #   in code takes p3/p2 too (WasiP3 reads the alias); any other value is
+                                     #   refused by compile, generate and check before any work
+                                     #   (BuildConfig.CheckWasi). A failed wasm-tools run on a 0.3.0
+                                     #   streaming config adds a hint naming wasm-tools 1.258.0 (1.215.0
+                                     #   cannot encode stream<u8>). --verbose full: "(input: stream<u8>)"
+                                     #   on each stream line, JSON `input`. The layout check
+                                     #   (streamLayoutBytes) counts the rep's 0.3.0 tail. Load error in a module
 wasm_tools_path: "tools"            # optional; the same rule for wasm-tools
 wac_path:      "tools"               # optional; the same rule for wac. The merge tool
                                      #   for wasm_format: component — `merge` dispatches on the format
@@ -2208,11 +2227,26 @@ that same core module into a Component Model component:
   per-push `cabi_realloc` block on the per-call chain — so a find push copies
   ONCE where 0.2 copies twice. The three read built-ins per stream resource are
   imported AFTER every `[resource-new]` (a 0.2 core is byte-identical to
-  before). Tests: tools/fuzz's harness plays the stream built-ins over pipes
-  (`instantiateCoreModulePipes`), every component stream test runs both versions,
+  before). One push reads at most 64 MiB (`abi.StreamPieceBytes`): the stubs
+  cut a one-shot chunk into such pieces, a find push takes no more; a push
+  the core would refuse reads nothing (the find core's `push(a, 0, 0)` probe
+  plus the position test); after the writer is dropped a push answers
+  `input-closed` (−19), declared by every stream stub of every kind and
+  version. Tests: tools/fuzz's harness plays the stream built-ins over pipes
+  (`instantiateCoreModulePipes`) as strictly as a host — a read over 64 MiB,
+  past memory or after DROPPED fails the test —, every component stream test runs both versions,
   FuzzStreamCuts builds half its component cases under 0.3.0, and TestStreamStubs
-  runs Rust (`wasm32-wasip3`) and C guests under `wasmtime -S p3 -W
-  component-model-async`. Break-even against 0.2 about 768 B chunks, 0.36-0.41×
+  runs Rust (`wasm32-wasip3`: from `main`, inside a plain exported func, and
+  over stdin's own stream) and C guests under `wasmtime -S p3 -W
+  component-model-async` — LOCALLY only: CI has no wasmtime, so those legs skip
+  there (hand-run recipe in tools/README.md "Notes"; TODO 156); they also skip,
+  saying why, on a wasmtime without `-S p3` or a `wasm-tools` below 1.258.0.
+  `push` is an `async func` in the 0.3.0 WIT (the core lifts it synchronously):
+  a read of a stream the HOST writes (stdin's) must wait for the host's cancel,
+  which traps in a caller that may not wait; while it waits the whole regexp
+  component waits. The Rust stub calls it through a plain import of the method
+  (`push_raw`), not the bindings' `async fn` (`block_on` cost +36% at 4 KiB
+  chunks); the C stub's import is plain already. Break-even against 0.2 about 768 B chunks, 0.36-0.41×
   the time at 64 KiB (docs/component.md).
 - **A `wasm_format: module` build is byte-identical to what it always was**, and
   that is the gate: `make byteident`, plus `component/byteident_test.go` pinning
