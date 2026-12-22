@@ -33,7 +33,7 @@ go.work.sum
 .claude/
 
 tmp
-regexped
+/regexped
 target
 tools/perftest/out
 tools/perftest/*.txt

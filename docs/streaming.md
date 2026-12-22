@@ -268,7 +268,7 @@ input buffer, because the search restarts there.
 - Most patterns read a BOUNDED number of bytes past a match (K, reported by
   `compile --verbose`): one byte for `[a-z]+`, none for a literal.
 - Some read an UNBOUNDED number: a greedy loop whose class contains what
-  follows it — `[^']*'`, `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
+  follows it — `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
   compile error unless the entry says `unbounded_buffer: SIZE`.
 
 `unbounded_buffer` is the per-stream CAP on those kept bytes — a cap on KEPT
