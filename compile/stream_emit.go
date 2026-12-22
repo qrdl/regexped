@@ -284,6 +284,9 @@ type streamExport struct {
 	oneShot bool
 	// idSpace: a set's, for its `_all` answers.
 	idSpace int
+	// in: a component stream's input builtins under wasi: 0.3.0, nil
+	// otherwise (component_stream.go).
+	in *streamIn
 }
 
 // streamList is the pattern's streaming exports, in streamSlots' order.
@@ -321,13 +324,19 @@ func (p *compiledPattern) streamList() []streamExport {
 // streamLayoutBytes is the most bytes one stream's FIXED memory takes in any
 // output kind: the component resource's own fields (srA), the state block and
 // the answer area each 8-aligned, next's return area, and the id words a stub
-// keeps for an `_all` answer. Every offset into it is a 32-bit number — in the
-// component adapter a signed one — so it must not pass
+// keeps for an `_all` answer, and what a wasi 0.3.0 resource adds after its
+// fields (streamInputRepBytes). Every offset into it is a 32-bit number — in
+// the component adapter a signed one — so it must not pass
 // config.MaxStreamLayoutBytes.
 func streamLayoutBytes(sz StreamSize) int64 {
 	n := int64(srA) + (int64(sz.StateBytes)+7)&^7 + (int64(sz.OutBytes)+7)&^7 + streamFindStepAreaB + streamGroupsAreaBytes(sz)
-	return n + 8*((int64(sz.IDSpace)+63)/64)
+	return n + 8*((int64(sz.IDSpace)+63)/64) + streamInputRepBytes
 }
+
+// streamInputRepBytes is the most a wasi 0.3.0 stream resource's
+// representation adds after its 0.2 fields: up to 3 bytes to align, the
+// input's reading end and the closed flag (streamExport.allocBytes).
+const streamInputRepBytes = 3 + 8
 
 // checkStreamLayout refuses a find stream whose fixed memory is over
 // config.MaxStreamLayoutBytes; owner names the pattern or set. The load check

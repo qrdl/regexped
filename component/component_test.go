@@ -3,10 +3,12 @@ package component
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -24,6 +26,30 @@ func needWasmTools(t *testing.T) string {
 	tool, err := exec.LookPath("wasm-tools")
 	if err != nil {
 		t.Skip("wasm-tools not in PATH")
+	}
+	return tool
+}
+
+// needWasmToolsP3 skips a wasi 0.3.0 test when wasm-tools is absent or older than
+// 1.258.0, the first version tested to encode stream types (1.215.0 does
+// not, and no cheap probe tells the versions apart: both exit 0).
+func needWasmToolsP3(t *testing.T) string {
+	t.Helper()
+	tool, err := exec.LookPath("wasm-tools")
+	if err != nil {
+		t.Skip("wasm-tools not in PATH")
+	}
+	out, err := exec.Command(tool, "--version").CombinedOutput()
+	m := regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`).FindStringSubmatch(string(out))
+	if err != nil || m == nil {
+		t.Skipf("wasm-tools --version: %v %q", err, out)
+	}
+	v := [3]int{}
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	if v[0] < 1 || (v[0] == 1 && v[1] < 258) {
+		t.Skipf("wasm-tools %s is older than 1.258.0, the first tested to encode wasi 0.3.0 stream types", m[0])
 	}
 	return tool
 }
@@ -423,6 +449,42 @@ func TestCmdCompileSurfacesWrapFailure(t *testing.T) {
 	}
 }
 
+// A wasm-tools that fails on a wasi 0.3.0 streaming config's WIT — an old one
+// panics on stream<u8> and exits 101 — gets the hint naming the version
+// needed; a 0.2 config, or one that does not stream, does not.
+func TestWrapFailureHintsStreamTypes(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "wasm-tools")
+	script := "#!/bin/sh\necho \"not yet implemented: encoding for stream type\" >&2\nexit 101\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const hint = "wasi: 0.3.0 needs a wasm-tools that encodes stream types (1.258.0 and later are tested"
+	streaming := coreSetCfg()
+	streaming.Sets[0].Streaming = config.StreamingConfig{On: true}
+	for _, c := range []struct {
+		name string
+		cfg  config.BuildConfig
+		wasi config.WasiVersion
+		want bool
+	}{
+		{"0.3.0 streaming", streaming, config.WasiP3, true},
+		{"0.2 streaming", streaming, "", false},
+		{"0.3.0 without a stream", coreSetCfg(), config.WasiP3, false},
+	} {
+		cfg := c.cfg
+		cfg.Wasi = c.wasi
+		cfg.WasmToolsPath = fake
+		err := Wrap(cfg, []byte("\x00asm"), "package regexped:t;\n", filepath.Join(t.TempDir(), "o.wasm"))
+		if err == nil || !strings.Contains(err.Error(), "component embed") {
+			t.Fatalf("%s: err = %v, want the embed failure", c.name, err)
+		}
+		if got := strings.Contains(err.Error(), hint); got != c.want {
+			t.Errorf("%s: hint in %q is %v, want %v", c.name, err, got, c.want)
+		}
+	}
+}
+
 // The five I/O failures that act on a file in a directory the function itself
 // just created. They are unreachable without the seams in component.go, and a
 // handler that is never executed is a handler nobody has checked.
@@ -646,8 +708,6 @@ func coreSetCfg() config.BuildConfig {
 	}
 }
 
-// A streaming entry is refused before anything is built: streams are not
-// built yet, in a component least of all.
 // A streaming set builds as a component: its capabilities are stream
 // resources (compile/component_stream.go), in the WIT and in the core.
 func TestCoreBuildsStreamingSet(t *testing.T) {
@@ -659,6 +719,131 @@ func TestCoreBuildsStreamingSet(t *testing.T) {
 	}
 	if len(core) == 0 || !strings.Contains(witText, "constructor();") || !strings.Contains(witText, "stream-finished") {
 		t.Fatalf("the WIT has no stream resource:\n%s", witText)
+	}
+}
+
+// wasi: 0.3.0 changes the stream resources alone: their constructors take a
+// stream<u8> and their pushes a length, the core imports each one's read,
+// cancel-read and drop-readable builtins, and every other line of the WIT is
+// 0.2's. The component validates and prints with the stream types.
+// A config built in code with a `wasi:` value regexped does not build for is
+// refused by CmdCompileReport and Core before anything else, no tool needed.
+func TestUnknownWasiRefusedFirst(t *testing.T) {
+	cfg := coreSetCfg()
+	cfg.Wasi = "0.3"
+	const want = `wasi: "0.3" is not a WASI version`
+	if _, _, err := Core(cfg, nil); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("Core: %v, want %q", err, want)
+	}
+	out := filepath.Join(t.TempDir(), "new", "o.wasm")
+	if err := CmdCompileReport(cfg, out, nil, compile.VerboseBrief, compile.VerbosePlain); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("CmdCompileReport: %v, want %q", err, want)
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
+		t.Errorf("CmdCompileReport made %s before refusing: %v", filepath.Dir(out), err)
+	}
+}
+
+func TestCmdCompileWasiP3(t *testing.T) {
+	tool := needWasmToolsP3(t)
+	cfg := coreSetCfg()
+	cfg.Sets[0].Streaming = config.StreamingConfig{On: true}
+	cfg.Patterns = append(cfg.Patterns,
+		config.PatternEntry{Regexp: `foo[0-9]+`, FindFunc: "foo_find", MatchFunc: "foo_match", Streaming: config.StreamingConfig{On: true}},
+		config.PatternEntry{Regexp: `(\w+)=(\d+)`, GroupsFunc: "kv", Streaming: config.StreamingConfig{On: true}},
+		config.PatternEntry{Regexp: `bar`, FindFunc: "bar_find"})
+	rep2, rep3 := &compile.Reporter{}, &compile.Reporter{}
+	_, wit2, err := Core(cfg, rep2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Wasi = config.WasiP3
+	core, wit3, err := Core(cfg, rep3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --verbose says how a 0.3.0 stream's input arrives, on every stream's line.
+	for i, r := range []*compile.Reporter{rep2, rep3} {
+		var b bytes.Buffer
+		if err := r.Write(&b, compile.VerboseFull, compile.VerbosePlain); err != nil {
+			t.Fatal(err)
+		}
+		lines := len(regexp.MustCompile(`(?m)^\s*stream: `).FindAllStringIndex(b.String(), -1))
+		if n := strings.Count(b.String(), "(input: stream<u8>)"); lines != 6 || n != i*lines {
+			t.Errorf("wasi %d: %d of %d stream lines say the input is a stream<u8>, want %d of 6:\n%s", 2+i, n, lines, i*6, b.String())
+		}
+	}
+	streams := []string{"foo-find", "foo-match", "kv", "any-hit", "all-hits", "scan-it"}
+	for _, r := range streams {
+		for _, imp := range []string{"[async-lower][stream-read-0][constructor]", "[stream-cancel-read-0][constructor]", "[stream-drop-readable-0][constructor]"} {
+			if !strings.Contains(string(core), imp+r) {
+				t.Errorf("the 0.3.0 core does not import %s%s", imp, r)
+			}
+		}
+	}
+	if strings.Contains(string(core), "-0][constructor]bar-find") {
+		t.Error("the 0.3.0 core imports a stream builtin for a find that does not stream")
+	}
+	// Line by line, doc lines aside: 0.2's constructor and push lines become
+	// 0.3.0's (push a plain func still: it never waits), the error enum gains
+	// input-closed; nothing else differs.
+	code := func(wit string) []string {
+		var out []string
+		for _, l := range strings.Split(wit, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(l), "///") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	l2, rest3 := code(wit2), code(wit3)
+	if len(rest3) != len(l2) {
+		t.Fatalf("0.3.0's WIT has %d lines past its doc lines, 0.2's %d:\n%s", len(rest3), len(l2), wit3)
+	}
+	for _, want := range []string{"input-closed —", "keep a chunk under 64 MiB", "/// data: the input.", "a stream the host writes"} {
+		if !strings.Contains(wit3, want) {
+			t.Errorf("0.3.0's WIT does not say %q", want)
+		}
+	}
+	ctors, pushes, enums := 0, 0, 0
+	for i := range l2 {
+		switch {
+		case l2[i] == rest3[i]:
+		case strings.HasPrefix(strings.TrimSpace(l2[i]), "enum error-code {") &&
+			rest3[i] == strings.Replace(l2[i], " }", ", input-closed }", 1):
+			enums++
+		case strings.TrimSpace(l2[i]) == "constructor();" && strings.TrimSpace(rest3[i]) == "constructor(data: stream<u8>);":
+			ctors++
+		case strings.HasPrefix(strings.TrimSpace(l2[i]), "push: func(chunk: list<u8>)") &&
+			strings.TrimSpace(rest3[i]) == strings.Replace(strings.TrimSpace(l2[i]), "chunk: list<u8>", "len: u32", 1):
+			pushes++
+		default:
+			t.Errorf("line %d: 0.2 %q, 0.3.0 %q", i+1, l2[i], rest3[i])
+		}
+	}
+	if ctors != len(streams) || pushes != len(streams) || enums != 2 {
+		t.Errorf("%d constructors, %d pushes and %d error enums changed, want %d, %d and 2 (matcher, sets)",
+			ctors, pushes, enums, len(streams), len(streams))
+	}
+	out := filepath.Join(t.TempDir(), "p3.wasm")
+	if err := CmdCompile(cfg, out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := exec.Command(tool, "validate", "--features", "all", out).CombinedOutput(); err != nil {
+		t.Fatalf("wasm-tools rejected the 0.3.0 component: %v\n%s", err, o)
+	}
+	printed, err := exec.Command(tool, "component", "wit", out).CombinedOutput()
+	if err != nil {
+		t.Fatalf("component wit: %v\n%s", err, printed)
+	}
+	if n := strings.Count(string(printed), "constructor(data: stream<u8>);"); n != len(streams) {
+		t.Errorf("the component's interface has %d stream constructors, want %d:\n%s", n, len(streams), printed)
+	}
+	if n := strings.Count(string(printed), "push: func(len: u32)"); n != len(streams) {
+		t.Errorf("the component's interface has %d pushes of a length, want %d:\n%s", n, len(streams), printed)
+	}
+	if strings.Contains(string(printed), "async func") {
+		t.Errorf("the component's interface has an async func:\n%s", printed)
 	}
 }
 

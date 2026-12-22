@@ -33,7 +33,7 @@ go.work.sum
 .claude/
 
 tmp
-regexped
+/regexped
 target
 tools/perftest/out
 tools/perftest/*.txt
@@ -73,6 +73,7 @@ examples/**/regexp.*s
 examples/node/log-accounts/accounts.js
 examples/node/log-accounts/app.log
 examples/node/secrets-stream/secrets.wit
+examples/wasmtime/rust/stream-errors/errors.wit
 Cargo.lock
 wasm-merge
 /wasm-tools

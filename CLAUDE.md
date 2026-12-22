@@ -41,6 +41,10 @@ regexped/
 │   ├── format.go              # wasm_format rules: what a component config may declare
 │   ├── identifier.go          # Export-name shape and per-language reserved-word validation
 │   ├── references.go          # Pattern references, (?&name) / (?<&name>): expanded at LOAD
+│   ├── wasi.go                # The `wasi:` key (component only): 0.2 (default, p2) or 0.3.0 (p3) —
+│   │                          #   under 0.3.0 every stream resource's constructor takes a stream<u8>
+│   │                          #   and its push the chunk's length (one copy, the host's, straight into
+│   │                          #   the stream); a load error in a module config, a warning with no stream
 │   ├── streaming.go           # The `streaming:` key on a pattern or set entry (true / false / a map
 │   │                          #   of settings) and its load errors: a setting that cannot act where it
 │   │                          #   is written is refused, line-numbered. The derived stream export names
@@ -1290,7 +1294,8 @@ regexped/
         │   ├── secrets/       # DFA find: scan text for GitHub/JWT/AWS secrets (Rust)
         │   ├── secret-scanner/ # native Rust host embedding a set, as a module and as a component;
         │   │                  #   its raw-ABI route carries the STABILITY note (the raw ABI may change)
-        │   └── stream-errors/ # STREAM find_func, one synchronous loop over stdin (Rust, wasip1, merged)
+        │   └── stream-errors/ # STREAM find_func, one synchronous loop over stdin (Rust, wasip3, a
+        │                      #   `wasi: 0.3.0` component composed with wac)
         ├── go/
         │   ├── csv/           # TDFA named_groups: parse and validate CSV (Go)
         │   ├── csv-stream/    # the same as a STREAM: a writer goroutine, an example-side channel
@@ -1335,6 +1340,33 @@ wasm_format:   module | component    # optional; default module. `component` emi
 wit_version:   "2.3.0"               # optional, component only. UNSET MEANS NO VERSION; the value
                                      #   lands in every export name, so adding/removing/changing
                                      #   it renames every export and breaks consumers, once, loudly
+wasi:          0.2                   # optional, component only: 0.2 (default, p2) or 0.3.0 (p3). 0.3.0
+                                     #   changes the STREAMING resources alone: constructor(data:
+                                     #   stream<u8>), push(len) — the stub starts a write from the caller's
+                                     #   bytes, the component reads what it takes (stream-read built-ins
+                                     #   imported after every [resource-new], compile/component_stream.go),
+                                     #   then the stub cancels the rest. One copy where 0.2 makes two (find);
+                                     #   faster from ~768 B chunks (docs/component.md). A push reads at most
+                                     #   abi.StreamPieceBytes (64 MiB; a larger read traps a host — wasmtime 52
+                                     #   above 128 MiB): a find push takes at most that, the stubs send a
+                                     #   one-shot chunk in pieces of it (C/Rust position check on the WHOLE
+                                     #   chunk first); a raw one-shot push reads len, unchecked (documented).
+                                     #   Every refusal is tested BEFORE the read (a refused push reads nothing);
+                                     #   a read answering DROPPED is kept in the rep (rep + 4 past the stream
+                                     #   handle) and every later push of bytes answers input-closed (WIT
+                                     #   case 9, 10 beside pending-starts-cap) without reading again —
+                                     #   a host traps on that. NO stub names input-closed: a stub keeps the
+                                     #   writer, so only a raw-WIT caller can get it (the 0.3.0 Rust and C
+                                     #   stubs map the case to StreamFinished / RX_ERR_STREAM_FINISHED).
+                                     #   push is a plain `func`: a stream the HOST writes (stdin's) is NOT
+                                     #   supported — see "Output kinds" for why. A config built
+                                     #   in code takes p3/p2 too (WasiP3 reads the alias); any other value is
+                                     #   refused by compile, generate, check and component.Core before
+                                     #   any work (BuildConfig.CheckWasi). A failed wasm-tools run on a 0.3.0
+                                     #   streaming config adds a hint naming wasm-tools 1.258.0 (1.215.0
+                                     #   cannot encode stream<u8>). --verbose full: "(input: stream<u8>)"
+                                     #   on each stream line, JSON `input`. The layout check
+                                     #   (streamLayoutBytes) counts the rep's 0.3.0 tail. Load error in a module
 wasm_tools_path: "tools"            # optional; the same rule for wasm-tools
 wac_path:      "tools"               # optional; the same rule for wac. The merge tool
                                      #   for wasm_format: component — `merge` dispatches on the format
@@ -2186,6 +2218,55 @@ that same core module into a Component Model component:
   the rest).
   `next` advances itself; Go's adjacent-empty suppression stays in the stubs.
   `groups`' `next` returns a plain list, empty meaning finished.
+- **`wasi: 0.3.0`** (default 0.2) changes the STREAM resources alone: the
+  constructor takes a `stream<u8>` (its reading end stored in the rep after the
+  header) and `push` the chunk's LENGTH. The stub starts a raw write from the
+  caller's bytes (Rust `StreamPayload::VTABLE.start_write`, never wit-bindgen's
+  `write(Vec)`, which copies; C the `[async-lower][stream-write-0]` import),
+  calls `push(len)`, then cancels the write: the component reads what it takes —
+  a find stream into its input buffer's free tail, a one-shot stream into a
+  per-push `cabi_realloc` block on the per-call chain — so a find push copies
+  ONCE where 0.2 copies twice. The three read built-ins per stream resource are
+  imported AFTER every `[resource-new]` (a 0.2 core is byte-identical to
+  before). One push reads at most 64 MiB (`abi.StreamPieceBytes`): the stubs
+  cut a one-shot chunk into such pieces, a find push takes no more; a push
+  the core would refuse reads nothing (the find core's `push(a, 0, 0)` probe
+  plus the position test); after the writer is dropped a push answers
+  `input-closed` — a WIT case only: no stub names it (a stub keeps the writer
+  and cannot receive it; the 0.3.0 Rust and C stubs map it to StreamFinished /
+  `RX_ERR_STREAM_FINISHED`), and `abi` has no number for it. Tests: tools/fuzz's harness plays the stream built-ins over pipes
+  (`instantiateCoreModulePipes`) as strictly as a host — a read over 64 MiB,
+  past memory or after DROPPED fails the test —, every component stream test runs both versions,
+  FuzzStreamCuts builds half its component cases under 0.3.0, and TestStreamStubs
+  runs Rust (`wasm32-wasip3`: from `main` and inside a plain exported func)
+  and C guests under `wasmtime -S p3 -W
+  component-model-async` — each also pushes ONE match_func chunk of 65 MiB + 1
+  (taken whole, in two pieces) and the same chunk where its first piece fits
+  below 2³² − 1 and the whole does not (position overflow, nothing scanned) —
+  LOCALLY only: CI has no wasmtime, so those legs skip
+  there (hand-run recipe in tools/README.md "Notes"; TODO 156); they also skip,
+  saying why, on a wasmtime without `-S p3` or a `wasm-tools` below 1.258.0.
+  `TestInputClosedCaseIsItsPlaceInTheWIT` (generate) pins `input-closed`'s and
+  `pending-starts-cap`'s places in the WIT enum against `inputClosedCase`, the
+  C stub's case numbers and the Rust stub's StreamFinished arm. The 0.3.0 C stub keeps a match_func stream's
+  position in `a[1]`: `cOneShotPieces` panics at generation if the state block
+  is 8 bytes or less.
+  `push` is a plain `func` and reads only what is already written. A stream
+  the HOST writes (stdin's, handed to the constructor) is NOT supported, and
+  that was decided on measurements (2026-12-21; docs/component.md has the
+  note): its read may find nothing and must wait, which only an `async func`
+  may do, and wasmtime 52 runs every call of an async-TYPED func through its
+  task scheduler — about 1.3 µs more per push, the stubs' pushes too (find at
+  256 B chunks 3.3 → 7.8 ns/byte; sync lift, callback lift and the bindings'
+  `async fn` all cost the same). The gain was small: a 16 MiB log on stdin,
+  against a guest that reads stdin itself and pushes through the stub, 5-20%
+  faster at 16-64 KiB reads, 14-21% slower at 4 KiB, 2.9× slower at 1 KiB; and
+  the caller never sees the bytes, so it suits only match / no-match and
+  matched-pattern answers. Leaving a read pending in a plain push (no cancel)
+  reads correctly but cannot be shut down: a stream with a pending read cannot
+  be dropped or cancelled from a plain func. `push` was an `async func`
+  between two commits of the wasip3 branch, never released. Break-even against
+  0.2 about 768 B chunks, 0.36-0.41× the time at 64 KiB (docs/component.md).
 - **A `wasm_format: module` build is byte-identical to what it always was**, and
   that is the gate: `make byteident`, plus `component/byteident_test.go` pinning
   the component CORE module's bytes (not the wrapped component, whose bytes
@@ -2411,7 +2492,7 @@ compile — only to merge; a `component` build cannot finish without wasm-tools.
 
 ---
 
-**Last Updated:** 2026-12-17
+**Last Updated:** 2026-12-20
 **CLI commands:** `generate` (stubs, including `stub_type: wit`; the language is `stub_type`, else the extension of the path written — `-o`, else `stub_file`, generate.ForOutput), `compile` (a module, or a component + sibling `.wit` under `wasm_format: component`; makes the output directory), `merge` (`-o -` through a temp file), `check` (everything, nothing written, silent unless a report flag is given), `help [<command>]`, `--version` (debug.ReadBuildInfo). The config load also checks UTF-8 and every regexp's syntax at its line (config.checkUTF8 / checkRegexpSyntax). The report is `--verbose[=brief|full]` with `--verbose-format=plain|json` on `compile` and `check` (`compile/report.go`), to STDOUT — so `compile -o -` with either flag is a usage error. Set-composition diagnostics are its full level's set section. `--diag-json` was REMOVED (a usage error naming the replacement): its `CmdWriteDiagJSON` RE-RAN `CompileSet` rather than reading the real compile, and omitted the set's `LikelyMode` until 2026-09-02, reporting the NEUTRAL frontend whatever `hints:` said.
 **Docs:** `docs/README.md` (the index), `docs/cli.md` (CLI reference), `docs/rust-api.md` (Rust API), `docs/go-api.md` (Go API), `docs/js-api.md` (JS API), `docs/ts-api.md` (TS API), `docs/as-api.md` (AssemblyScript API), `docs/c-api.md` (C API), `docs/browser.md` (browser embedding), `docs/engines.md` (engine details), `docs/re2.md` (RE2 test coverage), `docs/wasm.md` (WASM internals), `docs/sets.md` (set composition), `docs/prefer-hints.md` (the `prefer-match` / `prefer-no-match` compile hints and `anchor_literal:`), `docs/complexity.md` (every anti-quadratic and memory-bounding mechanism), `docs/performance.md` (the speed comparison against `regex` and `regex-automata`), `docs/component.md` (the Component Model output kind: WIT, naming, versioning, costs), `docs/references.md` (pattern references), `docs/streaming.md` (streams), `docs/streaming_perf.md` (streams against the whole-input exports, in fuel), `docs/memory.md` (the memory model of the three output kinds)
 **Set capabilities:** `match_any` / `match_all` (anchored, whole input, over dedicated non-leftmost-first automata), `scan_any` / `scan_all` (non-anchored; `scan_any` returns a bare pattern id and NO position, which is what lets it compile to a single union-automaton pass — 27 fuel/byte against 78; that pass serves any literal-less set up to 256 ids, in a narrow i64-accumulator form to 64 and a wide per-state-row form above it), `find` (positions and extents; gated per-pattern non-overlapping by default, `overlapping: true` for every-start enumeration — one signature, both take the gate array). Batching is `hints: [batch-find]` on the set, not a capability.

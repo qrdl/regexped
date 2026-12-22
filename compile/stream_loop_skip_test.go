@@ -489,3 +489,77 @@ func emittedTrans(f *streamFindEmit, data []byte) []uint32 {
 	}
 	return out
 }
+
+// The loop planning stops, refusing the loop, once its budget is spent: in
+// each mode's conflict rule and in loopOf, which hands the refusal on.
+func TestLoopPlanBudgetRefuses(t *testing.T) {
+	// Two classes, every step a quiet one back to state 0: no conflict.
+	v := &loopView{n: 1, nc: 2, stepKind: func(int32, int) (int32, int) { return 0, stepQuiet }}
+	freq := []int{1, 1}
+	all := func() ([]bool, []int32) { return []bool{true, true}, []int32{0, 0} }
+	for _, c := range []struct {
+		name string
+		work int
+		drop func(in []bool, to []int32, work *int) bool
+	}{
+		{"loopDropRarer", loopPlanBudget, func(in []bool, to []int32, w *int) bool { return v.loopDropRarer(stepQuiet, in, to, freq, w) }},
+		{"loopDropLight, the pairs", loopPlanBudget, func(in []bool, to []int32, w *int) bool { return v.loopDropLight(stepQuiet, in, to, freq, w) }},
+		// The four pair reads fit; the settling pass's does not.
+		{"loopDropLight, the settling", loopPlanBudget - 4, func(in []bool, to []int32, w *int) bool { return v.loopDropLight(stepQuiet, in, to, freq, w) }},
+	} {
+		in, to := all()
+		work := c.work
+		if c.drop(in, to, &work) {
+			t.Errorf("%s planned past its budget", c.name)
+		}
+		in, to = all()
+		work = 0
+		if !c.drop(in, to, &work) {
+			t.Errorf("%s refused within its budget", c.name)
+		}
+	}
+	for _, unicode := range []bool{false, true} {
+		v.unicode = unicode
+		work := loopPlanBudget
+		if _, _, found, ok := v.loopOf(0, stepQuiet, freq, &work); found || ok {
+			t.Errorf("unicode %v: loopOf past its budget found %v ok %v", unicode, found, ok)
+		}
+		work = 0
+		if _, _, found, ok := v.loopOf(0, stepQuiet, freq, &work); !found || !ok {
+			t.Errorf("unicode %v: loopOf within its budget found %v ok %v", unicode, found, ok)
+		}
+	}
+}
+
+// The dominance pruning's visited set starts a new generation per reset,
+// and clears its marks when the generation counter wraps.
+func TestDomVisitedResetWraps(t *testing.T) {
+	var v domVisited
+	v.reset()
+	v.gens[5] = 7
+	v.gen = ^uint32(0)
+	v.n = 3
+	v.reset()
+	if v.gen != 1 || v.gens[5] != 0 || v.n != 0 {
+		t.Errorf("after the wrap: gen %d, gens[5] %d, n %d", v.gen, v.gens[5], v.n)
+	}
+}
+
+// A step that records an EMPTY match is no loop step: its record is not the
+// run's last byte's.
+func TestStepKindRecordEmptyIsOther(t *testing.T) {
+	f := &streamFindEmit{auto: &streamAuto{reps: []int{0}, final: 2, trans: []int32{0}, act: []int32{1},
+		actions: []sfAction{{fresh: -1}, {rec: 0, recEmpty: true, fresh: -1}}, dead: []bool{false}}}
+	if to, k := f.stepKind(0, 0); to != 0 || k != stepOther {
+		t.Errorf("stepKind = %d, %d; want 0, stepOther", to, k)
+	}
+}
+
+// An existence product's idle key: none for a tuple whose every member is
+// found or dead (no member left to be idle).
+func TestExistIdleKeyAllSunk(t *testing.T) {
+	p := &existProduct{tuples: [][]int32{{existSink, existSink}}, done: []bool{false}}
+	if k := existIdleKey(p, []map[int32]int8{{}, {}}, 0); k != "" {
+		t.Errorf("existIdleKey = %q, want none", k)
+	}
+}

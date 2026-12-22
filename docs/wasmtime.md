@@ -19,7 +19,9 @@ wasmtime also runs a **component** build (`wasm_format: component`): the guest i
 itself a component, targeting `wasm32-wasip2`, and `regexped merge` composes it
 with the regexp component using `wac` rather than merging with `wasm-merge`. The
 pipeline below is the same shape; [component.md](component.md) covers the
-differences.
+differences. A component built with `wasi: 0.3.0` (WASIp3) runs with
+`wasmtime run -S p3 -W component-model-async` (wasmtime 49 or later), and its
+Rust guest targets `wasm32-wasip3`.
 
 ## Prerequisites
 
@@ -28,7 +30,7 @@ differences.
 - for a component build instead: [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools), which `regexped compile` and `regexped merge` use, and [`wac`](https://github.com/bytecodealliance/wac), which `regexped merge` composes with
 - [`wasmtime`](https://wasmtime.dev) CLI
 - Toolchain for the host language:
-  - **Rust** — `rustup target add wasm32-wasip1` (`wasm32-wasip2` for a component guest)
+  - **Rust** — `rustup target add wasm32-wasip1` (`wasm32-wasip2` for a component guest, `wasm32-wasip3` for a `wasi: 0.3.0` one)
   - **Go** — Go 1.23+ (compile with `GOOS=wasip1`); for a component guest, Go 1.27.1+ and [componentize-go](https://github.com/bytecodealliance/componentize-go) — see [Go components](#go-components-componentize-go)
   - **C** — `clang` with `wasm-ld` (`clang-19` works without a WASI sysroot)
   - **AssemblyScript** — Node.js 16+ with npm 7+; `npm install` in your project fetches `assemblyscript` and `@assemblyscript/wasi-shim`
@@ -89,6 +91,7 @@ time. See [wasm.md](wasm.md) for the underlying memory layout.
 wasmtime run final.wasm                       # plain run
 wasmtime run --dir=. final.wasm <args>        # grant access to the current directory
 echo "input" | wasmtime run final.wasm        # pipe stdin
+wasmtime run -S p3 -W component-model-async composed.wasm   # a wasi: 0.3.0 (WASIp3) component
 ```
 
 Regexped does not require any custom imports beyond the host language's own
@@ -203,12 +206,17 @@ Per-language wasmtime examples live under [`examples/wasmtime/`](../examples/was
 | Rust | [`rust/url-validate/`](../examples/wasmtime/rust/url-validate/) | DFA | Anchored match — validate HTTP(S) URLs with an IPv4, IPv6 or host-name host; the regexp built from references |
 | Rust | [`rust/secrets/`](../examples/wasmtime/rust/secrets/) 🧩 | DFA find | Three-pattern credential scan (GitHub PAT, JWT, AWS) as a **component**: a wasip2 guest composed with `wac` |
 | Rust | [`rust/secret-scanner/`](../examples/wasmtime/rust/secret-scanner/) 🧩 | Set `find` | Multi-pattern secret detection from a native host, loading the set as a module (the WASM export called directly, gate array and all) and as a component |
+| Rust | [`rust/stream-errors/`](../examples/wasmtime/rust/stream-errors/) 🧩 | Stream find | Error lines of a log read from stdin as a **stream**, one synchronous loop; a WASIp3 component (`wasi: 0.3.0`) |
 | Go | [`go/csv/`](../examples/wasmtime/go/csv/) | TDFA named groups | CSV parse + email validation |
 | Go | [`go/sql-injection/`](../examples/wasmtime/go/sql-injection/) | Backtracking | SQL injection capture groups |
 | Go | [`go/secret-scanner/`](../examples/wasmtime/go/secret-scanner/) | Set `find` | Set composition from Go (wasip1), via the generated `iter.Seq` |
+| Go | [`go/csv-stream/`](../examples/wasmtime/go/csv-stream/) | Stream find + TDFA groups | CSV rows found in a **stream** by a writer goroutine, each row parsed by a whole-input groups search |
+| Go | [`go/secrets-gate/`](../examples/wasmtime/go/secrets-gate/) | Set `scan_any` stream | A set's `scan_any` as a **stream**: reader and scanner goroutines, the reader cancelled at the first secret |
 | C | [`c/url-parts/`](../examples/wasmtime/c/url-parts/) 🧩 | TDFA named groups | Parse URLs into `scheme`/`host`/`port`/…, as a module and as a component by two routes |
 | AssemblyScript | [`as/find-email/`](../examples/wasmtime/as/find-email/) | TDFA | Email extraction with `user`/`domain` groups |
 | AssemblyScript | [`as/inject-scanner/`](../examples/wasmtime/as/inject-scanner/) | Set | Injection pattern scanner |
+
+Streams are described in [streaming.md](streaming.md).
 
 Every example has a `Makefile`: `make` builds it and `make run` runs it. The
 module-format examples follow the `generate → host build → compile → merge →

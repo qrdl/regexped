@@ -119,12 +119,19 @@ type streamFuzzShape struct {
 	// streamHarness; nil otherwise.
 	core  []byte
 	names map[string]generate.PatternResourceNames
+	// p3: the component is built under wasi: 0.3.0 (half of them), its
+	// streams' input through stream<u8> pipes.
+	p3 bool
 }
 
 // componentConfig is the config as a component: wasm_format: component, and
 // no output: (a component holds its own memory).
 func (c *streamFuzzShape) componentConfig() string {
-	return "wasm_format: component\n" + strings.Replace(c.config(), "output: merged.wasm\n", "", 1)
+	w := ""
+	if c.p3 {
+		w = "wasi: 0.3.0\n"
+	}
+	return "wasm_format: component\n" + w + strings.Replace(c.config(), "output: merged.wasm\n", "", 1)
 }
 
 // members is the set's members — one pattern's only entry — and their ids:
@@ -353,6 +360,7 @@ func streamFuzzBuild(t *testing.T, r *rand.Rand, uni, set, long bool) (*streamFu
 	// A third of the cases also as a component's core module: a config whose
 	// module compiles must compile as a component too.
 	if r.Intn(3) == 0 {
+		c.p3 = r.Intn(2) == 0
 		yml := c.componentConfig()
 		j := compileJob{Kind: jobStreamComponent, YAML: yml}
 		var cr compileResult
@@ -423,9 +431,9 @@ func streamFuzzDriveAll(t *testing.T, r *rand.Rand, c *streamFuzzShape, g longGe
 			compMod = compileCore(t, c.core)
 			t.Cleanup(compMod.Close)
 		}
-		store, inst, mem := instantiateCoreModule(t, compMod)
+		store, inst, mem, pipes := instantiateCoreModulePipes(t, compMod)
 		t.Cleanup(store.Close)
-		return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: c.names}
+		return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: c.names, pipes: pipes}
 	}
 	// compCapped: a component find may stop at the unbounded_buffer cap only
 	// with notes, and only after it accepted more bytes than the cap — the

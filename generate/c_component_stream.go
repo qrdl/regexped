@@ -38,11 +38,17 @@ static int rx_stream_err_(unsigned char code) {
 `
 
 // cComponentStreamErrOf is cComponentStreamErr for cfg: the overlapping set
-// find stream's case only where the WIT has it.
+// find stream's case and input-closed only where the WIT has them. The
+// header has no name for input-closed (push after the input's writer was
+// dropped): the stub keeps the writer for the stream's life, so it cannot
+// receive it, and RX_ERR_STREAM_FINISHED stands for it.
 func cComponentStreamErrOf(cfg config.BuildConfig) string {
 	psc := ""
 	if cfg.AnyOverlappingStream() {
 		psc = "    case 9: return RX_ERR_PENDING_STARTS_CAP;\n"
+	}
+	if cfg.WasiP3() {
+		psc += fmt.Sprintf("    case %d: return RX_ERR_STREAM_FINISHED;\n", inputClosedCase(cfg))
 	}
 	return strings.Replace(cComponentStreamErr, "{PSC}", psc, 1)
 }
@@ -55,18 +61,47 @@ func cComponentStreamListed(field string) bool {
 
 // genCComponentStream is one streaming export's .c body; field is the config
 // field (match_func, find_func, or a set capability).
-func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize) string {
+//
+// p3 (wasi: 0.3.0): the resource is built over the reading end of a new
+// stream<u8>, whose writing end the struct keeps in a[0]'s upper half (the
+// header is unchanged), and push writes the chunk to it straight from the
+// caller's bytes — the raw stream.write builtin — calls the resource's push
+// with the length, during which the component reads what it takes, and
+// withdraws the rest. close drops the writing end, then the resource.
+func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize, p3 bool) string {
 	ffi := "ffi_" + f + "__st_"
 	r := strings.NewReplacer("{F}", f, "{T}", cStreamType(f), "{NEW}", ffi+"new", "{PUSH}", ffi+"push",
 		"{NEXT}", ffi+"next", "{FIN}", ffi+"finish", "{REB}", ffi+"rebase", "{DROP}", ffi+"drop",
+		"{SNEW}", ffi+"stream_new", "{SWRITE}", ffi+"stream_write", "{SCANCEL}", ffi+"stream_cancel_write",
+		"{SDROP}", ffi+"stream_drop_writable",
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
 	var b strings.Builder
-	fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
+	if p3 {
+		fmt.Fprintf(&b, `__attribute__((__import_module__("%[1]s"), __import_name__("[constructor]%[2]s")))
+extern int %[3]snew(int data);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[stream-new-0][constructor]%[2]s")))
+extern unsigned long long %[3]sstream_new(void);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[async-lower][stream-write-0][constructor]%[2]s")))
+extern unsigned int %[3]sstream_write(unsigned int writer, const unsigned char *ptr, unsigned int len);
+
+__attribute__((__import_module__("%[1]s"), __import_name__("[stream-cancel-write-0][constructor]%[2]s")))
+extern unsigned int %[3]sstream_cancel_write(unsigned int writer);
+
+`, module, kebab, ffi)
+		b.WriteString(cComponentImportDecl(module, "[stream-drop-writable-0][constructor]"+kebab, ffi+"stream_drop_writable",
+			"unsigned int writer"))
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
+			"int handle, unsigned int len, unsigned char *ret"))
+	} else {
+		fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
 extern int %snew(void);
 
 `, module, kebab, ffi)
-	b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
-		"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
+		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
+			"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
+	}
 	if config.IsFindStreamField(field) {
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".next", ffi+"next", "int handle, unsigned char *ret"))
 	}
@@ -78,11 +113,25 @@ extern int %snew(void);
 	b.WriteString(cComponentImportDecl(module, "[resource-drop]"+kebab, ffi+"drop", "int handle"))
 	switch field {
 	case "find_func", "groups_func", "find":
-		b.WriteString(r.Replace(cComponentFindStream(f, field == "find", sz)))
+		b.WriteString(r.Replace(cStreamP3(cComponentFindStream(f, field == "find", sz, p3), p3)))
 	case "match_func":
-		b.WriteString(r.Replace(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3), sz, p3, true)))
 	default:
-		b.WriteString(r.Replace(cComponentIDStream(field, sz)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(cComponentIDStream(field, sz), p3), sz, p3, false)))
+	}
+	if p3 {
+		b.WriteString(r.Replace(`/* The writing end, then the resource; cleared, so a second close does
+   nothing. */
+void {F}_close({T} *s) {
+    if (s->a[0] != 0) {
+        {SDROP}((unsigned int)(s->a[0] >> 32));
+        {DROP}((int)s->a[0]);
+    }
+    s->a[0] = 0;
+}
+
+`))
+		return b.String()
 	}
 	b.WriteString(r.Replace(`/* The handle is cleared, so a second close does nothing. */
 void {F}_close({T} *s) {
@@ -92,6 +141,89 @@ void {F}_close({T} *s) {
 
 `))
 	return b.String()
+}
+
+// cStreamP3 turns a stream body into its wasi 0.3.0 form: open makes the
+// input stream and keeps its writing end in a[0]'s upper half, and push
+// writes the chunk to it from the caller's bytes before the resource's push
+// reads it.
+func cStreamP3(src string, p3 bool) string {
+	if !p3 {
+		return src
+	}
+	return replaceEachOnce(src,
+		"    s->a[0] = (unsigned long long)(unsigned int){NEW}();\n",
+		`    /* The input stream: the resource reads it, this end writes it. */
+    unsigned long long ends = {SNEW}();
+    unsigned int reader = (unsigned int)ends;
+    unsigned long long writer = ends >> 32;
+    s->a[0] = (unsigned long long)(unsigned int){NEW}((int)reader) | (writer << 32);
+`,
+		"    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);\n",
+		`    /* The chunk is written from the caller's bytes; the resource's push
+       reads what it takes, and the rest of the write is withdrawn. */
+    unsigned int writer = (unsigned int)(s->a[0] >> 32);
+    unsigned int wrote = 0;
+    if (len > 0) {
+        wrote = {SWRITE}(writer, buf, (unsigned int)len);
+    }
+    {PUSH}((int)s->a[0], (unsigned int)len, area);
+    if (wrote == 0xFFFFFFFFu) {
+        {SCANCEL}(writer);
+    }
+`)
+}
+
+// cOneShotPieces turns a one-shot stream's wasi 0.3.0 push into pieces: the
+// component reads at most abi.StreamPieceBytes in one push (a larger read
+// traps the host), so the public push writes a larger chunk as several
+// pushes of one call. Every check is made before the first piece: a
+// match_func stream (pos) keeps its position — the bytes taken since open
+// or rebase, in a[1], which a component's stream leaves free — and answers
+// position-overflow for the whole chunk, as the component does for one
+// piece, before any byte is scanned. a has a second word only when the state
+// block (sz) is over 8 bytes, as a match_func stream's is: a smaller one is
+// refused here, where the stub would write past the array.
+func cOneShotPieces(src string, sz *compile.StreamSize, p3, pos bool) string {
+	if !p3 {
+		return src
+	}
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	check, count := "", ""
+	if pos {
+		if sz != nil && (sz.StateBytes+7)/8 < 2 {
+			panic(fmt.Sprintf("generate: a match_func stream's state block is %d bytes: the wasi 0.3.0 C stub keeps the stream's position in a[1], which needs a block over 8 bytes", sz.StateBytes))
+		}
+		check = `    /* The position check of every piece, made for the whole chunk before
+       the first: no piece is scanned when the chunk cannot be taken. */
+    if (len > ` + piece + `u && !s->complete && !s->finished && s->a[1] + len > 0xFFFFFFFFu) {
+        return RX_ERR_POSITION_OVERFLOW;
+    }
+`
+		count = "        s->a[1] += n;\n"
+		src = replaceEachOnce(src,
+			"    s->held = 0;\n", "    s->held = 0;\n    s->a[1] = 0; /* the position: bytes taken since open or rebase */\n",
+			"    {REB}((int)s->a[0], (unsigned int)y, area);\n    if (area[0] != 0) return rx_stream_err_(area[1]);\n    return 0;\n",
+			"    {REB}((int)s->a[0], (unsigned int)y, area);\n    if (area[0] != 0) return rx_stream_err_(area[1]);\n    s->a[1] = y;\n    return 0;\n")
+	}
+	return replaceEachOnce(src,
+		"int {F}_push({T} *s, const unsigned char *buf, size_t len) {\n", "static int {F}_push_piece_({T} *s, const unsigned char *buf, size_t len) {\n",
+		"int {F}_finish(", `/* At most `+piece+` bytes cross in one push: a larger chunk is pushed in
+   pieces, in this one call. */
+int {F}_push({T} *s, const unsigned char *buf, size_t len) {
+    if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
+`+check+`    size_t done = 0;
+    do {
+        size_t n = len - done;
+        if (n > `+piece+`u) n = `+piece+`u;
+        int r = {F}_push_piece_(s, buf + done, n);
+        if (r < 0) return r;
+`+count+`        done += n;
+    } while (done < len);
+    return (int)len;
+}
+
+int {F}_finish(`)
 }
 
 // The rebase body every stream with one shares: result<_, error-code> is
@@ -317,7 +449,7 @@ int {F}_step({T} *s, int *id) {
 }
 
 // cComponentFindStream is a find stream (a pattern's, or a set's when set).
-func cComponentFindStream(f string, set bool, sz *compile.StreamSize) string {
+func cComponentFindStream(f string, set bool, sz *compile.StreamSize, p3 bool) string {
 	entry, mtype := 2, "rx_match_t"
 	first := "    m->start = (size_t)s->b[0];\n    m->end = (size_t)s->b[1];"
 	kth := "        m->start = (size_t)s->b[2 * s->at];\n        m->end = (size_t)s->b[2 * s->at + 1];"
@@ -345,9 +477,18 @@ func cComponentFindStream(f string, set bool, sz *compile.StreamSize) string {
         }
     }`, sz.Groups, entry, abi.StreamGroupNone)
 	}
-	limit := "0x7FFFFFFFu"
+	lim := uint64(0x7FFFFFFF)
 	if sz.MaxInputBuffer.IsSet() {
-		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0x7FFFFFFF))
+		lim = min(sz.MaxInputBuffer.Bytes(), lim)
+	}
+	if p3 {
+		// One push reads at most abi.StreamPieceBytes: the component takes
+		// no more, and a larger write traps the host.
+		lim = min(lim, abi.StreamPieceBytes)
+	}
+	limit := fmt.Sprintf("%du", lim)
+	if lim == 0x7FFFFFFF {
+		limit = "0x7FFFFFFFu"
 	}
 	return strings.NewReplacer("{RES}", fmt.Sprint(sz.ResultsPerCall), "{ENTRY}", fmt.Sprint(entry), "{STEPDECL}", stepDecl,
 		"{COPY}", strings.ReplaceAll(copyB, "{ENTRY}", fmt.Sprint(entry)),

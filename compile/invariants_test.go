@@ -1817,6 +1817,48 @@ func TestDegenerateInputsTakeTheSafeSide(t *testing.T) {
 	if setMemberNeedsSplit(&PatternInfo{fullPattern: `(`}, CompileSetOptions{}) {
 		t.Error("an unparseable member was split")
 	}
+	if splitMemberSuffix(&PatternInfo{rp: unparseable}, CompileSetOptions{}) {
+		t.Error("an unparseable split member takes the suffix find")
+	}
+	// The suffix find needs an accept: one only after a \b start, or every
+	// accept mask empty, is not one.
+	if suffixOnlyFind(&dfaTable{acceptStates: map[int]uint64{3: 1}, hasWordBoundary: true, midStartWordState: 3, startState: 1, midStartState: 2}) {
+		t.Error("a find accepting at its word-boundary start takes the suffix find")
+	}
+	if suffixOnlyFind(&dfaTable{acceptStates: map[int]uint64{3: 1}, hasNewlineBoundary: true, midStartNewlineState: 3, startState: 1, midStartState: 2}) {
+		t.Error("a find accepting at its after-newline start takes the suffix find")
+	}
+	if suffixOnlyFind(&dfaTable{acceptStates: map[int]uint64{3: 0}, startState: 1, midStartState: 2}) {
+		t.Error("a find with no accepting state takes the suffix find")
+	}
+	if asciiBytes([]byte("ab\x80")) || !asciiBytes([]byte("ab")) {
+		t.Error("asciiBytes")
+	}
+	// Trigger pseudo-members are refused unless every one sits in a literal
+	// bucket that is not sparse, and their frontend is the one forced.
+	pseudo := &PatternInfo{}
+	trig := map[int]*PatternInfo{0: pseudo}
+	if triggersFit(SetSpec{}, trig, []*bucket{{isFallback: true, patterns: []*PatternInfo{pseudo}}}, CompileSetOptions{}) {
+		t.Error("a trigger in a fallback bucket fits")
+	}
+	if triggersFit(SetSpec{}, trig, []*bucket{{literal: "ab"}}, CompileSetOptions{}) {
+		t.Error("a trigger no bucket holds fits")
+	}
+	lit := []*bucket{{literal: "ab", patterns: []*PatternInfo{pseudo}}}
+	// A gated find beside a sparse bucket whose walk can go on for ever:
+	// the triggers would bring a sparse counter.
+	cyc := append([]*bucket{{sparse: true, suffixDFA: &dfaTable{}, patterns: []*PatternInfo{{}}, sparseUnbounded: []bool{true}}}, lit...)
+	if triggersFit(SetSpec{Find: "f"}, trig, cyc, CompileSetOptions{}) {
+		t.Error("a trigger beside a sparse cycle under a gated find fits")
+	}
+	forced := CompileSetOptions{forceFrontend: true, ForceFrontend: frontendScalar}
+	if triggersFit(SetSpec{}, trig, lit, forced) {
+		t.Error("a trigger under a forced scalar frontend fits")
+	}
+	forced.ForceFrontend = frontendTeddy
+	if !triggersFit(SetSpec{}, trig, lit, forced) {
+		t.Error("a trigger under a forced Teddy frontend does not fit")
+	}
 	for _, src := range []string{`(`, `abc`, `éx|bz`} {
 		rp, err := resolvePattern(src, nil, nil)
 		if err != nil {

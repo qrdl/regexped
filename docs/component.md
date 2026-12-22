@@ -634,14 +634,14 @@ resource error-lines {
 
 `error-code` gains the stream cases — `stream-finished`, `below-floor`,
 `position-overflow`, `unbounded-buffer-cap`, `rebase-not-now`,
-`attempt-too-old`, and `pending-starts-cap` where an overlapping set's `find`
-streams — ONLY in a config that streams: a non-streaming config's WIT
+`attempt-too-old`, `pending-starts-cap` where an overlapping set's `find`
+streams, and `input-closed` under `wasi: 0.3.0` — ONLY in a config that streams: a non-streaming config's WIT
 and component are unchanged. The component holds every stream's memory itself,
 on its own heap, and frees it when the resource is dropped (a find stream's
 input and notes as soon as `next` answers `done` or an error).
 
-**For a WIT consumer with no regexped stub: push pieces no larger than
-`max_input_buffer`.** The canonical ABI copies the WHOLE chunk into the
+**For a WIT consumer with no regexped stub, under `wasi: 0.2`: push pieces no
+larger than `max_input_buffer`.** The canonical ABI copies the WHOLE chunk into the
 component before `push` runs, and `push` then takes only what fits under
 `max_input_buffer` — so a larger chunk is copied in full, taken in part, and
 its rest copied again at the next push. The Rust and C stubs cut the chunk
@@ -656,6 +656,143 @@ stream (a WIT consumer's bindings copy it out on return); a `groups_func`
 stream's lists are lowered into an area of its own of
 `results_per_call × (8 + 12 × groups)` bytes, allocated with the stream. Raise
 `results_per_call` for match-dense input.
+
+### `wasi: 0.3.0`: the input through a `stream<u8>`
+
+`wasi:` names the WASI version the component's interface uses: `0.2` (the
+default; `p2` is the same) or `0.3.0` (`p3`). It changes the STREAMING exports
+alone — every other export and every other line of the WIT stays 0.2's — and
+only the two calls that carry the input:
+
+```wit
+resource error-lines {
+    /// data: the input. Its writer starts writing a chunk, then calls push.
+    constructor(data: stream<u8>);
+    /// Takes the chunk being written to data, at most len bytes: len is
+    /// the length of that write. Memory for len bytes is reserved before
+    /// they are read. A read too large for the host traps (wasmtime 52:
+    /// above 128 MiB by default): keep a chunk under 64 MiB. The write
+    /// must be started before the call: a stream the host writes
+    /// (stdin's) is not supported — its read would have to wait, and
+    /// push may not.
+    push: func(len: u32) -> result<push-result, error-code>;
+    next: func() -> result<find-step, error-code>;
+    finish: func() -> result<_, error-code>;
+    rebase: func(origin: u32) -> result<_, error-code>;
+}
+```
+
+The generated Rust and C stubs keep their API; their `push` starts writing the
+caller's chunk to the stream FROM THE CALLER'S BYTES, calls `push(len)`, and
+the component reads what it takes straight into its own buffer. `push` never
+waits: the stub's bytes are already written when it reads. What a push
+copies:
+
+| | `wasi: 0.2` | `wasi: 0.3.0` |
+|---|---|---|
+| A find stream (`find_func`, `groups_func`, a set's `find`) | two copies: the canonical ABI copies the whole chunk into a block of the component's memory, then `push` copies what it takes into the stream's input buffer | ONE: the host copies what the stream takes from the caller's chunk into the stream's input buffer; the rest stays with the caller, unread |
+| A one-shot stream (`match_func`, `match_any`, `match_all`, `scan_any`, `scan_all`) | one: the canonical ABI's, into a block `push` scans in place | one: the host's, from the caller's chunk into a block `push` scans in place and frees |
+
+The chunk no longer sits in the component beside a find stream's input buffer,
+so the component's memory peaks lower: under a 1,500 KB `max_memory`, a
+900 KB push answers out of memory under 0.2 and is taken whole under 0.3.0.
+wasmtime also copies a stream's bytes about ten times faster than it lowers a
+`list<u8>` (0.10 against 1.1 ns per byte at 64 KiB), which is why a one-shot
+stream gains too.
+
+It costs more per push: a stream write, a read and a cancel where 0.2 has one
+call. **Choose `0.3.0` for chunks of 1 KiB and more; break-even is about
+768 bytes.** Measured on wasmtime 49.0.2, a Rust guest with the generated stub
+composed with the regexped component, a 1 MiB log pushed in chunks, a
+streaming `find_func` (`ERROR [a-z]+`, 312 matches) and a streaming set's
+`scan_any` (three members, no match), nanoseconds per byte, median of three
+runs of nine:
+
+| Chunk | find 0.2 | find 0.3.0 | | scan_any 0.2 | scan_any 0.3.0 | |
+|---|---|---|---|---|---|---|
+| 256 B | 5.35 | 6.38 | 1.19× | 2.96 | 3.88 | 1.31× |
+| 512 B | 2.96 | 3.18 | 1.07× | 1.84 | 2.08 | 1.13× |
+| 768 B | 2.24 | 2.24 | 1.00× | 1.47 | 1.46 | 0.99× |
+| 1 KiB | 1.87 | 1.72 | 0.92× | 1.31 | 1.18 | 0.89× |
+| 2 KiB | 1.36 | 1.03 | 0.76× | 1.04 | 0.71 | 0.68× |
+| 4 KiB | 1.11 | 0.67 | 0.61× | 0.92 | 0.48 | 0.52× |
+| 16 KiB | 0.88 | 0.39 | 0.45× | 0.82 | 0.32 | 0.39× |
+| 64 KiB | 0.83 | 0.34 | 0.41× | 0.77 | 0.28 | 0.36× |
+
+A 0.3.0 component loads only in a WASI 0.3 host with component-model async:
+wasmtime 49 and later with `-S p3 -W component-model-async`
+(`wasmtime run -S p3 -W component-model-async composed.wasm`; an embedding
+enables the same in its `Config`). The guest is built for it too: Rust with
+`--target wasm32-wasip3` (Rust 1.100 and later; the stub's `wit-bindgen`
+needs its default `async` feature), C as before — `clang` with no WASI 0.3
+support needed, the stream built-ins are plain imports the stub declares.
+`compile` needs a `wasm-tools` that encodes stream types: 1.215.0 cannot, and
+fails with a hint naming the version. Tested with wasmtime 52.0.0,
+`wasm-tools` 1.264.0, `wac` 0.12.1 and Rust 1.100. In a
+config with no streaming export `0.3.0` changes nothing, and `compile` warns.
+`wasi:` in a `wasm_format: module` config is a load error: a module imports no
+WASI and runs under every version.
+
+**A WIT consumer with no regexped stub** writes to the stream itself: start a
+write of the chunk to the writer whose reading end it gave the constructor,
+call `push(len)` with the chunk's length, then cancel the write if it has not
+completed — what the stream did not take is the rest of the chunk, to push
+again. Under 0.3.0 a chunk larger than the stream takes costs nothing for the
+bytes it leaves: they are never copied. What it must know:
+
+- **`len` is the length of the write.** `push` reserves memory for `len` bytes
+  BEFORE it reads (a find stream: no more than its input buffer can still
+  take) and reads at most that many; fewer written is fine, the stream takes
+  what was written. A `len` larger than the write only reserves memory for
+  nothing.
+- **Keep a chunk under 64 MiB.** The host traps a read that is too large, and
+  where the limit is depends on the host: wasmtime 52 traps above 128 MiB by
+  default (`-S hostcall-fuel=N` raises it), and the canonical ABI refuses
+  256 MiB and more anywhere. A find
+  stream's `push` reads at most 64 MiB whatever `len` says — a larger chunk is
+  taken in part, the rest pushed again, as under `max_input_buffer`. A one-shot
+  stream's `push` reads all `len` bytes in one read and checks nothing: a too
+  large chunk traps. The Rust and C stubs cut every chunk into pieces of at
+  most 64 MiB themselves.
+- **`push` reads what is already written; with no write waiting it answers
+  `taken(0)`.** Start the write first, then call `push`.
+- **A push that answers an error or `complete` reads nothing** of the stream:
+  the write is still whole, to cancel.
+- **Keep the writer open until the resource is dropped.** The end of the
+  input is `finish`, not dropping the writer: once it is dropped, a push of
+  bytes answers `input-closed`.
+- **After the writer is dropped**, a push of bytes answers `input-closed`,
+  nothing taken — every later one too, without reading the stream again (a
+  host traps on a read after the one that told it the writer was gone). A push
+  of `len` 0 is not refused, and a stream already decided answers `complete`
+  first. `finish` still works. The Rust and C stubs have no name for
+  `input-closed`: a stub keeps the writer for as long as its stream lives, so
+  it cannot receive it (were it to, it answers its stream-finished error).
+
+**A stream the host writes is not supported.** Stdin's stream, from
+`wasi:cli/stdin`'s `read-via-stream`, could be handed to the constructor, so
+that the host's bytes reach the component with no copy in the guest. It was
+considered, built and measured, and left out:
+
+- **Its use is limited.** The bytes never reach the caller, so a `find` or
+  `groups` stream reports positions in a text the program cannot read. It suits
+  only the capabilities that answer match or no match, or which patterns
+  matched (`match_func`, `match_any`, `match_all`, `scan_any`, `scan_all`).
+- **It is only slightly faster with large chunks, and slower with small
+  ones.** A 16 MiB log on stdin, wasmtime 52.0.0, against a guest that reads
+  stdin itself (`std::io::stdin().read`) and pushes the bytes through the
+  stub, the whole drive timed: 5% to 20% faster at reads of 16 KiB and
+  64 KiB, 14% to 21% slower at 4 KiB, 2.9× slower at 1 KiB.
+- **It would cost every push.** A read of a stream the host writes may find
+  no bytes yet and must wait for the host, and only an `async func` may wait.
+  wasmtime 52 runs every call of an `async func` through its task scheduler:
+  about 1.3 µs more per push, for the stubs' pushes too, which never wait.
+
+So `push` is a plain `func`, and it reads only what is already written. A
+program that takes its input from stdin reads it into a buffer of its own and
+pushes that, as [stream-errors](../examples/wasmtime/rust/stream-errors) does.
+Nothing stops a caller from handing a host-written stream to the constructor,
+but what `push` then does is not tested.
 
 ## Costs
 

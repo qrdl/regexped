@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/qrdl/regexped/compile"
 	"github.com/qrdl/regexped/config"
 	"github.com/qrdl/regexped/internal/abi"
 )
@@ -1731,10 +1732,19 @@ func streamParityCfg() config.BuildConfig {
 	}
 }
 
-// The streams' public API is the same in both formats, Rust and C.
+// The streams' public API is the same in both formats, Rust and C, under
+// wasi 0.2 and 0.3.0.
 func TestComponentStreamStubsHaveIdenticalAPI(t *testing.T) {
+	for _, w := range []config.WasiVersion{config.WasiP2, config.WasiP3} {
+		t.Run(string(w), func(t *testing.T) { testComponentStreamStubsHaveIdenticalAPI(t, w) })
+	}
+}
+
+func testComponentStreamStubsHaveIdenticalAPI(t *testing.T, wasi config.WasiVersion) {
 	component := streamParityCfg()
+	component.Wasi = wasi
 	module := component
+	module.Wasi = ""
 	module.WasmFormat = ""
 
 	componentRust, err := genRustComponentStubFile(component)
@@ -1774,11 +1784,110 @@ func TestComponentStreamStubsHaveIdenticalAPI(t *testing.T) {
 	if g, w := stripCFFIImports(componentH[ci:]), stripCFFIImports(moduleH[mi:]); g != w {
 		t.Errorf("C headers differ below the lead comment.\n--- component ---\n%s\n--- module ---\n%s", g, w)
 	}
-	for _, want := range []string{`__import_name__("[constructor]scan-runs")`, `__import_name__("[method]find-tok.next")`,
-		"rx_stream_err_", "cabi_realloc"} {
+	wants := []string{`__import_name__("[constructor]scan-runs")`, `__import_name__("[method]find-tok.next")`,
+		"rx_stream_err_", "cabi_realloc"}
+	if wasi == config.WasiP3 {
+		wants = append(wants, `__import_name__("[stream-new-0][constructor]scan-runs")`,
+			`__import_name__("[async-lower][stream-write-0][constructor]find-tok")`,
+			`__import_name__("[stream-cancel-write-0][constructor]match-tok")`,
+			`__import_name__("[stream-drop-writable-0][constructor]runs-scan-any")`)
+		if !strings.Contains(componentRust, "start_write") || !strings.Contains(componentRust, "wit_bindgen::StreamWriter<u8>") {
+			t.Error("the 0.3.0 Rust stub does not write its chunks to a stream<u8>")
+		}
+	}
+	for _, want := range wants {
 		if !strings.Contains(componentC, want) {
 			t.Errorf("component .c lacks %s", want)
 		}
+	}
+	// No stub names the WIT's input-closed: a stub keeps its input's writer
+	// for the stream's life, so it cannot receive it (the 0.3.0 component
+	// stubs answer StreamFinished for it).
+	if strings.Contains(strings.Join(got, "\n"), "InputClosed") || strings.Contains(strings.Join(want, "\n"), "InputClosed") {
+		t.Error("a Rust stub's public API names InputClosed")
+	}
+	if strings.Contains(componentH, "INPUT_CLOSED") || strings.Contains(moduleH, "INPUT_CLOSED") {
+		t.Error("a C header names RX_ERR_INPUT_CLOSED")
+	}
+	// Under 0.3.0 a push reads at most abi.StreamPieceBytes of its stream:
+	// a find stream's push hands over at most that much, a one-shot
+	// stream's push sends a larger chunk in pieces of it. Not under 0.2.
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	for _, c := range []struct {
+		src, what string
+	}{
+		{componentRust, "chunk.chunks(" + piece + ")"},
+		{componentRust, "fn push_piece("},
+		{componentC, "_push_piece_(s, buf + done, n)"},
+		{componentC, piece + "u"},
+		{componentRust, "chunk.len().min(" + piece + ")"},
+		// 0.3.0's push takes the length of the write the stub started.
+		{componentRust, "|n| self.inner.push(n)"},
+		{componentH, "Run: wasmtime run -S p3 -W component-model-async <composed>.wasm"},
+	} {
+		if got := strings.Contains(c.src, c.what); got != (wasi == config.WasiP3) {
+			t.Errorf("a component stub has %q: %v, want %v", c.what, got, wasi == config.WasiP3)
+		}
+	}
+}
+
+// Under wasi: 0.3.0 every stream resource's names carry its input stream's
+// three built-ins, and no other resource's do.
+func TestComponentStreamNamesP3(t *testing.T) {
+	cfg := streamParityCfg()
+	cfg.Patterns = append(cfg.Patterns, config.PatternEntry{Regexp: `x+`, FindFunc: "plain_find"})
+	for _, p3 := range []bool{false, true} {
+		cfg.Wasi = ""
+		if p3 {
+			cfg.Wasi = config.WasiP3
+		}
+		_, _, names, _, _, err := ComponentArtifactsWithSets(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams := 0
+		for f, n := range names {
+			k := strings.TrimPrefix(n.Constructor[strings.Index(n.Constructor, "#"):], "#[constructor]")
+			want := PatternResourceNames{}
+			if p3 && n.Stream {
+				streams++
+				want = PatternResourceNames{InputStream: true,
+					StreamRead:         "[async-lower][stream-read-0][constructor]" + k,
+					StreamCancelRead:   "[stream-cancel-read-0][constructor]" + k,
+					StreamDropReadable: "[stream-drop-readable-0][constructor]" + k}
+			}
+			got := PatternResourceNames{InputStream: n.InputStream, StreamRead: n.StreamRead,
+				StreamCancelRead: n.StreamCancelRead, StreamDropReadable: n.StreamDropReadable}
+			if got != want {
+				t.Errorf("p3 %v %s: %+v, want %+v", p3, f, got, want)
+			}
+		}
+		if p3 && streams != 7 {
+			t.Errorf("%d stream resources, want 7 (find, match, the set's five)", streams)
+		}
+	}
+}
+
+// The 0.3.0 Rust stream edits refuse a template they do not fit, rather than
+// emitting a stub half edited.
+func TestRustStreamP3RefusesAnUnknownTemplate(t *testing.T) {
+	for _, c := range []struct{ name, src, want string }{
+		{"no constructor", "pub struct S {\n    inner: x,\n}\n", "no single resource constructor"},
+		{"two constructors", "{ inner: a::B::new(), } { inner: a::B::new(), }", "no single resource constructor"},
+		{"a missing edit", "{ inner: a::B::new(), }", "occurs 0 times"},
+	} {
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), c.want) {
+					t.Errorf("%s: panic %v, want %q", c.name, r, c.want)
+				}
+			}()
+			rustStreamP3(c.src, true)
+		}()
+	}
+	if got := rustStreamP3("anything", false); got != "anything" {
+		t.Errorf("0.2 changed the template: %q", got)
 	}
 }
 
@@ -1842,6 +1951,152 @@ func TestWitSetStreamKebabPanicsOnDisagreement(t *testing.T) {
 		}
 	}()
 	witSetStreamKebab(witSet{}, "nope")
+}
+
+// The wasi 0.3.0 C stub keeps a match_func stream's position in a[1]: a state
+// block of 8 bytes or less gives the struct one word, and is refused at
+// generation. A stream that keeps no position, and a 0.2 stub, are not.
+func TestCOneShotPiecesNeedsASecondStateWord(t *testing.T) {
+	small := &compile.StreamSize{StateBytes: 8}
+	if got := cOneShotPieces("x", small, false, true); got != "x" {
+		t.Errorf("a 0.2 stub was changed: %q", got)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "a[1]") {
+			t.Errorf("no panic naming a[1] for an 8-byte state block: %v", r)
+		}
+	}()
+	cOneShotPieces("x", small, true, true)
+}
+
+// A wasi 0.3.0 find stream's push hands over at most the smaller of
+// max_input_buffer and abi.StreamPieceBytes; with no max_input_buffer, the
+// piece; under 0.2, max_input_buffer or no limit.
+func TestRustComponentFindPushLimit(t *testing.T) {
+	size := func(s string) *compile.StreamSize {
+		if s == "" {
+			return &compile.StreamSize{}
+		}
+		m, err := config.ParseMemorySize(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &compile.StreamSize{MaxInputBuffer: m}
+	}
+	piece := fmt.Sprint(abi.StreamPieceBytes)
+	for _, c := range []struct {
+		buf  string
+		p3   bool
+		want string
+	}{
+		{"64KiB", true, "65536"},
+		{"128MiB", true, piece},
+		{"", true, piece},
+		{"64KiB", false, "65536"},
+		{"", false, "usize::MAX"},
+	} {
+		src := genRustComponentStreamP2("matcher", "find_func", "f", "f", size(c.buf), c.p3)
+		if want := "chunk.len().min(" + c.want + ")"; !strings.Contains(src, want) {
+			t.Errorf("max_input_buffer %q, p3 %v: no %q", c.buf, c.p3, want)
+		}
+	}
+}
+
+// streamErrorNamed panics on a name streamErrors does not have.
+func TestStreamErrorNamedPanicsOnUnknown(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no stream error nope") {
+			t.Errorf("no panic naming the error: %v", r)
+		}
+	}()
+	streamErrorNamed("nope")
+}
+
+// A config built in code with a `wasi:` value regexped does not build for is
+// refused before any stub is written.
+func TestGenerateRefusesUnknownWasi(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "new", "s.rs")
+	cfg := config.BuildConfig{WasmFormat: "component", ImportModule: "m", Wasi: "0.3", StubFile: "s.rs",
+		Patterns: []config.PatternEntry{{Regexp: "a", FindFunc: "f"}}}
+	if err := CmdGenerateStub(cfg, out); err == nil || !strings.HasPrefix(err.Error(), `wasi: "0.3" is not a WASI version`) {
+		t.Errorf("CmdGenerateStub: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
+		t.Errorf("CmdGenerateStub made %s before refusing: %v", filepath.Dir(out), err)
+	}
+}
+
+// The error-code enum's case numbers are written in three places: the WIT's
+// enum line (errorCodeEnum), inputClosedCase — the number a wasi 0.3.0
+// component answers — and the C stub's `case` lines. Under wasi 0.3.0, with
+// and without an overlapping streaming set: input-closed's place in each
+// interface's enum is inputClosedCase, every stream resource carries it, and
+// the C stub reads that number as RX_ERR_STREAM_FINISHED (no stub names
+// input-closed: it cannot receive it), as the Rust stub does;
+// pending-starts-cap's place, where the enum has it, is the number the C stub
+// reads it at.
+func TestInputClosedCaseIsItsPlaceInTheWIT(t *testing.T) {
+	for _, overlapping := range []bool{false, true} {
+		cfg := streamParityCfg()
+		cfg.Wasi = config.WasiP3
+		cfg.Sets[0].Overlapping = overlapping
+		wit, _, res, _, _, err := ComponentArtifactsWithSets(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cStub := cComponentStreamErrOf(cfg)
+		enums := 0
+		for _, l := range strings.Split(wit, "\n") {
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "enum error-code { ") {
+				continue
+			}
+			enums++
+			cases := strings.Split(strings.TrimSuffix(strings.TrimPrefix(l, "enum error-code { "), " }"), ", ")
+			closed, psc := -1, -1
+			for i, c := range cases {
+				switch c {
+				case "input-closed":
+					closed = i
+				case "pending-starts-cap":
+					psc = i
+				}
+			}
+			if closed < 0 || uint32(closed) != inputClosedCase(cfg) { //nolint:gosec // a small index
+				t.Errorf("overlapping %v: input-closed is case %d of %q, inputClosedCase is %d", overlapping, closed, l, inputClosedCase(cfg))
+			}
+			if want := fmt.Sprintf("    case %d: return RX_ERR_STREAM_FINISHED;\n", closed); !strings.Contains(cStub, want) {
+				t.Errorf("overlapping %v: the C stub has no %q:\n%s", overlapping, want, cStub)
+			}
+			if (psc >= 0) != overlapping {
+				t.Errorf("overlapping %v: pending-starts-cap is case %d of %q", overlapping, psc, l)
+			}
+			if want := fmt.Sprintf("    case %d: return RX_ERR_PENDING_STARTS_CAP;\n", psc); overlapping && !strings.Contains(cStub, want) {
+				t.Errorf("the C stub has no %q:\n%s", want, cStub)
+			}
+		}
+		if enums != 2 {
+			t.Errorf("overlapping %v: %d error-code enums in the WIT, want 2 (matcher, sets):\n%s", overlapping, enums, wit)
+		}
+		streams := 0
+		for name, r := range res {
+			if !r.InputStream {
+				continue
+			}
+			streams++
+			if r.InputClosedCode != inputClosedCase(cfg) {
+				t.Errorf("overlapping %v: %s answers input-closed as %d, inputClosedCase is %d", overlapping, name, r.InputClosedCode, inputClosedCase(cfg))
+			}
+		}
+		if streams == 0 {
+			t.Errorf("overlapping %v: no resource takes its input as a stream", overlapping)
+		}
+		for _, iface := range []string{"matcher", "sets"} {
+			if want := iface + "::ErrorCode::InputClosed => Error::StreamFinished,\n"; !strings.Contains(rustComponentStreamErrors(iface, cfg), want) {
+				t.Errorf("overlapping %v: the Rust stub has no %q", overlapping, want)
+			}
+		}
+	}
 }
 
 // Every stream resource gets its canonical names: rebase where the kind has

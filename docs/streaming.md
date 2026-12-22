@@ -40,7 +40,7 @@ loop {
 
 The runnable versions are the five stream examples. Four stream a find:
 [stream-errors](../examples/wasmtime/rust/stream-errors) (Rust, one
-synchronous loop), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
+synchronous loop, a `wasi: 0.3.0` component), [csv-stream](../examples/wasmtime/go/csv-stream) (Go,
 goroutines and channels), [log-accounts](../examples/node/log-accounts)
 (JavaScript, an async generator) and
 [secrets-stream](../examples/node/secrets-stream) (async Rust on Node.js,
@@ -268,7 +268,7 @@ input buffer, because the search restarts there.
 - Most patterns read a BOUNDED number of bytes past a match (K, reported by
   `compile --verbose`): one byte for `[a-z]+`, none for a literal.
 - Some read an UNBOUNDED number: a greedy loop whose class contains what
-  follows it — `[^']*'`, `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
+  follows it — `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
   compile error unless the entry says `unbounded_buffer: SIZE`.
 
 `unbounded_buffer` is the per-stream CAP on those kept bytes — a cap on KEPT
@@ -348,6 +348,7 @@ are its own.
 | unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
 | pending-starts cap | an overlapping set's `find`: more pending match starts than `unbounded_buffer` holds | FATAL |
+| input closed | a `wasi: 0.3.0` component's `push` after the writer of the stream's input was dropped — only to a caller that drives the WIT itself: a stub keeps the writer | nothing taken; the stream answers it to every later push of bytes |
 
 Their names per language:
 
@@ -361,9 +362,13 @@ Their names per language:
 | rebase not now | `RebaseNotNow` | `ErrRebaseNotNow` | `RX_ERR_REBASE_NOT_NOW` | `rebase is allowed only …` | `rebase-not-now` |
 | attempt too old | `AttemptTooOld` | `ErrAttemptTooOld` | `RX_ERR_ATTEMPT_TOO_OLD` | `… alive for more than 2 GiB …` | `attempt-too-old` |
 | pending-starts cap | `PendingStartsCap` | `ErrPendingStartsCap` | `RX_ERR_PENDING_STARTS_CAP` | `… more pending match starts than its unbounded_buffer …` | `pending-starts-cap` |
+| input closed | — | — | — | — | `input-closed` |
 
 The pending-starts cap is named only by the stubs and WIT of a config with an
-overlapping streaming set, the only stream that can answer it.
+overlapping streaming set, the only stream that can answer it. Input closed is
+in the WIT of a `wasi: 0.3.0` component only, and no stub names it: a stub
+keeps the writer of its stream's input for as long as the stream lives, so only
+a caller that drives the WIT itself can receive it.
 
 ## Memory
 
@@ -453,6 +458,11 @@ A streaming set's module is 12× to 40× the size of the whole-input one (its
 product automata).
 
 A component's every push copies the chunk into the component (about 0.6-0.9
-ns per byte), and a find stream's step at the default `results_per_call: 1`
+ns per byte), and a find stream's push copies what it takes once more, into
+its input buffer. Under `wasi: 0.3.0` the input comes through a `stream<u8>`:
+ONE copy, by the host, from the caller's chunk into the stream — 2.4× to 2.8×
+faster than 0.2 at 64 KiB chunks, slower below about 768 bytes (see
+[component.md](component.md#wasi-030-the-input-through-a-streamu8)). A find
+stream's step at the default `results_per_call: 1`
 crosses the component boundary once per result: raise it for match-dense
 input.

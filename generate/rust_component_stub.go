@@ -82,13 +82,13 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 			}
 			for _, x := range [][2]string{{"match_func", re.MatchFunc}, {"find_func", re.FindFunc}, {"groups_func", re.GroupsFunc}} {
 				if x[1] != "" {
-					inner += genRustComponentStream("matcher", x[0], x[1], names[x[1]], sizes[x[1]].Stream)
+					inner += genRustComponentStream("matcher", x[0], x[1], names[x[1]], sizes[x[1]].Stream, cfg.WasiP3())
 				}
 			}
 		}
 		for _, ws := range sets {
 			for _, c := range ws.streams {
-				inner += genRustComponentStream("sets", c.field, c.origin, c.kebab, sizes[c.origin].Stream)
+				inner += genRustComponentStream("sets", c.field, c.origin, c.kebab, sizes[c.origin].Stream, cfg.WasiP3())
 			}
 		}
 	}
@@ -138,11 +138,11 @@ func genRustComponentStubFile(cfg config.BuildConfig) (string, error) {
 // "regexped merge" is the SAME command a module build uses — it dispatches on
 // wasm_format and shells out to wac here, to wasm-merge there:
 //
-//     cargo build --release --target wasm32-wasip2
+//     cargo build --release --target %s
 //     regexped merge --config=<config>.yaml --main=<your>.wasm %s
-//     wasmtime run <output from the config, or --output>
+//     wasmtime run %s<output from the config, or --output>
 //
-`, witBindgenReq, filepath.Base(cfg.WasmFile))
+`, witBindgenReq, rustComponentTarget(cfg), filepath.Base(cfg.WasmFile), wasmtimeP3Flags(cfg))
 
 	// The consumer world imports our interface. It lives in its own package so
 	// it cannot collide with the interface package nested beside it.
@@ -169,6 +169,23 @@ world %s {
 	}
 	b.WriteString(wrapRustModule(errs+inner, cfg.RustModuleName()))
 	return b.String(), nil
+}
+
+// rustComponentTarget is the Rust target a consumer builds for: wasip3 under
+// wasi: 0.3.0, whose stream inputs need the component-model async builtins.
+func rustComponentTarget(cfg config.BuildConfig) string {
+	if cfg.WasiP3() {
+		return "wasm32-wasip3"
+	}
+	return "wasm32-wasip2"
+}
+
+// wasmtimeP3Flags is what wasmtime needs to run a wasi 0.3.0 component.
+func wasmtimeP3Flags(cfg config.BuildConfig) string {
+	if cfg.WasiP3() {
+		return "-S p3 -W component-model-async "
+	}
+	return ""
 }
 
 // consumerWorld names the world the STUB declares. It must differ from the
@@ -267,6 +284,9 @@ func bindingPaths(cfg config.BuildConfig, pkg string, patterns, sets bool) strin
 		fmt.Fprintf(&b, "use %ssets;\n", base)
 	}
 	b.WriteString("\n")
+	if cfg.WasiP3() && cfg.AnyStreaming() {
+		b.WriteString(rustStreamPushHelper)
+	}
 	// ONE conversion per interface from its error enum into the stub's Error,
 	// so every wrapper converts with Error::from and a new enum case changes
 	// this and nothing else. There were eight identical match blocks.

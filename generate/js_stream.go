@@ -90,7 +90,7 @@ var jsGroupsEdits = []string{
 func jsStreamShared(ts, find, oneShot, match, prefix, groups, ovl bool) string {
 	psc := ""
 	if ovl {
-		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		e := streamErrorNamed(pendingStartsCap)
 		psc = fmt.Sprintf("\n    [%d, '%s'],", e.code, e.msg)
 	}
 	src := streamErrorText("{PSC}", psc, "{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),

@@ -50,6 +50,12 @@ type BuildConfig struct {
 	// flag would let the two diverge.
 	WasmFormat string `yaml:"wasm_format"`
 
+	// Wasi is the WASI version a COMPONENT is built for (wasi.go): 0.2, the
+	// default, loads in every component host; 0.3.0 gives every streaming
+	// export a `stream<u8>` input — one copy, the host's — and loads in WASI
+	// 0.3 hosts only. A load error in a module config.
+	Wasi WasiVersion `yaml:"wasi"`
+
 	// ImportModule above is the WASM import-module name — a WIRE string, which
 	// WASM lets be almost any UTF-8. The keys below are the SOURCE IDENTIFIER
 	// roles it used to serve alone, split out because their rules conflict: WIT
@@ -1212,6 +1218,9 @@ func LoadConfig(configPath string) (BuildConfig, error) {
 	// rather than per-command so that `compile` and `generate` cannot disagree
 	// about the output kind — the reason it is a config key and not a flag.
 	if err := validateFormat(&cfg, warnToStderr); err != nil {
+		return BuildConfig{}, fmt.Errorf("config %s: %w", configPath, err)
+	}
+	if err := validateWasi(raw, &cfg, warnToStderr); err != nil {
 		return BuildConfig{}, fmt.Errorf("config %s: %w", configPath, err)
 	}
 	if stubType, err := ResolveStubType(cfg); err == nil {

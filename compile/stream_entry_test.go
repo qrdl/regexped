@@ -156,6 +156,14 @@ func TestStreamCompileErrors(t *testing.T) {
 	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: maxRes(1 << 20)}}, 0, true); err != nil {
 		t.Errorf("results_per_call 1 Mi: %v", err)
 	}
+	// The check counts a wasi 0.3.0 representation whole: its reading end
+	// and closed flag after the 0.2 fields.
+	for _, sz := range []StreamSize{{StateBytes: 13, OutBytes: 8 * 3, ResultsPerCall: 3}, {StateBytes: 1 << 20, OutBytes: 12 * 1001, ResultsPerCall: 1001, IDSpace: 70}} {
+		e := streamExport{size: sz, in: &streamIn{}}
+		if got, max := int64(e.allocBytes()), streamLayoutBytes(sz); got > max {
+			t.Errorf("%+v: a 0.3.0 representation takes %d bytes, the check counts %d", sz, got, max)
+		}
+	}
 	// An automaton needing more registers than a table entry's 12 bits hold.
 	{
 		rp, err := resolvePattern(`a+`, nil, &CompileOptions{})

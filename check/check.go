@@ -27,6 +27,9 @@ var stubExt = map[string]string{"rust": ".rs", "go": ".go", "js": ".js", "ts": "
 // Run checks cfg; when w is non-nil it writes the report to w at level, in
 // format.
 func Run(cfg config.BuildConfig, w io.Writer, level compile.VerboseLevel, format compile.VerboseFormat) error {
+	if err := cfg.CheckWasi(); err != nil {
+		return err
+	}
 	rep := &compile.Reporter{Progress: os.Stderr}
 	var err error
 	if cfg.Component() {

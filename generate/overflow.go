@@ -147,20 +147,27 @@ var streamErrors = []streamError{
 
 // pendingStartsCap is the stream error only an overlapping set find stream
 // answers: a config without one does not name it (cfg.AnyOverlappingStream).
-// It is streamErrors' LAST entry.
 const pendingStartsCap = "PendingStartsCap"
+
+// streamErrorNamed is streamErrors' entry called name.
+func streamErrorNamed(name string) streamError {
+	for _, e := range streamErrors {
+		if e.name == name {
+			return e
+		}
+	}
+	panic("generate: no stream error " + name)
+}
 
 // streamErrorsOf is streamErrors as cfg's stubs name them: without
 // PendingStartsCap unless cfg has an overlapping set find stream.
 func streamErrorsOf(cfg config.BuildConfig) []streamError {
-	if cfg.AnyOverlappingStream() {
-		return streamErrors
-	}
 	var out []streamError
 	for _, e := range streamErrors {
-		if e.name != pendingStartsCap {
-			out = append(out, e)
+		if e.name == pendingStartsCap && !cfg.AnyOverlappingStream() {
+			continue
 		}
+		out = append(out, e)
 	}
 	return out
 }

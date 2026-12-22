@@ -504,6 +504,11 @@ fn pre(x: &[u8], c: usize) -> u32 {
 }
 
 fn main() {
+    // "big": the two checks of a one-shot chunk of more than 64 MiB alone.
+    if std::env::args().nth(1).as_deref() == Some("big") {
+        println!("{} {}", big(), bigover());
+        return;
+    }
     for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp, so] {
         for &(p, n) in INPUTS {
             let x = p.repeat(n).into_bytes();
@@ -512,6 +517,46 @@ fn main() {
             }
         }
     }
+}
+
+// A one-shot chunk of more than 64 MiB, which a wasi 0.3.0 component's stub
+// pushes in pieces: an a and BIG_RUN b's (abc_match is ab+c, undecided over
+// all of them).
+const BIG_RUN: usize = 65 << 20;
+
+fn big_chunk() -> Vec<u8> {
+    let mut x = vec![b'b'; BIG_RUN + 1];
+    x[0] = b'a';
+    x
+}
+
+// The chunk in ONE push: all of it taken, and the match ends where it does in
+// the whole input.
+fn big() -> u32 {
+    let x = big_chunk();
+    let mut s = match abc_match() { Ok(s) => s, Err(_) => return 0 };
+    let ok = matches!(s.push(&x), Ok(Pushed::Taken(n)) if n == x.len())
+        && matches!(s.push(b"c"), Ok(Pushed::Taken(1)))
+        && s.finish().is_ok()
+        && matches!(s.step(), Ok(Step::Match(end)) if end == x.len() + 1)
+        && matches!(s.step(), Ok(Step::Done));
+    ok as u32
+}
+
+// The chunk pushed where its FIRST piece fits below 2^32 - 1 and the whole
+// does not: position overflow for the whole chunk, none of it scanned — a
+// stream that had scanned the first piece's a and b's would not match the
+// abbc pushed next.
+fn bigover() -> u32 {
+    let x = big_chunk();
+    let mut s = match abc_match() { Ok(s) => s, Err(_) => return 0 };
+    let ok = s.rebase(0xFBFF_FF00).is_ok()
+        && matches!(s.push(&x), Err(Error::PositionOverflow))
+        && matches!(s.push(b"abbc"), Ok(Pushed::Taken(4)))
+        && s.finish().is_ok()
+        && matches!(s.step(), Ok(Step::Match(end)) if end as u64 == 0xFBFF_FF04)
+        && matches!(s.step(), Ok(Step::Done));
+    ok as u32
 }
 `
 }
@@ -1053,6 +1098,67 @@ unsigned far(void) {
     return ok;
 }
 
+/* A one-shot chunk of more than 64 MiB, which a wasi 0.3.0 component's stub
+   pushes in pieces: an a and BIG_RUN b's (abc_match is ab+c, undecided over
+   all of them), in memory grown for it. */
+#define BIG_RUN (65u << 20)
+#define BIG_LEN (BIG_RUN + 1)
+static unsigned char *big_chunk(void) {
+    size_t base = __builtin_wasm_memory_grow(0, (BIG_LEN + 65535) / 65536);
+    if (base == (size_t)-1) return 0;
+    volatile unsigned char *p = (unsigned char *)(base * 65536);
+    p[0] = 'a';
+    for (size_t k = 1; k < BIG_LEN; k++) {
+        p[k] = 'b';
+    }
+    return (unsigned char *)(base * 65536);
+}
+
+/* The chunk in ONE push: all of it taken, and the match ends where it does
+   in the whole input. */
+__attribute__((export_name("big")))
+unsigned big(void) {
+    rx_abc_match_stream_t s;
+    rx_match_t m;
+    unsigned ok = 0;
+    unsigned char *p = big_chunk();
+    if (!p || abc_match_open(&s) != 0) return 0;
+    if (abc_match_push(&s, p, BIG_LEN) == (int)BIG_LEN &&
+        abc_match_push(&s, (const unsigned char *)"c", 1) == 1 &&
+        abc_match_finish(&s) == 0 &&
+        abc_match_step(&s, &m) == RX_STEP_MATCH &&
+        (unsigned long long)m.end == BIG_LEN + 1ull &&
+        abc_match_step(&s, &m) == RX_STEP_DONE) {
+        ok = 1;
+    }
+    abc_match_close(&s);
+    return ok;
+}
+
+/* The chunk pushed where its FIRST piece fits below 2^32 - 1 and the whole
+   does not: position overflow for the whole chunk, none of it scanned — a
+   stream that had scanned the first piece's a and b's would not match the
+   abbc pushed next. */
+__attribute__((export_name("bigover")))
+unsigned bigover(void) {
+    rx_abc_match_stream_t s;
+    rx_match_t m;
+    unsigned ok = 0;
+    unsigned char *p = big_chunk();
+    if (!p || abc_match_open(&s) != 0) return 0;
+    if (abc_match_rebase(&s, 0xFBFFFF00u) == 0 &&
+        abc_match_push(&s, p, BIG_LEN) == RX_ERR_POSITION_OVERFLOW &&
+        abc_match_push(&s, (const unsigned char *)"abbc", 4) == 4 &&
+        abc_match_finish(&s) == 0 &&
+        abc_match_step(&s, &m) == RX_STEP_MATCH &&
+        (unsigned long long)m.end == 0xFBFFFF04ull &&
+        abc_match_step(&s, &m) == RX_STEP_DONE) {
+        ok = 1;
+    }
+    abc_match_close(&s);
+    return ok;
+}
+
 __attribute__((export_name("line")))
 unsigned line(int k) {
     int per = (int)(sizeof inputs / sizeof inputs[0]) * 3;
@@ -1277,93 +1383,6 @@ console.log(got.join(' '));
 		})
 	})
 
-	// The component stubs: the same drivers over the stream resources.
-	compSetup := func(t *testing.T, stub string, files map[string]string) string {
-		t.Helper()
-		for _, tool := range []string{"wasm-tools", "wac"} {
-			if _, err := exec.LookPath(tool); err != nil {
-				t.Skipf("%s not on PATH", tool)
-			}
-		}
-		dir := t.TempDir()
-		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
-			"wasm_format: component\noutput: composed.wasm\nstub_file: "+stub+"\n", 1)
-		for name, body := range files {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
-		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
-		return dir
-	}
-	t.Run("rust component", func(t *testing.T) {
-		if _, err := exec.LookPath("cargo"); err != nil {
-			t.Skip("cargo not on PATH")
-		}
-		dir := compSetup(t, "stubs.rs", map[string]string{
-			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
-			"main.rs":    streamStubRustDriver()})
-		cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", "wasm32-wasip2")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings") // a stub that warns fails
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "target may not be installed") || strings.Contains(string(out), "offline") {
-				t.Skipf("cannot build for wasm32-wasip2 offline:\n%s", out)
-			}
-			t.Fatalf("cargo build: %v\n%s", err, out)
-		}
-		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/wasm32-wasip2/release/drive.wasm", "rx.wasm")
-		out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "composed.wasm")).CombinedOutput()
-		if err != nil {
-			t.Fatalf("wasmtime: %v\n%s", err, out)
-		}
-		compare(t, parseLines(t, out))
-	})
-	t.Run("c component", func(t *testing.T) {
-		clang := wasiClang(t)
-		if clang == "" {
-			t.Skip("no clang that targets wasm32-wasi")
-		}
-		dir := compSetup(t, "stubs.h", map[string]string{"guest.c": streamStubCDriver(false)})
-		cw, err := os.ReadFile(filepath.Join(dir, "wit", "consumer.wit"))
-		if err != nil {
-			t.Fatalf("generate wrote no consumer world: %v", err)
-		}
-		end := strings.LastIndex(string(cw), "}")
-		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" + string(cw[end:])
-		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		m := regexp.MustCompile(`world (\S+) \{`).FindStringSubmatch(world)
-		if m == nil {
-			t.Fatalf("no world in the consumer WIT:\n%s", world)
-		}
-		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
-			"-DRX_SET_CACHE=0", "-o", "core.wasm", "guest.c", "stubs.c")
-		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
-		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
-		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
-		cmd := exec.Command("wasmtime", "run", "--invoke", "far()", "composed.wasm")
-		cmd.Dir = dir
-		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "1" {
-			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
-		}
-		compare(t, func(k int) uint32 {
-			cmd := exec.Command("wasmtime", "run", "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")
-			cmd.Dir = dir
-			out, err := cmd.Output()
-			if err != nil {
-				t.Fatalf("wasmtime --invoke line(%d): %v\n%s", k, err, out)
-			}
-			v, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
-			if err != nil {
-				t.Fatalf("line %d printed %q", k, out)
-			}
-			return uint32(v)
-		})
-	})
-
 	// The push's copies three ways: libc's memcpy / memmove (alloc), and with
 	// no libc memory.copy (bulk memory) or the stub's byte loop.
 	for _, v := range []struct{ alloc, bulk bool }{{true, false}, {false, false}, {false, true}} {
@@ -1423,6 +1442,248 @@ console.log(got.join(' '));
 			})
 		})
 	}
+
+	// The component stubs: the same drivers over the stream resources, under
+	// wasi 0.2 and 0.3.0 (the input through stream<u8>: a Rust guest for
+	// wasm32-wasip3, wasmtime with p3 and component-model-async).
+	for _, p3 := range []bool{false, true} {
+		componentStubLegs(t, bin, p3, compare, parseLines)
+	}
+}
+
+// componentStubLegs runs TestStreamStubs' component legs under wasi 0.2 or,
+// p3, 0.3.0.
+func componentStubLegs(t *testing.T, bin string, p3 bool, compare func(*testing.T, func(int) uint32), parseLines func(*testing.T, []byte) func(int) uint32) {
+	suffix, target, wasi, flags := "", "wasm32-wasip2", "", []string{"run"}
+	// noP3: why this wasmtime cannot run a 0.3.0 component — it does not
+	// know the options (before 0.3.0 support) — which skips the 0.3.0 legs.
+	noP3 := ""
+	if p3 {
+		suffix, target, wasi, flags = " p3", "wasm32-wasip3", "wasi: 0.3.0\n", []string{"run", "-S", "p3", "-W", "component-model-async"}
+		if out, err := exec.Command("wasmtime", append(flags, "--help")...).CombinedOutput(); err != nil {
+			noP3 = fmt.Sprintf("this wasmtime does not run wasi 0.3.0 components (%v):\n%s", err, out)
+		}
+	}
+	// runWasmtime runs wasmtime in dir, stdout and stderr together; a
+	// wasmtime built without the component-model async support skips.
+	runWasmtime := func(t *testing.T, dir string, args ...string) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command("wasmtime", append(append([]string{}, flags...), args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil && strings.Contains(string(out), "component-model-async was disabled at compile-time") {
+			t.Skipf("this wasmtime was built without component-model-async:\n%s", out)
+		}
+		return out, err
+	}
+	compSetup := func(t *testing.T, stub string, files map[string]string) string {
+		t.Helper()
+		if noP3 != "" {
+			t.Skip(noP3)
+		}
+		for _, tool := range []string{"wasm-tools", "wac"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s not on PATH", tool)
+			}
+		}
+		if p3 {
+			wasmToolsP3(t)
+		}
+		dir := t.TempDir()
+		files["regexped.yaml"] = strings.Replace(streamStubConfig, "output: merged.wasm\n",
+			"wasm_format: component\n"+wasi+"output: composed.wasm\nstub_file: "+stub+"\n", 1)
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, nil, bin, "compile", "--config=regexped.yaml")
+		run(t, dir, nil, bin, "generate", "--config=regexped.yaml")
+		return dir
+	}
+	t.Run("rust component"+suffix, func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not on PATH")
+		}
+		dir := compSetup(t, "stubs.rs", map[string]string{
+			"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"drive\"\npath = \"main.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
+			"main.rs":    streamStubRustDriver()})
+		cargoBuild(t, dir, target)
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/"+target+"/release/drive.wasm", "rx.wasm")
+		out, err := runWasmtime(t, dir, "composed.wasm")
+		if err != nil {
+			t.Fatalf("wasmtime: %v\n%s", err, out)
+		}
+		compare(t, parseLines(t, out))
+		if p3 {
+			// A one-shot push of more than abi.StreamPieceBytes: the stub's
+			// piece loop, and its position check for the whole chunk (the
+			// driver's big and bigover).
+			if out, err := runWasmtime(t, dir, "composed.wasm", "big"); err != nil || strings.TrimSpace(string(out)) != "1 1" {
+				t.Errorf("a one-shot chunk of more than 64 MiB in one push, then past 2^32 - 1: %v %q, want \"1 1\"", err, out)
+			}
+		}
+	})
+	if p3 {
+		// The stub's streams used inside a plain exported func, not main: a
+		// 0.3.0 push the stub makes never waits (it writes the input itself),
+		// so a caller that may not wait can use it.
+		t.Run("rust component p3 plain export", func(t *testing.T) {
+			if _, err := exec.LookPath("cargo"); err != nil {
+				t.Skip("cargo not on PATH")
+			}
+			dir := compSetup(t, "stubs.rs", map[string]string{
+				"Cargo.toml": "[package]\nname = \"drive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\npath = \"lib.rs\"\n\n[dependencies]\nwit-bindgen = \"0.61\"\n",
+				"lib.rs":     streamStubRustExportDriver()})
+			patchConsumerWorld(t, filepath.Join(dir, "stubs.rs"), "    export all: func() -> list<u32>;\n")
+			cargoBuild(t, dir, target)
+			run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=target/"+target+"/release/drive.wasm", "rx.wasm")
+			out, err := runWasmtime(t, dir, "--invoke", "all()", "composed.wasm")
+			if err != nil {
+				t.Fatalf("wasmtime --invoke all(): %v\n%s", err, out)
+			}
+			list := strings.Trim(strings.TrimSpace(string(out)), "[]")
+			compare(t, parseLines(t, []byte(strings.ReplaceAll(list, ", ", "\n")+"\n")))
+		})
+	}
+	t.Run("c component"+suffix, func(t *testing.T) {
+		clang := wasiClang(t)
+		if clang == "" {
+			t.Skip("no clang that targets wasm32-wasi")
+		}
+		dir := compSetup(t, "stubs.h", map[string]string{"guest.c": streamStubCDriver(false)})
+		cw, err := os.ReadFile(filepath.Join(dir, "wit", "consumer.wit"))
+		if err != nil {
+			t.Fatalf("generate wrote no consumer world: %v", err)
+		}
+		end := strings.LastIndex(string(cw), "}")
+		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" +
+			"    export big: func() -> u32;\n    export bigover: func() -> u32;\n" + string(cw[end:])
+		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`world (\S+) \{`).FindStringSubmatch(world)
+		if m == nil {
+			t.Fatalf("no world in the consumer WIT:\n%s", world)
+		}
+		run(t, dir, nil, clang, "--target=wasm32-wasi", "-nostdlib", "-Wl,--no-entry", "-O2", "-Wall", "-Werror",
+			"-DRX_SET_CACHE=0", "-o", "core.wasm", "guest.c", "stubs.c")
+		run(t, dir, nil, "wasm-tools", "component", "embed", "wit", "core.wasm", "--world", m[1], "-o", "embedded.wasm")
+		run(t, dir, nil, "wasm-tools", "component", "new", "embedded.wasm", "-o", "guest.wasm")
+		run(t, dir, nil, bin, "merge", "--config=regexped.yaml", "--main=guest.wasm", "rx.wasm")
+		// The guest's exports are plain funcs, a caller that may not wait: the
+		// stub's pushes write the input themselves and never wait.
+		if out, err := runWasmtime(t, dir, "--invoke", "far()", "composed.wasm"); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
+		}
+		if p3 {
+			// A one-shot push of more than abi.StreamPieceBytes: the stub's
+			// piece loop, and its position check for the whole chunk.
+			for _, c := range [][2]string{
+				{"big()", "a one-shot chunk of more than 64 MiB in one push"},
+				{"bigover()", "such a chunk past 2^32 - 1: position overflow, nothing scanned"},
+			} {
+				if out, err := runWasmtime(t, dir, "--invoke", c[0], "composed.wasm"); err != nil || strings.TrimSpace(string(out)) != "1" {
+					t.Errorf("%s: %v %q, want 1", c[1], err, out)
+				}
+			}
+		}
+		compare(t, func(k int) uint32 {
+			out, err := runWasmtime(t, dir, "--invoke", fmt.Sprintf("line(%d)", k), "composed.wasm")
+			if err != nil {
+				t.Fatalf("wasmtime --invoke line(%d): %v\n%s", k, err, out)
+			}
+			v, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
+			if err != nil {
+				t.Fatalf("line %d printed %q", k, out)
+			}
+			return uint32(v)
+		})
+	})
+
+}
+
+// wasmToolsP3 skips a wasi 0.3.0 test when wasm-tools is absent or older than
+// 1.258.0, the first version tested to encode stream types (1.215.0 does
+// not, and no cheap probe tells the versions apart: both exit 0).
+func wasmToolsP3(t *testing.T) string {
+	t.Helper()
+	tool, err := exec.LookPath("wasm-tools")
+	if err != nil {
+		t.Skip("wasm-tools not in PATH")
+	}
+	out, err := exec.Command(tool, "--version").CombinedOutput()
+	m := regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`).FindStringSubmatch(string(out))
+	if err != nil || m == nil {
+		t.Skipf("wasm-tools --version: %v %q", err, out)
+	}
+	v := [3]int{}
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	if v[0] < 1 || (v[0] == 1 && v[1] < 258) {
+		t.Skipf("wasm-tools %s is older than 1.258.0, the first tested to encode wasi 0.3.0 stream types", m[0])
+	}
+	return tool
+}
+
+// cargoBuild builds the crate in dir for target, offline; a stub that warns
+// fails the build.
+func cargoBuild(t *testing.T, dir, target string) {
+	t.Helper()
+	cmd := exec.Command("cargo", "build", "--offline", "--release", "--target", target)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "RUSTFLAGS=-D warnings")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "target may not be installed") || strings.Contains(string(out), "offline") {
+			t.Skipf("cannot build for %s offline:\n%s", target, out)
+		}
+		t.Fatalf("cargo build: %v\n%s", err, out)
+	}
+}
+
+// patchConsumerWorld adds line to the consumer world of the Rust component
+// stub at path.
+func patchConsumerWorld(t *testing.T, path, line string) {
+	t.Helper()
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc := regexp.MustCompile(`world \S+-consumer \{\n`).FindIndex(src)
+	if loc == nil {
+		t.Fatalf("no consumer world in %s", path)
+	}
+	out := string(src[:loc[1]]) + line + string(src[loc[1]:])
+	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// streamStubRustExportDriver is streamStubRustDriver as a library: its
+// operations answered by an exported plain func, all(), in a list.
+func streamStubRustExportDriver() string {
+	d := streamStubRustDriver()
+	i := strings.Index(d, "fn main() {")
+	return d[:i] + `struct G;
+
+impl Guest for G {
+    fn all() -> Vec<u32> {
+        let mut v = Vec::new();
+        for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp, so] {
+            for &(p, n) in INPUTS {
+                let x = p.repeat(n).into_bytes();
+                for &c in CHUNKS {
+                    v.push(f(&x, c));
+                }
+            }
+        }
+        v
+    }
+}
+
+export!(G);
+`
 }
 
 // The stream stubs' sources, generated in-process (TestStreamStubs runs the

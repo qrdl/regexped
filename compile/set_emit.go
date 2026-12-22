@@ -2600,6 +2600,9 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			}
 		}
 	}
+	// wasi: 0.3.0 stream builtins, after every `[resource-new]`.
+	streamInBase := numFuncImports
+	numFuncImports += streamInputImports(patResources)
 
 	// Assign function indices.
 	baseIdx := make([]int, len(patterns))
@@ -2699,7 +2702,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		// mixed config lose every single-pattern export while the WIT still
 		// declared them, which `component new` then refused as a missing
 		// interface function.
-		patAdapters = componentAdapters(patterns, opts.ExportNames, opts.PatternResources, numFuncImports)
+		patAdapters = componentAdapters(patterns, opts.ExportNames, opts.PatternResources, numFuncImports, streamInBase)
 		setAdapters = componentSetAdapters(sets, setBaseIdx, resNewIdx, opts.SetNames,
 			setTypeI32I32ToI32, setTypeI32x3ToI32, setTypeCompNext, setTypeCompVoid)
 		total += 3 + len(patAdapters) + len(setAdapters)
@@ -2815,6 +2818,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			importSec = append(importSec, 0x00) // kind: function
 			importSec = utils.AppendULEB128(importSec, uint32(setTypeCompNext))
 		}
+		importSec = appendStreamInputImports(importSec, patResources, setTypeI32x3ToI32, setTypeCompNext, setTypeCompVoid)
 		out = appendSection(out, 2, importSec)
 	}
 
@@ -2974,7 +2978,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 			case adapterPatDtor:
 				fs = append(fs, byte(setTypeCompVoid)) // (rep) → ()
 			case adapterStreamCtor, adapterStreamPush, adapterStreamNext, adapterStreamFinish, adapterStreamRebase, adapterStreamDtor:
-				fs = append(fs, byte([]int{streamCtorTypeIdx, setTypeI32x3ToI32, setTypeCompNext, setTypeI32I32ToI32, setTypeCompVoid}[a.kind.streamType()]))
+				fs = append(fs, byte([]int{streamCtorTypeIdx, setTypeI32x3ToI32, setTypeCompNext, setTypeI32I32ToI32, setTypeCompVoid}[a.streamType()]))
 			default:
 				// find and groups alike: (ptr, len, start) → retptr.
 				fs = append(fs, byte(setTypeI32x3ToI32))

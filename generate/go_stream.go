@@ -29,7 +29,7 @@ func goStreamShared(cfg config.BuildConfig) string {
 	// The overlapping set find stream's own error, only where one is.
 	epscVar, epscCase := "", ""
 	if cfg.AnyOverlappingStream() {
-		e := streamErrors[len(streamErrors)-1] // PendingStartsCap
+		e := streamErrorNamed(pendingStartsCap)
 		epscVar = fmt.Sprintf("\t// %s: an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.\n\t%s = errors.New(%q)\n",
 			ns("ErrPendingStartsCap"), ns("ErrPendingStartsCap"), e.msg)
 		epscCase = fmt.Sprintf("\tcase %d:\n\t\treturn %s\n", e.code, ns("ErrPendingStartsCap"))

@@ -6,3 +6,10 @@ edition = "2021"
 [[bin]]
 name = "stream_errors"
 path = "main.rs"
+
+# A GUEST component, built for wasm32-wasip3 and composed with the regexp
+# component by `wac`. The generated stub needs wit-bindgen with its default
+# features: they include `async`, which carries the stream<u8> the stub writes
+# each chunk to.
+[dependencies]
+wit-bindgen = "0.61"

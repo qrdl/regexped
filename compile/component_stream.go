@@ -33,6 +33,14 @@ import (
 //	    (16 bytes) 8-aligned after B; a groups stream's lowered results
 //	    after that (streamGroupsAreaBytes)
 //
+// Under `wasi: 0.3.0` (streamIn) the input is a `stream<u8>`: the
+// constructor takes its reading end (kept after the representation's last
+// field, inOff), and push takes (rep, len) — the stub has started writing the
+// chunk — and READS it where today's adapter copies the lowered block: a
+// `find` stream into I's free tail, a one-shot stream into a block of len
+// bytes on the per-call chain (freed by the post-return, as the lowered block
+// is). One copy, the host's. The dtor drops the reading end.
+//
 // A stream that could not get memory for its notes is DEAD (E11 (b)): every
 // later call answers out-of-memory. A push that cannot grow I answers
 // out-of-memory with nothing taken, and may be tried again (D10 (b)). I and N
@@ -61,6 +69,70 @@ const (
 	streamCodeLast      = abi.StreamPendingStartsCap
 	streamFindStepAreaB = 16
 )
+
+// streamIn is a wasi 0.3.0 stream resource's input builtins, by import index:
+// read is the async-lowered stream.read (handle, ptr, n) → result, cancel
+// the stream.cancel-read (handle) → result, drop the stream.drop-readable
+// (handle) → (). A result is BLOCKED (−1), or the count << 4 | the status.
+// closed is the WIT error-code's input-closed case.
+type streamIn struct{ read, cancel, drop, closed uint32 }
+
+// streamStatusDropped is a read's status once the writing end is gone: the
+// host traps on any later read of that end.
+const streamStatusDropped = 1
+
+// streamInImports is the imports one such resource adds.
+const streamInImports = 3
+
+// streamInputImports counts the wasi 0.3.0 stream builtins resources import.
+func streamInputImports(resources []patternResource) int {
+	n := 0
+	for _, r := range resources {
+		if r.stream != nil && r.res.InputStream {
+			n += streamInImports
+		}
+	}
+	return n
+}
+
+// appendStreamInputImports appends them, in resource order — the order
+// componentAdapters numbers them in — with their types: read (i32, i32, i32)
+// → i32, cancel (i32) → i32, drop (i32) → ().
+func appendStreamInputImports(sec []byte, resources []patternResource, readType, cancelType, dropType int) []byte {
+	for _, r := range resources {
+		if r.stream == nil || !r.res.InputStream {
+			continue
+		}
+		for _, imp := range []struct {
+			name string
+			typ  int
+		}{{r.res.StreamRead, readType}, {r.res.StreamCancelRead, cancelType}, {r.res.StreamDropReadable, dropType}} {
+			sec = appendString(sec, r.res.ResourceImport)
+			sec = appendString(sec, imp.name)
+			sec = append(sec, 0x00)                         // kind: function
+			sec = utils.AppendULEB128(sec, uint32(imp.typ)) //nolint:gosec // a type index
+		}
+	}
+	return sec
+}
+
+// inOff is where a wasi 0.3.0 stream keeps its input's reading end: after
+// everything else in the representation, so the 0.2 layout does not move.
+func (e *streamExport) inOff() int32 { return (e.repBytes() + 3) &^ 3 }
+
+// closedOff is where a wasi 0.3.0 stream notes, non-zero, that a read found
+// its input's writer gone: it never reads that end again (the host traps on
+// a read after it reported the drop), and a push with bytes to read answers
+// input-closed.
+func (e *streamExport) closedOff() int32 { return e.inOff() + 4 }
+
+// allocBytes is the representation's size.
+func (e *streamExport) allocBytes() int32 {
+	if e.in != nil {
+		return e.inOff() + 8
+	}
+	return e.repBytes()
+}
 
 func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // bounded by checkStreamLayout
 func (e *streamExport) repBytes() int32 {
@@ -149,6 +221,20 @@ const (
 	satI32x2                          // (i32, i32) → i32
 	satVoid                           // (i32) → ()
 )
+
+// streamType is the adapter's core type: under wasi 0.3.0 the constructor
+// takes the stream handle, (i32) → i32, and push (rep, len) → retptr.
+func (a componentAdapter) streamType() streamAdapterType {
+	if a.stream != nil && a.stream.in != nil {
+		switch a.kind {
+		case adapterStreamCtor:
+			return satI32
+		case adapterStreamPush:
+			return satI32x2
+		}
+	}
+	return a.kind.streamType()
+}
 
 func (k adapterKind) streamType() streamAdapterType {
 	switch k {
@@ -302,18 +388,31 @@ func (c *streamComp) freeAt(w *wbuf, off int32, tmp uint32) {
 	w.b = emitReleaseHeld(w.b, func(b []byte) []byte { return lget(b, 0) }, off, int(c.free), tmp)
 }
 
-// ctor: () → handle.
+// ctor: () → handle; under wasi 0.3.0 (data) → handle, data the input's
+// reading end, kept at inOff.
 func (c *streamComp) ctor(resNew uint32) []byte {
-	w := newWbuf(0)
+	nParams := uint32(0)
+	if c.e.in != nil {
+		nParams = 1
+	}
+	w := newWbuf(nParams)
 	var lRep, lChain uint32
 	w.i32s(&lRep, &lChain)
 	w.b = lset(gget(w.b, c.chain), lChain)
-	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.repBytes())
+	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.allocBytes())
 	w.tee(lRep)
 	w.i32(0)
 	w.i32(srBytes)
 	w.op(0xFC, 0x0B, 0x00) // memory.fill: the header
 	w.b = gset(lget(w.b, lChain), c.chain)
+	if c.e.in != nil {
+		w.get(lRep)
+		w.get(0)
+		w.b = st32(w.b, c.e.inOff())
+		w.get(lRep)
+		w.i32(0)
+		w.b = st32(w.b, c.e.closedOff()) // a reused block holds anything
+	}
 	w.get(lRep)
 	w.i32(srA)
 	w.op(0x6A)
@@ -327,15 +426,136 @@ func (c *streamComp) ctor(resNew uint32) []byte {
 	return w.endBody()
 }
 
-// dtor: (rep) → ().
+// dtor: (rep) → (); under wasi 0.3.0 it drops the input's reading end.
 func (c *streamComp) dtor() []byte {
 	w := newWbuf(1)
 	lt := w.i32L()
+	if c.e.in != nil {
+		w.get(0)
+		w.b = ld32(w.b, c.e.inOff())
+		w.call(c.e.in.drop)
+	}
 	c.freeAt(w, srN, lt)
 	c.freeAt(w, srI, lt)
 	w.get(0)
 	w.call(c.free)
 	return w.endBody()
+}
+
+// readInput reads at most the n (local) bytes of the chunk the stub is
+// writing to the input stream into the address in local dst, and leaves the
+// count read in local n: an async-lowered read the waiting write meets at
+// once, or — BLOCKED, nothing written — cancelled, answering what it got. No
+// read for n = 0: a zero-length read is a readiness probe that would wait.
+// A DROPPED status is noted at closedOff. The caller has checked closedOff:
+// a read of an end already reported dropped traps.
+func (c *streamComp) readInput(w *wbuf, dst, n uint32) {
+	w.get(n)
+	w.ifThen()
+	w.get(0)
+	w.b = ld32(w.b, c.e.inOff())
+	w.get(dst)
+	w.get(n)
+	w.call(c.e.in.read)
+	w.tee(n)
+	w.i32(-1)
+	w.op(0x46) // eq: BLOCKED
+	w.ifThen()
+	w.get(0)
+	w.b = ld32(w.b, c.e.inOff())
+	w.call(c.e.in.cancel)
+	w.set(n)
+	w.end()
+	w.get(n)
+	w.i32(15)
+	w.op(0x71) // and: the status
+	w.i32(streamStatusDropped)
+	w.op(0x46)
+	w.ifThen()
+	w.get(0)
+	w.i32(1)
+	w.b = st32(w.b, c.e.closedOff())
+	w.end()
+	w.get(n)
+	w.i32(4)
+	w.op(0x76) // shr_u: the count
+	w.set(n)
+	w.end()
+}
+
+// closedNow pushes whether the input's writer is known to be gone.
+func (c *streamComp) closedNow(w *wbuf) {
+	w.get(0)
+	w.b = ld32(w.b, c.e.closedOff())
+}
+
+// oneShotRefuses pushes whether the module's one-shot push will refuse a
+// push of n (local) bytes without scanning one — the tests at the head of
+// its push body (stream_emit.go, stream_prefix.go, stream_set_emit.go):
+// finished or complete, or, for a match_func stream, a position past
+// 2^32 − 1. The adapter then reads nothing, so the stream's write keeps
+// every byte, and calls the module's push for its own answer.
+func (c *streamComp) oneShotRefuses(w *wbuf, n uint32) {
+	flags, pos := uint32(ssFlags), uint32(0)
+	hasPos := false
+	switch {
+	case c.e.size.Prefix:
+		flags, pos, hasPos = spFlags, spPos, true
+	case c.e.field == "match_func":
+		flags, pos, hasPos = smFlags, smPos, true
+	}
+	w.get(0)
+	w.b = ld32(w.b, srA+flags)
+	if c.e.size.Prefix {
+		w.i32(smComplete | smFinished)
+		w.op(0x71)
+	}
+	w.i32(0)
+	w.op(0x47) // ne
+	if hasPos {
+		w.get(0)
+		w.op(0x35, 0x02) // i64.load32_u
+		w.b = utils.AppendULEB128(w.b, srA+pos)
+		w.get(n)
+		w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
+		w.b = i64c(w.b, 0xFFFFFFFF)
+		w.op(0x56) // gt_u
+		w.op(0x72) // or
+	}
+}
+
+// findRefusal leaves in local r the answer the module's find push will give
+// a push of take (local) bytes without taking one, 0 when it takes them: its
+// own push with nothing dropped and nothing written (every test but the
+// position's; it changes nothing), then the position test (stream_find_emit.go
+// and stream_set_find.go: the end, plus take, past 2^32 − 1, 2^32 − 2 on a
+// groups stream).
+func (c *streamComp) findRefusal(w *wbuf, take, r uint32) {
+	c.a(w)
+	w.i32(0)
+	w.i32(0)
+	w.call(c.e.fnPush())
+	w.tee(r)
+	w.op(0x45) // eqz
+	w.ifThen()
+	end, limit := int64(sfbEnd), int64(0xFFFFFFFF)
+	if c.e.field == "find" {
+		end = sshEnd
+	} else if c.e.size.Groups > 0 {
+		limit = streamGroupsMaxPos
+	}
+	w.get(0)
+	w.op(0x35, 0x02) // i64.load32_u
+	w.b = utils.AppendULEB128(w.b, uint32(srA+end))
+	w.get(take)
+	w.op(0xAD, 0x7C) // i64.extend_i32_u; i64.add
+	w.b = i64c(w.b, limit)
+	w.op(0x56) // gt_u
+	w.ifThen()
+	w.i32(abi.StreamPositionOverflow)
+	w.set(r)
+	w.end()
+	w.end()
 }
 
 // voidResult: a call answering 0 or a module code, lifted to
@@ -391,12 +611,63 @@ func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
 // A match_prefix match_func: result<prefix-push, error-code> (@4 the
 // variant's discriminant — need-input 0, matched 1, complete 2 — @8 the keep
 // count or the end).
+//
+// Under wasi 0.3.0 it is (rep, len): the chunk is read from the input stream
+// into a block of len bytes on the per-call chain, which the post-return
+// frees as it frees the lowered block (D11).
 func (c *streamComp) oneShotPush() []byte {
 	e := c.e
-	w := newWbuf(3)
+	nParams, pPtr, pLen := uint32(3), uint32(1), uint32(2)
+	if e.in != nil {
+		nParams = 2
+	}
+	w := newWbuf(nParams)
 	var lArea, lSt, lN, lT, lList, lw, lId uint32
 	w.i32s(&lArea, &lSt, &lN, &lT, &lList, &lw, &lId)
 	l64, lv := w.i64L(), w.i64L()
+	var lClosed uint32
+	if e.in != nil {
+		var lBuf, lGot uint32
+		w.i32s(&lBuf, &lGot, &lClosed)
+		pPtr, pLen = lBuf, lGot
+		w.get(1)
+		w.set(lGot)
+		w.i32(0)
+		w.set(lBuf)
+		// A push the module will refuse reads nothing: the stream's write
+		// keeps every byte, and the module's push (len, no bytes) answers.
+		c.oneShotRefuses(w, lGot)
+		w.op(0x45) // eqz
+		w.ifThen()
+		{
+			// Bytes to read, the writer gone: input-closed, nothing read.
+			w.get(lGot)
+			w.i32(0)
+			w.op(0x47) // ne
+			c.closedNow(w)
+			w.op(0x71)
+			w.tee(lClosed)
+			w.op(0x45)
+			w.ifThen()
+			w.get(lGot)
+			w.ifThen()
+			w.b = lset(callReallocDyn(w.b, int(c.realloc), 1, byte(lGot)), lBuf) //nolint:gosec // < 128
+			w.end()
+			c.readInput(w, lBuf, lGot)
+			// Nothing read where bytes were asked for, the writer gone.
+			w.get(lGot)
+			w.op(0x45)
+			w.get(1)
+			w.i32(0)
+			w.op(0x47)
+			w.op(0x71)
+			c.closedNow(w)
+			w.op(0x71)
+			w.set(lClosed)
+			w.end()
+		}
+		w.end()
+	}
 	small := (e.size.Answer == StreamAnswerPattern && !e.size.Prefix) || e.field == "match_any"
 	off := uint32(4)
 	if small {
@@ -405,9 +676,16 @@ func (c *streamComp) oneShotPush() []byte {
 	} else {
 		c.area(w, 4, 16, lArea)
 	}
+	if e.in != nil {
+		w.get(lClosed)
+		w.ifThen()
+		w.i32(int32(e.in.closed)) //nolint:gosec // an enum case
+		errOut(w, lArea, off, lT)
+		w.end()
+	}
 	c.a(w)
-	w.get(1)
-	w.get(2)
+	w.get(pPtr)
+	w.get(pLen)
 	w.get(0)
 	w.i32(e.bOff())
 	w.op(0x6A)
@@ -527,9 +805,16 @@ func (c *streamComp) oneShotFinish() []byte {
 
 // findPush: (rep, ptr, len) → retptr, result<push-result, error-code>:
 // @0 the discriminant, @4 push-result's (taken 0, complete 1), @8 the count.
+//
+// Under wasi 0.3.0 it is (rep, len), and the chunk is READ from the input
+// stream where the lowered block is copied: into I, after what stays.
 func (c *streamComp) findPush() []byte {
-	const pRep, pPtr, pLen = 0, 1, 2
-	w := newWbuf(3)
+	const pRep = 0
+	nParams, pPtr, pLen := uint32(3), uint32(1), uint32(2)
+	if c.e.in != nil {
+		nParams, pLen = 2, 1
+	}
+	w := newWbuf(nParams)
 	var lArea, lD, lKeep, lTake, lNeed, lNew, lDrop, lR, lCap, lChain, lT uint32
 	w.i32s(&lArea, &lD, &lKeep, &lTake, &lNeed, &lNew, &lDrop, &lR, &lCap, &lChain, &lT)
 	lSz64, lNeed64 := w.i64L(), w.i64L()
@@ -565,6 +850,35 @@ func (c *streamComp) findPush() []byte {
 		w.op(0x4F) // ge_u
 		w.op(0x1B) // select: keep ≥ limit ? 0 : min
 		w.set(lTake)
+	}
+	var lAsk uint32
+	if c.e.in != nil {
+		// At most abi.StreamPieceBytes in one read: more traps the host.
+		w.get(lTake)
+		w.i32(abi.StreamPieceBytes)
+		w.get(lTake)
+		w.i32(abi.StreamPieceBytes)
+		w.op(0x49) // lt_u
+		w.op(0x1B) // min
+		w.tee(lTake)
+		lAsk = w.i32L()
+		w.set(lAsk)
+		// Every refusal before anything is read or moved: the stream's
+		// write then keeps every byte.
+		c.findRefusal(w, lTake, lR)
+		w.get(lR)
+		w.ifThen()
+		c.findAnswerRefusal(w, lR, lArea, lT)
+		w.end()
+		w.get(lTake)
+		w.i32(0)
+		w.op(0x47) // ne
+		c.closedNow(w)
+		w.op(0x71) // and: bytes to read, and the writer gone
+		w.ifThen()
+		w.i32(int32(c.e.in.closed)) //nolint:gosec // an enum case
+		errOut(w, lArea, 4, lT)
+		w.end()
 	}
 	w.get(lKeep)
 	w.get(lTake)
@@ -650,9 +964,14 @@ func (c *streamComp) findPush() []byte {
 	w.op(0x6A)
 	w.get(lDrop)
 	w.op(0x6B)
-	w.get(pPtr)
-	w.get(lTake)
-	w.op(0xFC, 0x0A, 0x00, 0x00)
+	if c.e.in != nil {
+		w.set(lNew)
+		c.readInput(w, lNew, lTake)
+	} else {
+		w.get(pPtr)
+		w.get(lTake)
+		w.op(0xFC, 0x0A, 0x00, 0x00)
+	}
 	c.a(w)
 	w.get(lDrop)
 	w.get(lTake)
@@ -674,6 +993,21 @@ func (c *streamComp) findPush() []byte {
 	w.get(lTake)
 	w.op(0x6A)
 	w.b = st32(w.b, srILen)
+	if c.e.in != nil {
+		// Nothing read where bytes were asked for, the writer gone.
+		w.get(lTake)
+		w.op(0x45)
+		w.get(lAsk)
+		w.i32(0)
+		w.op(0x47)
+		w.op(0x71)
+		c.closedNow(w)
+		w.op(0x71)
+		w.ifThen()
+		w.i32(int32(c.e.in.closed)) //nolint:gosec // an enum case
+		errOut(w, lArea, 4, lT)
+		w.end()
+	}
 	w.get(lArea)
 	w.i32(0)
 	w.op(0x3A, 0x00, 0x04) // store8 @4: taken
@@ -683,19 +1017,25 @@ func (c *streamComp) findPush() []byte {
 	w.get(lArea)
 	w.op(0x0F)
 	w.end()
-	w.get(lR)
+	c.findAnswerRefusal(w, lR, lArea, lT)
+	return w.endBody()
+}
+
+// findAnswerRefusal answers a find push the module did not take (local r,
+// non-zero): complete, or the error. It returns.
+func (c *streamComp) findAnswerRefusal(w *wbuf, r, area, tmp uint32) {
+	w.get(r)
 	w.i32(abi.StreamComplete)
 	w.op(0x46)
 	w.ifThen()
-	w.get(lArea)
+	w.get(area)
 	w.i32(1)
 	w.op(0x3A, 0x00, 0x04) // store8 @4: complete
-	w.get(lArea)
+	w.get(area)
 	w.op(0x0F)
 	w.end()
-	c.errCode(w, lR)
-	errOut(w, lArea, 4, lT)
-	return w.endBody()
+	c.errCode(w, r)
+	errOut(w, area, 4, tmp)
 }
 
 // next: (rep) → retptr, result<step, error-code>: @0 the discriminant, @4

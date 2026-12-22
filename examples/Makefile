@@ -17,7 +17,9 @@ EXAMPLES      := $(WASMTIME) $(FASTEDGE) $(OTHER)
 # FastEdge's own runtime in front of a local origin). fastedge/secret-redact
 # needs `npm install` in its directory before either: its SDK and test runner
 # are npm packages. fastedge/ua-parser needs componentize-go and Go 1.27.1 or
-# later (GOTOOLCHAIN=go1.27.3 fetches one).
+# later (GOTOOLCHAIN=go1.27.3 fetches one). wasmtime/rust/stream-errors needs
+# Rust's wasm32-wasip3 target, wasm-tools 1.258.0 or later and wac to build,
+# and wasmtime 49 or later to run.
 # `make <dir>` builds one example.
 #
 # $(FASTEDGE) must be here too: those targets are named after directories that

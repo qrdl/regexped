@@ -226,7 +226,7 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				if c.kind == witKindStreamGroups {
 					step = "groups-step"
 				}
-				f.sig = streamResource(kebab, shape, step)
+				f.sig = streamResource(kebab, shape, step, cfg.WasiP3())
 			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
@@ -310,7 +310,7 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 		return "", nil, nil, nil, "", err
 	}
 	prefix = interfacePrefix(pkg, cfg.WitVersion)
-	resources := resourceNamesFrom(prefix, funcs)
+	resources := resourceNamesFrom(prefix, funcs, cfg.WasiP3())
 	// A streaming set's capabilities are stream resources too, keyed by
 	// their configured names, in the sets interface.
 	setsPrefix := setsInterfacePrefix(pkg, cfg.WitVersion)
@@ -319,7 +319,15 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 			if resources == nil {
 				resources = map[string]PatternResourceNames{}
 			}
-			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field)
+			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field, cfg.WasiP3())
+		}
+	}
+	if cfg.WasiP3() {
+		for k, n := range resources {
+			if n.InputStream {
+				n.InputClosedCode = inputClosedCase(cfg)
+				resources[k] = n
+			}
 		}
 	}
 	return renderWit(cfg, pkg, world, funcs, sets),
@@ -388,11 +396,25 @@ type PatternResourceNames struct {
 	Push   string
 	Finish string
 	Rebase string
+	// InputStream marks a stream resource under `wasi: 0.3.0`: its
+	// constructor takes the input's reading end and its push the chunk's
+	// length. StreamRead, StreamCancelRead and StreamDropReadable are the
+	// fields of the canon builtins it reads that stream with, imported from
+	// ResourceImport; the `-0` is the stream's place among the types the
+	// constructor names.
+	InputStream        bool
+	StreamRead         string
+	StreamCancelRead   string
+	StreamDropReadable string
+	// InputClosedCode is the error-code enum's input-closed case
+	// (inputClosedCase), which such a push answers once the input's writer
+	// is gone.
+	InputClosedCode uint32
 }
 
 // resourceNamesFrom builds the per-resource name table for the iterating
 // exports, keyed by the config's own func name.
-func resourceNamesFrom(prefix string, funcs []witFunc) map[string]PatternResourceNames {
+func resourceNamesFrom(prefix string, funcs []witFunc, p3 bool) map[string]PatternResourceNames {
 	var out map[string]PatternResourceNames
 	for _, f := range funcs {
 		if !f.kind.iterates() {
@@ -402,7 +424,7 @@ func resourceNamesFrom(prefix string, funcs []witFunc) map[string]PatternResourc
 			out = map[string]PatternResourceNames{}
 		}
 		if f.kind.stream() {
-			out[f.origin] = streamResourceNames(prefix, f.kebab, f.field)
+			out[f.origin] = streamResourceNames(prefix, f.kebab, f.field, p3)
 			continue
 		}
 		out[f.origin] = PatternResourceNames{
@@ -459,6 +481,13 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 		psc = "; pending-starts-cap —\n    /// more pending match starts than unbounded_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
 		pscCase = ", pending-starts-cap"
 	}
+	// input-closed only under wasi 0.3.0, after every other case: a stream's
+	// input is then a stream<u8> whose writer can be dropped.
+	icCase := ""
+	if cfg.WasiP3() {
+		psc = strings.TrimSuffix(psc, ".\n") + "; input-closed —\n    /// push after the writer of the stream's input was dropped, nothing\n    /// taken.\n"
+		icCase = ", input-closed"
+	}
 	doc := "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
 		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
@@ -466,7 +495,16 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
 		"    /// attempt alive for more than 2 GiB, the stream is dead" + psc
-	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + " }\n"
+	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + icCase + " }\n"
+}
+
+// inputClosedCase is the error-code enum's input-closed case under wasi
+// 0.3.0: its last, after pending-starts-cap where that is there.
+func inputClosedCase(cfg config.BuildConfig) uint32 {
+	if cfg.AnyOverlappingStream() {
+		return 10
+	}
+	return 9
 }
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.
@@ -528,8 +566,9 @@ func streamDoc(field string) string {
 }
 
 // streamResource is a stream resource's WIT; step is the find stream's step
-// type.
-func streamResource(kebab, field, step string) string {
+// type. p3 (wasi: 0.3.0): the constructor takes the input's reading end and
+// push the length of the chunk the caller has started writing to it.
+func streamResource(kebab, field, step string, p3 bool) string {
 	var push, finish string
 	rebase := false
 	switch field {
@@ -547,7 +586,21 @@ func streamResource(kebab, field, step string) string {
 		push, finish = "result<ids-push, error-code>", "result<list<u32>, error-code>"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+	if p3 {
+		fmt.Fprintf(&b, "    resource %s {\n"+
+			"        /// data: the input. Its writer starts writing a chunk, then calls push.\n"+
+			"        constructor(data: stream<u8>);\n"+
+			"        /// Takes the chunk being written to data, at most len bytes: len is\n"+
+			"        /// the length of that write. Memory for len bytes is reserved before\n"+
+			"        /// they are read. A read too large for the host traps (wasmtime 52:\n"+
+			"        /// above 128 MiB by default): keep a chunk under 64 MiB. The write\n"+
+			"        /// must be started before the call: a stream the host writes\n"+
+			"        /// (stdin's) is not supported — its read would have to wait, and\n"+
+			"        /// push may not.\n"+
+			"        push: func(len: u32) -> %s;\n", kebab, push)
+	} else {
+		fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+	}
 	if config.IsFindStreamField(field) {
 		fmt.Fprintf(&b, "        next: func() -> result<%s, error-code>;\n", step)
 	}
@@ -560,12 +613,18 @@ func streamResource(kebab, field, step string) string {
 }
 
 // streamResourceNames is a stream resource's canonical names.
-func streamResourceNames(prefix, kebab, field string) PatternResourceNames {
+func streamResourceNames(prefix, kebab, field string, p3 bool) PatternResourceNames {
 	n := PatternResourceNames{Stream: true, Field: field,
 		Constructor: prefix + "#[constructor]" + kebab,
 		Push:        prefix + "#[method]" + kebab + ".push",
 		Finish:      prefix + "#[method]" + kebab + ".finish",
 		Dtor:        prefix + "#[dtor]" + kebab, ResourceImport: "[export]" + prefix, ResourceNew: "[resource-new]" + kebab}
+	if p3 {
+		n.InputStream = true
+		n.StreamRead = "[async-lower][stream-read-0][constructor]" + kebab
+		n.StreamCancelRead = "[stream-cancel-read-0][constructor]" + kebab
+		n.StreamDropReadable = "[stream-drop-readable-0][constructor]" + kebab
+	}
 	if config.IsFindStreamField(field) {
 		n.Next = prefix + "#[method]" + kebab + ".next"
 	}

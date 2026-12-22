@@ -28,6 +28,9 @@ go_package:  "mymod"       # optional; the Go `package` name, used as written. U
 wit_package: "my-mod"      # optional; the WIT package name.      Defaults to kebab(import_module)
 wit_world:   "my-mod"      # optional; the WIT world name.        Defaults to wit_package
 wit_version: "1.2.0"       # optional; component only. UNSET MEANS NO VERSION — see "Versioning" below
+wasi: 0.2                  # optional; component only: the WASI version of its interface — 0.2 (the
+                           #   default, also p2) or 0.3.0 (also p3: streaming exports take their input
+                           #   through a stream<u8>, one copy; see component.md "wasi: 0.3.0")
 stub_file: "src/stubs.rs"  # stub output file; extension determines type: .rs, .js, .ts, .go, .h, .wit
 stub_type: "rust"          # optional; overrides extension-based type inference: rust, js, ts, go, c, as, wit
 namespace:      "acme"     # optional; prefixes the fixed symbols a stub declares — Span, SetMatch,
@@ -1008,6 +1011,17 @@ target — so there is no host under `component` it could help.
 | a set with `hints: [batch-find]` | "…is not supported for wasm_format: component — the component interface exposes one position per call through the find resource" |
 | a `patterns:` entry with `hints: [batch-find]` | "…is not supported for wasm_format: component — the batch groups export it adds has no WIT form" |
 | no `import_module` and no `wit_package` | "…is required for wasm_format: component: it names the WIT package, the world, and every export" |
+
+`wasi:` (component only; a load error in a module config) is the WASI version of
+the component's interface: `0.2` (the default, also `p2`) or `0.3.0` (also
+`p3`), any other value a load error at its line. `0.3.0` changes the streaming
+exports alone — each stream resource's constructor takes a `stream<u8>` and its
+`push` the chunk's length — so a push's chunk is copied once, by the host,
+straight into the stream; such a component loads only in a WASI 0.3 host
+(wasmtime 49+: `-S p3 -W component-model-async`), and a Rust guest builds for
+`wasm32-wasip3`. Worth it for chunks of 1 KiB and more; see
+[component.md](component.md#wasi-030-the-input-through-a-streamu8). With no
+streaming export it changes nothing and `compile` warns.
 
 `sets:` IS supported. Their raw ABI does not cross the boundary: `match_all` and
 `scan_all` return a list of pattern ids instead of a bitmask or a caller-owned

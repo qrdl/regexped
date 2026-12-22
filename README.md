@@ -30,8 +30,8 @@ Supports RE2/Perl (leftmost-first) semantics, over bytes or — in Unicode mode,
 - **Backtracking engine** — capture group tracking for non-TDFA-eligible patterns; a work budget per search that, once spent, hands over to a memoised body trying each (instruction, position) pair at most once, so the worst case is linear in the input
 - **Pattern sets** — compile multiple patterns into a single merged DFA and declare which of five questions you need answered (`match_any`/`match_all` anchored, `scan_any`/`scan_all` non-anchored, `find` for positions and extents); one call scans for all patterns simultaneously, and `find` returns `(pattern_id, start, end)` tuples; a packed-pair SIMD probe (≤16 literals with a usable two-column window), bucketed SIMD Teddy (≤64 literals, given ≥2-byte literals and ≥4 distinct first bytes), Aho-Corasick (the rest, under a 512 KB table budget — it wins where first-byte diversity is low), or a density/hint-selected SIMD Shufti prefilter keep per-byte cost near-constant in set size, with a scalar DFA fallback for sets without mandatory literals
 - Stub generation for **Rust**, **Go** (wasip1), **C**, **JavaScript**, **TypeScript**, and **AssemblyScript** — with iterator/generator support (match, find, groups, named groups) — and a **WIT** interface (`stub_type: wit`) for a component, which any language with a WIT binding generator consumes without a regexped stub: Go through componentize-go, JavaScript through the FastEdge JS SDK, a native Rust host through `wasmtime::component::bindgen!`
-- **Core WASM modules and Component Model components** — `wasm_format:` in the config selects either a core WASM module (the default), merged into a host with `regexped merge`, or a **WASM Component Model component** with a generated WIT interface, composed with its consumer by the same `regexped merge`. Single patterns and pattern sets work in both (a set's `hints: [batch-find]` is module-only); the generated Rust and C stubs have the same API in both, so switching formats changes no calling code; other languages bind to the component's WIT — Go with componentize-go ([`fastedge/ua-parser`](examples/fastedge/ua-parser)), JavaScript with the FastEdge JS SDK ([`fastedge/secret-redact`](examples/fastedge/secret-redact))
-- **Streams** — `streaming:` on a pattern or a set reads the input in chunks, pushed one after another, and reports each match as soon as it is decided: a request body, a log, a socket scanned as it arrives, never the whole input in memory. Every capability but `groups_func` streams, in every stub language and both output kinds, with flow control (`max_input_buffer`) and linear time on every input — [streaming.md](docs/streaming.md)
+- **Core WASM modules and Component Model components** — `wasm_format:` in the config selects either a core WASM module (the default), merged into a host with `regexped merge`, or a **WASM Component Model component** with a generated WIT interface, composed with its consumer by the same `regexped merge`. A component targets **WASIp2** (0.2, the default) or **WASIp3** (0.3, `wasi: 0.3.0`, where a stream takes its input as a `stream<u8>`) — see [component.md](docs/component.md). Single patterns and pattern sets work in both (a set's `hints: [batch-find]` is module-only); the generated Rust and C stubs have the same API in both, so switching formats changes no calling code; other languages bind to the component's WIT — Go with componentize-go ([`fastedge/ua-parser`](examples/fastedge/ua-parser)), JavaScript with the FastEdge JS SDK ([`fastedge/secret-redact`](examples/fastedge/secret-redact))
+- **Streams** — `streaming:` on a pattern or a set reads the input in chunks, pushed one after another, and reports each match as soon as it is decided: a request body, a log, a socket scanned as it arrives, never the whole input in memory. Every capability streams, in every stub language and both output kinds, with flow control (`max_input_buffer`) and linear time on every input — [streaming.md](docs/streaming.md)
 - Configurable via YAML
 
 ## Capabilities (what you can ask)
@@ -120,20 +120,20 @@ See [docker.md](docs/docker.md) for full Docker usage and workflow examples.
 - **Quick start** — [quickstart.md](docs/quickstart.md): one config, then its matchers called from JavaScript, Rust and Go.
 - **CLI** — see [cli.md](docs/cli.md) for all commands, flags, and config schema.
 - **Docker** — see [docker.md](docs/docker.md); official image [`qrdl/regexped`](https://hub.docker.com/r/qrdl/regexped) includes `wasm-merge`, `wasm-tools` and `wac`.
+- **Agent skill** — [skills/regexped](skills/regexped/SKILL.md) teaches coding agents to write `regexped.yaml`, call the generated stubs and set up the build. In Claude Code, install it with `/plugin marketplace add qrdl/regexped`, then `/plugin install regexped@regexped`.
 
 ## Examples
 
-Examples are available for the following environments: wasmtime, native Rust host, Node.js, Cloudflare Workers, FastEdge, browser.
+The examples cover:
 
-Languages: Rust, Go, C, JavaScript, TypeScript, AssemblyScript.
+- **Capabilities** — match, find, groups and named groups, and pattern sets
+- **Languages** — Rust, Go, C, JavaScript, TypeScript, AssemblyScript
+- **Environments** — wasmtime, a native Rust host, Node.js, Cloudflare Workers, FastEdge, the browser
+- **Output kinds** — core WASM modules and Component Model components, the components on WASIp2 (0.2) and WASIp3 (0.3)
+- **Modes** — byte mode and Unicode mode
+- **Input** — the whole input at once, or a stream read in chunks
 
-Most build a core WASM module. Seven build **Component Model components** 🧩: [`node/secrets-stream`](examples/node/secrets-stream), [`wasmtime/rust/secrets`](examples/wasmtime/rust/secrets) and the FastEdge HTTP app [`fastedge/script-detect`](examples/fastedge/script-detect) instead of a module, consumed through a generated Rust stub and composed by `regexped merge`; the FastEdge HTTP app [`fastedge/ua-parser`](examples/fastedge/ua-parser), in Go, through the bindings componentize-go generates from regexped's `.wit`; the FastEdge HTTP app [`fastedge/secret-redact`](examples/fastedge/secret-redact), in JavaScript, through the bindings the FastEdge JS SDK generates and composes itself; [`wasmtime/rust/secret-scanner`](examples/wasmtime/rust/secret-scanner) and [`wasmtime/c/url-parts`](examples/wasmtime/c/url-parts) alongside a module, from the same source — see [component.md](docs/component.md).
-
-Five read their input as a **stream**, in chunks. Four stream a find, reporting each match as it is decided: [`wasmtime/rust/stream-errors`](examples/wasmtime/rust/stream-errors) (Rust, a synchronous loop), [`wasmtime/go/csv-stream`](examples/wasmtime/go/csv-stream) (Go, goroutines), [`node/log-accounts`](examples/node/log-accounts) (JavaScript, an async generator) and [`node/secrets-stream`](examples/node/secrets-stream) (async Rust on Node.js, through components). [`wasmtime/go/secrets-gate`](examples/wasmtime/go/secrets-gate) (Go, goroutines) streams a set's `scan_any` and stops reading its input at the first secret.
-
-Two compile their patterns in **Unicode mode**: [`fastedge/script-detect`](examples/fastedge/script-detect), which names the scripts of a text by its letters, narrowed to the European alphabets they fit, and [`browser/homoglyph`](examples/browser/homoglyph), which marks lookalike letters and invisible and text-direction characters as you type.
-
-See [`examples/README.md`](examples/README.md) for more details, including which format each example builds.
+See [`examples/README.md`](examples/README.md) for the list.
 
 ## Documentation
 

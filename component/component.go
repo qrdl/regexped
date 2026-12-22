@@ -79,16 +79,17 @@ func Wrap(cfg config.BuildConfig, core []byte, witText, out string) error {
 		return fmt.Errorf("write WIT: %w", err)
 	}
 	embedPath := filepath.Join(dir, "embed.wasm")
+	hint := streamTypesHint(cfg)
 
 	if err := tools.Run(tool, []string{"component", "embed", witPath, corePath, "--world", world, "-o", embedPath}, "", nil); err != nil {
-		return fmt.Errorf("wasm-tools component embed: %w", err)
+		return fmt.Errorf("wasm-tools component embed: %w%s", err, hint)
 	}
 	if out == "-" {
 		// `new` cannot write to a pipe, so produce a file and stream it, the
 		// way the compile command already streams a module.
 		tmpOut := filepath.Join(dir, "component.wasm")
 		if err := tools.Run(tool, []string{"component", "new", embedPath, "-o", tmpOut}, "", nil); err != nil {
-			return fmt.Errorf("wasm-tools component new: %w", err)
+			return fmt.Errorf("wasm-tools component new: %w%s", err, hint)
 		}
 		data, err := readFile(tmpOut)
 		if err != nil {
@@ -103,10 +104,21 @@ func Wrap(cfg config.BuildConfig, core []byte, witText, out string) error {
 	// `component new` writes the file itself, as a child of this process, so
 	// under the Docker image the component lands owned by root.
 	if err := tools.Run(tool, []string{"component", "new", embedPath, "-o", out}, "", nil); err != nil {
-		return fmt.Errorf("wasm-tools component new: %w", err)
+		return fmt.Errorf("wasm-tools component new: %w%s", err, hint)
 	}
 	ownership.Fix(out)
 	return nil
+}
+
+// streamTypesHint is what a failed wasm-tools run adds for a wasi 0.3.0
+// config that streams: its WIT has stream<u8>, which an older wasm-tools
+// cannot encode (1.215.0 panics on it, "not yet implemented: encoding for
+// stream type", and the run shows only its exit status).
+func streamTypesHint(cfg config.BuildConfig) string {
+	if !cfg.WasiP3() || !cfg.AnyStreaming() {
+		return ""
+	}
+	return "\nwasi: 0.3.0 needs a wasm-tools that encodes stream types (1.258.0 and later are tested; run \"wasm-tools --version\")"
 }
 
 // WitPathFor is the sibling .wit path for a component output path: the same

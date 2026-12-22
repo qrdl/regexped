@@ -33,7 +33,7 @@ func cPendingStartsCap(cfg config.BuildConfig) string {
 	if !cfg.AnyOverlappingStream() {
 		return ""
 	}
-	e := streamErrors[len(streamErrors)-1]
+	e := streamErrorNamed(pendingStartsCap)
 	return fmt.Sprintf("#ifndef RX_ERR_PENDING_STARTS_CAP\n#define RX_ERR_PENDING_STARTS_CAP   (%d) /* more pending match starts than unbounded_buffer (an overlapping set find): the stream is dead */\n#endif\n\n", e.code)
 }
 

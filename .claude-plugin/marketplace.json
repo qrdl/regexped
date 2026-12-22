@@ -1,0 +1,16 @@
+{
+  "name": "regexped",
+  "description": "The agent skill of regexped, the regexp to WebAssembly compiler",
+  "owner": {
+    "name": "qrdl"
+  },
+  "plugins": [
+    {
+      "name": "regexped",
+      "source": "./skills/regexped",
+      "description": "Write regexped.yaml, call the generated stubs and set up the build",
+      "homepage": "https://github.com/qrdl/regexped",
+      "license": "EUPL-1.2"
+    }
+  ]
+}

@@ -25,7 +25,8 @@ arrives and never has to be in memory whole (`streaming:` in the config; see
 [docs/streaming.md](../docs/streaming.md)). A stream is one of two kinds:
 
 - **find stream** — reports each match, with its position, as soon as it is
-  decided: `wasmtime/rust/stream-errors` (a synchronous loop),
+  decided: `wasmtime/rust/stream-errors` (a synchronous loop, a WASI 0.3
+  component),
   `wasmtime/go/csv-stream` (goroutines and channels), `node/log-accounts` (an
   async generator) and `node/secrets-stream` (async Rust on Node.js through
   components). Each sets `max_input_buffer` and pushes the rest of a chunk a
@@ -48,7 +49,7 @@ time and case-folded across Unicode: `fastedge/script-detect` and
 | Credential detection | wasmtime | Rust | `find_func` | | | | **component 🧩** (wasip2) | [wasmtime/rust/secrets](wasmtime/rust/secrets) |
 | Multi-pattern secret scanning (native host) 🧩 | native Rust + wasmtime crate | Rust | `find` | ✓ | | | **module AND component**[^native] | [wasmtime/rust/secret-scanner](wasmtime/rust/secret-scanner) |
 | URL parsing into components | wasmtime | C | `groups_func` | | | | **module (wasip1) + component 🧩 (wasip1, wasip2)** | [wasmtime/c/url-parts](wasmtime/c/url-parts) |
-| Error lines of a log, read as a stream (sync) | wasmtime | Rust | `find_func` | | ✓ | | module (wasip1) | [wasmtime/rust/stream-errors](wasmtime/rust/stream-errors) |
+| Error lines of a log, read as a stream (sync) | wasmtime | Rust | `find_func` | | ✓ | | **component 🧩** (wasip3, `wasi: 0.3.0`) | [wasmtime/rust/stream-errors](wasmtime/rust/stream-errors) |
 | CSV parsing and validation | wasmtime | Go | `find_func`, `groups_func` | | | | module (wasip1) | [wasmtime/go/csv](wasmtime/go/csv) |
 | CSV parsing, read as a stream (goroutines) | wasmtime | Go | `find_func` (streamed), `groups_func` | | ✓ | | module (wasip1) | [wasmtime/go/csv-stream](wasmtime/go/csv-stream) |
 | Secret gate: stop reading at the first secret, read as a stream (goroutines, cancel) | wasmtime | Go | `scan_any` | ✓ | ✓ | | module (wasip1) | [wasmtime/go/secrets-gate](wasmtime/go/secrets-gate) |

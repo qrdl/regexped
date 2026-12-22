@@ -10,6 +10,7 @@ root `Makefile` wraps the ones used as gates.
 |---|---|---|
 | [`re2test`](re2test/) | Every engine and every set capability against Go's RE2 exhaustive test corpus, plus the hand-written `custom-tests.txt` and `custom-sets.txt`. Extra runs cover high-byte input, Unicode mode (the corpus's non-ASCII rows, every block, Unicode variants of every string), forced Backtracking, the hints, per-search notes armed from the first call, and streams (`-stream`: each pattern's streaming `match_func`, `find_func` and `groups_func` driven chunk by chunk, every cut and 1-byte chunks, notes armed from the first byte, against the whole-input answer and the stream automaton's interpreter, a find stream's matches also against Go's every match of the row, a groups stream's every group against Go's `FindAllSubmatchIndex`; with `--sets`, every set chunk as one streaming set with all five capabilities) | `make re2test`, `make setcaps` (root); `make -C tools/re2test stream` / `setcaps-stream` |
 | [`fuzz`](fuzz/) | Mutated `(pattern, input)` pairs against Go's `regexp`, in byte and Unicode mode, plus property tests: `find` from every offset, iteration, sets, components, memory limits. Two generator targets BUILD their cases instead: `FuzzLongInput` (a realistic pattern and long inputs that walk it, so the SIMD skips engage; find, match and groups under every hint) and `FuzzSetRoutes` (a set and a long input through every route `find` can answer by — walk, natural and forced sweep, strides 1/3/7, refused region, batch capacities, gated), and `FuzzStreamCuts` (a pattern or a set of 1-8 with every stream it can have, cut whole, into 1-byte chunks and at random, rebased or not, its memory moved and its notes armed at random; settings, standalone or embedded output and `byte_mode` at random; a third of the cases also as a component, through its adapters) with `FuzzStreamLong` (the same over 1-32 KB inputs under small `unbounded_buffer` caps). The seed corpora run as ordinary tests. In a fuzzing run, Unicode-mode compiles and all of `FuzzSetRoutes`' run in a separate compile process that is killed past 4 s per compile or 5 s per input, so a slow compile costs no more than that | `go test .` in `tools/fuzz`; `make -C tools/fuzz fuzz` for a fuzzing run; `make -C tools/fuzz fuzz-long-input` / `fuzz-set-routes` / `fuzz-stream` / `fuzz-stream-long` (5 minutes, `FUZZTIME=` for longer); `FRESH=1` on any fuzzing goal skips the inputs earlier runs saved; `tools/fuzz/fuzz_streaming.sh` runs every stream target in turn |
+| [`skilltest`](skilltest/) | The code examples of the agent skill, [`skills/regexped/SKILL.md`](../skills/regexped/SKILL.md): the config, the JavaScript, Rust and Go examples and the stream loop, taken out of the file, built with this regexped, run, and their output compared. Not checked: its Makefile, Dockerfile and GitHub workflow examples | `make skilltest` (root) |
 | [`advbench`](advbench/) | Hostile input: drives each entry point at doubling input sizes and fails when the cost grows faster than linear (×2 per doubling is linear, ×4 quadratic); streams too (`-fn stream-find`, …), pushed in chunks | `make adversary` (root) |
 
 ## Performance
@@ -38,3 +39,20 @@ root `Makefile` wraps the ones used as gates.
   for `wasm32-wasip1` by their `harnesses` target.
 - Tests that need `wasm-merge`, `wasm-tools`, `wac`, a Rust or C toolchain or
   Node.js skip without them, so a green run on a machine missing them checked less.
+- **The stream stubs on a real host are a hand run.** CI has no wasmtime, so
+  `generate`'s `TestStreamStubs` and `TestStreamStubMemory` skip there: every
+  stub language built, run and compared with Go, and the component legs under
+  `wasi: 0.2` and `0.3.0` (the 0.3.0 Rust guest from `main` and inside a plain
+  exported function). Run them before a change
+  to streams, components or `wasi:` is merged:
+
+  ```
+  go test -p 1 ./generate -run 'TestStreamStubs|TestStreamStubMemory' -v -timeout 30m
+  ```
+
+  They need wasmtime 49 or later (with `-S p3` for the 0.3.0 legs), `wasm-merge`,
+  `wasm-tools` 1.258.0 or later, `wac`, cargo with the `wasm32-wasip1`,
+  `wasm32-wasip2` and `wasm32-wasip3` targets and `wit-bindgen` 0.61 in its
+  cache (the builds are `--offline`), a clang that targets `wasm32-wasi`, Node.js
+  and `asc`. Each leg skips, saying why, when its tools are missing: read the
+  `-v` output for `SKIP` before calling a run green.

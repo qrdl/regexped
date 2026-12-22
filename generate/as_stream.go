@@ -28,7 +28,7 @@ import (
 func asStreamShared(cfg config.BuildConfig) string {
 	psc := ""
 	if cfg.AnyOverlappingStream() {
-		psc = fmt.Sprintf("export const RX_ERR_PENDING_STARTS_CAP: i32 = %d;\n", streamErrors[len(streamErrors)-1].code)
+		psc = fmt.Sprintf("export const RX_ERR_PENDING_STARTS_CAP: i32 = %d;\n", streamErrorNamed(pendingStartsCap).code)
 	}
 	return streamErrorText("{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{PSC}", psc).Replace(`/** A stream's step() kind: STEP_MATCH (the stream's start / end — a find
  *  stream's match — id — a set's — or end — a match_func's), STEP_NEED_INPUT
