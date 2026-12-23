@@ -2302,10 +2302,13 @@ func TestComponentWideOverlapCache(t *testing.T) {
 // `[resource-new]` builtin stubbed by instantiateCore's identity function.
 
 // patternResourceHarness is setHarness pointed at the `matcher` interface.
-func newPatternResourceHarness(t *testing.T, entries []config.PatternEntry) (*setHarness, map[string]generate.PatternResourceNames) {
+func newPatternResourceHarness(t *testing.T, entries []config.PatternEntry, edit ...func(*config.BuildConfig)) (*setHarness, map[string]generate.PatternResourceNames) {
 	t.Helper()
 	cfg := config.BuildConfig{
 		WasmFormat: "component", ImportModule: "t", WitPackage: "t", Patterns: entries,
+	}
+	for _, f := range edit {
+		f(&cfg)
 	}
 	_, _, resources, _, _, err := generate.ComponentArtifactsWithSets(cfg)
 	if err != nil {

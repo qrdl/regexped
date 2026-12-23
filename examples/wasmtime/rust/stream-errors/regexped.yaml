@@ -16,7 +16,8 @@ patterns:
   # decided, in stream positions.
   - regexp:    '(?m)^[^\n]* ERROR [^\n]*'
     find_func: "error_lines"
-    # max_input_buffer is FLOW CONTROL: the stream holds at most 64 KiB of
-    # input, and a push takes only what fits. The loop below then steps (which
-    # reads what was pushed) and pushes the rest.
+    # max_input_buffer is the longest line the stream keeps while it is
+    # undecided (a longer one ends the stream with an error), and FLOW CONTROL:
+    # a push takes only what fits in 64 KiB. The program's loop then steps
+    # (which reads what was pushed) and pushes the rest.
     streaming: {max_input_buffer: 64KiB}

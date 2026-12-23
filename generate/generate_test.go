@@ -1086,7 +1086,11 @@ func TestCmdGenerateStub_GroupsWithoutCaptures(t *testing.T) {
 // TestCmdGenerateStubWritesStreams: every stub type writes a streaming
 // pattern and a streaming set, in both output kinds it supports.
 func TestCmdGenerateStubWritesStreams(t *testing.T) {
-	on := config.StreamingConfig{On: true}
+	limit, err := config.ParseMemorySize("64KB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := config.StreamingConfig{On: true, MaxInputBuffer: limit}
 	ext := map[string]string{"rust": "rs", "c": "h", "go": "go", "js": "js", "ts": "ts", "as": "ts", "wit": "wit"}
 	for _, k := range []struct {
 		st        string

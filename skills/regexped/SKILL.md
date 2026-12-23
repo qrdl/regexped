@@ -469,9 +469,12 @@ try {
 - Positions count from the first byte pushed, and the stream does not keep the
   text. To print a match, keep the last `step.keep` bytes at each request for
   input, and put your own limit on them: hostile input can make it grow.
-- `check` refuses a regexp that may have to read on without a limit before a
-  match's end is certain, such as `[\w.]+\.[a-z]{2,}`, until the entry sets
-  `unbounded_buffer:`. Start with `64KiB`.
+- `check` refuses a `find_func` regexp whose match can have any length, such as
+  `[a-z]+` or the one above, until the entry sets `max_input_buffer:`. It is
+  the longest match you accept: past it the stream ends with an error. Start
+  with `64KiB`.
+- Where matches are many, add `batch: true` to the entry and open the stream
+  with a batch size, `error_lines(16)`: fewer calls into the module.
 
 Read `streaming.md` before writing a stream, and start from the example in the
 user's language.

@@ -193,6 +193,7 @@ func toCompilePatternResources(in map[string]generate.PatternResourceNames) map[
 			StreamCancelRead:   n.StreamCancelRead,
 			StreamDropReadable: n.StreamDropReadable,
 			InputClosedCode:    n.InputClosedCode,
+			BadBatchCode:       n.BadBatchCode,
 		}
 	}
 	return out

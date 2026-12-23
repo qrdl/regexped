@@ -290,7 +290,7 @@ func runOneSet(t *testing.T, pats []string, strs [][]byte, uni bool, rnd *rand.R
 	tru := true
 	sc := config.SetConfig{Name: "s", Find: "f", ScanAll: "sa", MatchAll: "ma", Patterns: config.PatternSelector{All: true},
 		Streaming: config.StreamingConfig{On: true}}
-	sc.Streaming.UnboundedBuffer, _ = config.ParseMemorySize("1MB")
+	sc.Streaming.MaxInputBuffer, _ = config.ParseMemorySize("1MB")
 	if uni {
 		sc.Unicode = &tru
 	}

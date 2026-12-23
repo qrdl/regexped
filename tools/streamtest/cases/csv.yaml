@@ -11,10 +11,12 @@ patterns:
   - name: row
     regexp: '"?[0-9]+"?,[^,\n]+,[^\n]+'
     find_func: csv_rows
+    streaming: {max_input_buffer: 64KiB}
   # Rows whose status field is "failed".
   - name: failed_row
     regexp: '(?m)^[0-9]+,[^,\n]*,[^,\n]*,failed,[^\n]*'
     find_func: failed_rows
+    streaming: {max_input_buffer: 64KiB}
 
 sets:
   # Which shapes does the whole file have?

@@ -9,8 +9,10 @@ patterns:
   # makes a row start where a line starts, so the first column is the whole
   # id: without it `x1,Joe,joe@example.com` would give the row `1,Joe,…`. A
   # STREAM: the input is pushed in chunks and each row is reported as soon as
-  # it is decided. max_input_buffer is the flow control: a push takes at most
-  # what fits in 64 KiB, and the caller pushes the rest after the next step.
+  # it is decided. max_input_buffer is the longest row the stream keeps while
+  # it is undecided (a longer one ends the stream with an error), and the flow
+  # control: a push takes at most what fits in 64 KiB, and the caller pushes
+  # the rest after the next step.
   - regexp:    '(?m)^"?[0-9]+"?,[^,\n]+,[^\n]+'
     find_func: "find_csv_row"
     streaming: {max_input_buffer: 64KiB}
@@ -19,6 +21,6 @@ patterns:
   # search (an entry without `streaming:`), run on each row the stream found.
   # ^ … $ makes it take the WHOLE row, so a row with anything after the
   # address (`…,joe@example.com!`) is not a valid one; \r? lets a CRLF row
-  # through. The $ puts this regexp on the Backtracking engine.
+  # through.
   - regexp:      '^(?<id>"?[0-9]+"?),(?<name>[^,\n]+),(?<email>[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})\r?$'
     groups_func: "parse_csv_row"

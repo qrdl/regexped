@@ -1628,7 +1628,7 @@ func TestEmitterGuardsFire(t *testing.T) {
 			injectBTDrivePrologue([]byte{0x05, 0x00}, btDrive{}, nil)
 		}},
 		{"batch groups over an anchored capture body", "batch groups", func(*testing.T) {
-			buildBatchLitChainGroupsWrapperBody(0, 1, 1, findFromMode(0))
+			buildBatchLitChainGroupsWrapperBody(0, 1, 1, findFromMode(0), 1)
 		}},
 		{"a fallback body never called", "never calls it", func(*testing.T) {
 			patchBTFallbackCall([]byte{0x01, 0x0B}, nil, 1)

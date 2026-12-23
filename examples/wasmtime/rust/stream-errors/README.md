@@ -55,13 +55,14 @@ Tested with Rust 1.100, `wasm-tools` 1.264.0, `wac` 0.12.1 and wasmtime 52.0.0.
   drops everything before them and calls `rebase(keep)`: stream position 0 is
   then the first kept byte, so a match's `(start, end)` index the kept bytes
   directly and positions never grow past what is kept.
-- **A limit on the kept bytes.** A line that never ends keeps every byte of
-  it: the stream stores none of those bytes, the program does. Past 1 MiB the
-  program stops with an error naming the offset:
+- **A limit on the longest line.** Until a line ends, a match may still start
+  at its first byte, so the stream keeps the line, and so does the program.
+  `max_input_buffer` is also the limit on that: a longer line ends the stream
+  with an error from `step`:
 
   ```
   $ head -c 1100000 /dev/zero | tr '\0' x | wasmtime run -S p3 -W component-model-async composed.wasm
-  stream_errors: a line longer than 1048576 bytes at offset 0
+  stream_errors: regexped: the stream would keep more bytes than its max_input_buffer allows; the stream is dead
   ```
 
 - **One copy per push.** Under `wasi: 0.3.0` the stub hands each chunk over as

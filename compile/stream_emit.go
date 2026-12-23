@@ -71,11 +71,13 @@ const smMaxSkips = 8
 // patternStream is a pattern's streaming exports.
 type patternStream struct {
 	match matchStream     // a streaming match_func, nil without one
-	find  *streamFindEmit // a streaming find_func, nil without one
-	// groups: a streaming groups_func, nil without one — a find stream
-	// whose results carry the capture groups (streamFindEmit.groups).
-	groups *streamFindEmit
-	set    *setStreams // a streaming set's exports (stream_set_emit.go)
+	jump  *streamJumpEmit // a streaming find_func (stream_jump.go), nil without one
+	// A streaming groups_func, one of two ways (stream_groups.go): groups, one
+	// read whose results carry the capture groups (streamFindEmit.groups), or
+	// jumpGroups, find_func's stream filling the groups of each match.
+	groups     *streamFindEmit
+	jumpGroups *streamJumpEmit
+	set        *setStreams // a streaming set's exports (stream_set_emit.go)
 }
 
 // streamMatchEmit is a streaming match_func: its tables, laid out, and what
@@ -106,19 +108,24 @@ type StreamSize struct {
 	// StateBytes is the size of the state block <f>_open is handed.
 	StateBytes int
 	// OutBytes is the size of the answer area push and finish write to
-	// (one-shot), or of the results buffer next writes to (`find`).
+	// (one-shot), or of ONE result next writes (`find`): next is
+	// handed room for one, or for the batch size a batch stream is opened with.
 	OutBytes int
-	// `find` streams only. ResultsPerCall is the results buffer's entries,
-	// the cap next is handed; InputMin the smallest input buffer the stream
-	// can work in (K + 4: the bytes it may keep past a match, plus 4);
-	// MaxInputBuffer the entry's max_input_buffer (unset: no limit).
-	ResultsPerCall int
+	// `find` streams only. InputMin the smallest input buffer the stream
+	// can work in: what it may keep, and room for a push whatever it keeps;
+	// MaxInputBuffer the most it may take (unset: no limit).
+	// Batch: the entry has `batch: true` — a stub that opens the stream with a
+	// batch size gives next room for that many results.
+	Batch          bool
 	InputMin       int
 	MaxInputBuffer config.MemorySize
 	// NotesMax is the largest notes buffer the stream asks for (WANT NOTES):
-	// the record's bytes × the ring's most records, the unbounded_buffer
+	// the record's bytes × the ring's most records, the max_input_buffer
 	// rounded up to a power of two. 0: the stream keeps no notes.
-	NotesMax int64
+	// NotesMin, where it is not NotesMax: the notes buffer that is enough,
+	// whatever the input, with an input buffer of InputMin bytes — for a caller
+	// that hands over buffers which never grow (NotesFixed).
+	NotesMax, NotesMin int64
 	// Answer is what out holds; IDSpace, for a set's stream, one past the
 	// largest id it reports (the `_all` form's bits).
 	Answer  StreamAnswer
@@ -128,6 +135,16 @@ type StreamSize struct {
 	// members that keep notes; a pattern's at abi.StreamFindFlagsOff). Never
 	// a stub's business.
 	ArmFlags []int
+	// CreditOff, a find_func stream's: the offset of its re-reading credit in
+	// the state block (0: the stream has none). LateBy: 0 when a match is
+	// reported as soon as it is decided, else (its checks loosened or missing)
+	// once its start is older than this many bytes, -1 without bound. A
+	// harness's, both.
+	CreditOff int
+	LateBy    int
+	// EdgeWait, a groups_func stream's, a harness's too: a match that ends
+	// where the bytes received end is reported one byte later.
+	EdgeWait bool
 	// Prefix: a match_prefix match_func's stream — push answers as soon as
 	// the match is decided, and a push that answers nothing writes the KEEP
 	// COUNT to out (rebase's floor), which step's NEED INPUT carries.
@@ -135,6 +152,15 @@ type StreamSize struct {
 	// Groups: a groups_func stream's group count, group 0 included (Answer
 	// StreamAnswerGroups); 0 for every other stream.
 	Groups int
+}
+
+// NotesFixed is the notes buffer for an input buffer of InputMin bytes
+// neither of which grows: as much larger for a larger input buffer.
+func (s StreamSize) NotesFixed() int64 {
+	if s.NotesMin > 0 {
+		return s.NotesMin
+	}
+	return s.NotesMax
 }
 
 // StreamAnswer is what a stream's out holds.
@@ -256,11 +282,14 @@ func (p *compiledPattern) streamSlots() []funcSlotKind {
 	if p.stream.match != nil {
 		out = append(out, slotStreamMatchOpen, slotStreamMatchPush, slotStreamMatchFinish, slotStreamMatchRebase)
 	}
-	if p.stream.find != nil {
-		out = append(out, streamFindSlots...)
+	if p.stream.jump != nil {
+		out = append(out, streamJumpSlots...)
 	}
 	if p.stream.groups != nil {
 		out = append(out, streamFindSlots...)
+	}
+	if p.stream.jumpGroups != nil {
+		out = append(out, p.jumpGroupsSlots()...)
 	}
 	if st := p.stream.set; st != nil {
 		for range st.oneShots {
@@ -271,6 +300,15 @@ func (p *compiledPattern) streamSlots() []funcSlotKind {
 		}
 	}
 	return out
+}
+
+// jumpGroupsSlots is a jumping groups stream's functions: beside a find_func
+// stream it runs that one's checks.
+func (p *compiledPattern) jumpGroupsSlots() []funcSlotKind {
+	if p.stream.jump != nil {
+		return streamFindSlots
+	}
+	return streamJumpSlots
 }
 
 // streamExport is one streaming export of a pattern: its config key and
@@ -287,6 +325,8 @@ type streamExport struct {
 	// in: a component stream's input builtins under wasi: 0.3.0, nil
 	// otherwise (component_stream.go).
 	in *streamIn
+	// badBatch: a component stream's bad-batch-size error-code case.
+	badBatch uint32
 }
 
 // streamList is the pattern's streaming exports, in streamSlots' order.
@@ -304,11 +344,14 @@ func (p *compiledPattern) streamList() []streamExport {
 	if m := p.stream.match; m != nil {
 		add("match_func", m.exportName(), m.size(), 4)
 	}
-	if f := p.stream.find; f != nil {
-		add("find_func", f.export, f.size(), len(streamFindSlots))
+	if j := p.stream.jump; j != nil {
+		add("find_func", j.export, j.size(), len(streamJumpSlots))
 	}
 	if f := p.stream.groups; f != nil {
 		add("groups_func", f.export, f.size(), len(streamFindSlots))
+	}
+	if j := p.stream.jumpGroups; j != nil {
+		add("groups_func", j.export, j.size(), len(p.jumpGroupsSlots()))
 	}
 	if st := p.stream.set; st != nil {
 		for _, e := range st.oneShots {
@@ -319,41 +362,6 @@ func (p *compiledPattern) streamList() []streamExport {
 		}
 	}
 	return out
-}
-
-// streamLayoutBytes is the most bytes one stream's FIXED memory takes in any
-// output kind: the component resource's own fields (srA), the state block and
-// the answer area each 8-aligned, next's return area, and the id words a stub
-// keeps for an `_all` answer, and what a wasi 0.3.0 resource adds after its
-// fields (streamInputRepBytes). Every offset into it is a 32-bit number — in
-// the component adapter a signed one — so it must not pass
-// config.MaxStreamLayoutBytes.
-func streamLayoutBytes(sz StreamSize) int64 {
-	n := int64(srA) + (int64(sz.StateBytes)+7)&^7 + (int64(sz.OutBytes)+7)&^7 + streamFindStepAreaB + streamGroupsAreaBytes(sz)
-	return n + 8*((int64(sz.IDSpace)+63)/64) + streamInputRepBytes
-}
-
-// streamInputRepBytes is the most a wasi 0.3.0 stream resource's
-// representation adds after its 0.2 fields: up to 3 bytes to align, the
-// input's reading end and the closed flag (streamExport.allocBytes).
-const streamInputRepBytes = 3 + 8
-
-// checkStreamLayout refuses a find stream whose fixed memory is over
-// config.MaxStreamLayoutBytes; owner names the pattern or set. The load check
-// on results_per_call alone cannot see the state block. A one-shot stream's
-// memory is a state block and an answer of a few words.
-func (p *compiledPattern) checkStreamLayout(owner string) error {
-	for _, e := range p.streamList() {
-		n := streamLayoutBytes(e.size)
-		if e.oneShot || n <= config.MaxStreamLayoutBytes {
-			continue
-		}
-		return fmt.Errorf("%s: %s: the stream's memory — a %d-byte state block and a %d-byte results area (results_per_call: %d × %d bytes) — "+
-			"takes %d bytes, over the %d a stream may take; lower results_per_call",
-			owner, e.field, e.size.StateBytes, e.size.OutBytes, e.size.ResultsPerCall, e.size.OutBytes/e.size.ResultsPerCall,
-			n, int64(config.MaxStreamLayoutBytes))
-	}
-	return nil
 }
 
 // streamExports is the pattern's stream exports: name and sub-index.
@@ -375,7 +383,7 @@ func streamTypesFor(patterns []*compiledPattern) streamTypes {
 	for _, p := range patterns {
 		if p.stream != nil {
 			t.oneShotPush = t.oneShotPush || p.stream.match != nil
-			t.find = t.find || p.stream.find != nil || p.stream.groups != nil
+			t.find = t.find || p.stream.jump != nil || p.stream.groups != nil || p.stream.jumpGroups != nil
 			if st := p.stream.set; st != nil {
 				t.oneShotPush = t.oneShotPush || len(st.oneShots) > 0
 				t.find = t.find || st.find != nil
@@ -386,8 +394,10 @@ func streamTypesFor(patterns []*compiledPattern) streamTypes {
 }
 
 // appendStreamBodies appends the pattern's stream functions, in streamSlots'
-// order; base is the function index of the pattern's first function.
-func (p *compiledPattern) appendStreamBodies(cs []byte, tableMemIdx, base int) []byte {
+// order; base is the function index of the pattern's first function, globals
+// the module's.
+func (p *compiledPattern) appendStreamBodies(cs []byte, tableMemIdx, base int, globals *moduleGlobals) []byte {
+	search, _ := globals.searchGlobal()
 	if p.stream == nil {
 		return cs
 	}
@@ -397,11 +407,20 @@ func (p *compiledPattern) appendStreamBodies(cs []byte, tableMemIdx, base int) [
 		cs = appendCodeEntry(cs, m.finishBody(tableMemIdx))
 		cs = appendCodeEntry(cs, m.rebaseBody())
 	}
-	if f := p.stream.find; f != nil {
-		cs = f.appendBodies(cs, tableMemIdx)
+	fns := jumpFuncs{find: uint32(base + p.findWrapperOffset()), search: search} //nolint:gosec // a function index
+	if j := p.stream.jump; j != nil {
+		at := base + p.slotIndex(slotStreamJumpScan)
+		cs = j.appendBodies(cs, tableMemIdx, at, true, fns)
 	}
 	if f := p.stream.groups; f != nil {
 		cs = f.appendBodies(cs, tableMemIdx)
+	}
+	if j := p.stream.jumpGroups; j != nil {
+		fns.capture = uint32(base + p.slotIndex(slotCapture)) //nolint:gosec // a function index
+		if k := p.shortCaptureFuncIdx(base); k >= 0 {
+			fns.short = uint32(k) //nolint:gosec // a function index
+		}
+		cs = j.appendBodies(cs, tableMemIdx, base+p.slotIndex(slotStreamJumpScan), p.stream.jump == nil, fns)
 	}
 	if st := p.stream.set; st != nil {
 		for _, e := range st.oneShots {
@@ -746,41 +765,34 @@ func (p *compiledPattern) addStreamMatch(re config.PatternEntry, rp resolvedPatt
 	return nil
 }
 
-// addStreamFind gives p re's streaming find_func — groups_func when groups —
-// its tables laid out after p's, and records it in rep's open pattern.
-func (p *compiledPattern) addStreamFind(re config.PatternEntry, rp resolvedPattern, rep *Reporter, groups bool) error {
-	t, err := rp.parse() // a stream-only entry: nothing before parsed it
-	if err != nil {
-		return err
-	}
-	pg, _ := compileProg(t) // syntax.Compile never fails (see detectUnicodeRune)
-	of, auto := "find_func", "find, leftmost-first"
-	if groups {
-		of, auto = "groups_func", "find, leftmost-first, capture registers"
-	}
-	f, seg, end, err := buildStreamFindEmit(re, pg, (p.tableEnd+3)&^3, groups)
+// addStreamJump gives p re's streaming find_func: the find p compiled for it,
+// no longer an export, and the checks' tables laid out after p's.
+func (p *compiledPattern) addStreamJump(re config.PatternEntry, rp resolvedPattern, rep *Reporter) error {
+	p.findExport = ""
+	j, err := p.layOutJump(re, rp, "find")
 	if err != nil {
 		return err
 	}
 	if p.stream == nil {
 		p.stream = &patternStream{}
 	}
-	if groups {
-		p.stream.groups = f
-	} else {
-		p.stream.find = f
+	j.export = re.FindFunc
+	p.stream.jump = j
+	if rep != nil && rep.cur != nil {
+		rep.cur.Streams = append(rep.cur.Streams, j.reported())
+	}
+	return nil
+}
+
+// layOutJump builds the checks of a stream that jumps — re's streaming search,
+// "find" or "groups" — and lays their tables out after p's.
+func (p *compiledPattern) layOutJump(re config.PatternEntry, rp resolvedPattern, search string) (*streamJumpEmit, error) {
+	j, seg, end, err := buildStreamJump(re, rp, p, search, (p.tableEnd+31)&^31)
+	if err != nil {
+		return nil, err
 	}
 	p.dataBytes = append(p.dataBytes, seg...)
 	p.dataSegCount++
 	p.tableEnd = end
-	if rep != nil && rep.cur != nil {
-		sz := f.size()
-		rep.cur.Streams = append(rep.cur.Streams, ReportStream{Export: f.export, Of: of, Shape: "find",
-			Automaton: auto, States: len(f.auto.states), Classes: f.auto.nclass(),
-			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: f.readPast, InputMin: sz.InputMin,
-			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
-			Unbounded:      f.unbounded, NotesRecordBytes: int(f.recBytes), NotesMaxBytes: sz.NotesMax,
-			IdleSkip: f.idleSkipNote(), LoopSkip: f.loopSkipNote()})
-	}
-	return nil
+	return j, nil
 }

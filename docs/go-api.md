@@ -366,9 +366,17 @@ buffer is at `max_input_buffer`: step, then push the rest — and `complete` onc
 nothing more can be reported. It copies the chunk, so the slice is free when it
 returns. `Close` is mandatory: it gives the stream's buffers back, and with
 `max_memory` set, their bytes to the count. The stream errors are `ErrOutOfMemory`, `ErrStreamFinished`,
-`ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`,
+`ErrBelowFloor`, `ErrPositionOverflow`, `ErrInputBufferCap`,
 `ErrRebaseNotNow`, `ErrAttemptTooOld`, and — only in a config with an overlapping streaming set —
-`ErrPendingStartsCap`; test with `errors.Is`. A stream behind
+`ErrPendingStartsCap`, only with `batch: true` on a streaming entry —
+`ErrBadBatchSize`; test with `errors.Is`.
+
+With `batch: true` on the entry a find stream has a second opener,
+`error_lines_batch(batch uint) (*error_linesStream, error)`: the stub takes up
+to `batch` results from the module in one call, and `Step` still gives them
+one by one. `ErrBadBatchSize` for 0 or a size out of range ([streaming.md](streaming.md#several-results-per-call-batch-true)).
+
+ A stream behind
 goroutines and channels is [csv-stream](../examples/wasmtime/go/csv-stream);
 one stopped at its first answer, its reader cancelled, is
 [secrets-gate](../examples/wasmtime/go/secrets-gate).

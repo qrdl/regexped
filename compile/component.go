@@ -247,6 +247,7 @@ func componentAdapters(patterns []*compiledPattern, names map[string]string,
 					closed: r.res.InputClosedCode}
 				in += streamInImports
 			}
+			r.stream.badBatch = r.res.BadBatchCode
 			out = append(out, streamAdapters(r, resIdx[r.funcName])...)
 			continue
 		}
@@ -309,9 +310,13 @@ func orderedPatternResources(patterns []*compiledPattern, resources map[string]C
 		}
 		if p.hasGroupsFromWrapper() {
 			if r, ok := resources[p.groupsExport]; ok && r.Groups {
+				notes := p.patternResource()
+				if p.oneRead {
+					notes = resourceNotes{} // it keeps nothing between calls
+				}
 				out = append(out, patternResource{
 					funcName: p.groupsExport, res: r,
-					inner: base + p.groupsFromWrapperOffsets(), numGroups: p.outGroups(), notes: p.patternResource(),
+					inner: base + p.groupsFromWrapperOffsets(), numGroups: p.outGroups(), notes: notes,
 				})
 			}
 		}
@@ -1115,6 +1120,9 @@ type ComponentPatternResource struct {
 	// InputClosedCode is the WIT error-code's input-closed case: what such a
 	// push answers once the input's writer is gone.
 	InputClosedCode uint32
+	// BadBatchCode is the WIT error-code's bad-batch-size case: the first
+	// answer of a stream opened with a batch size it cannot take.
+	BadBatchCode uint32
 }
 
 // Scanner representation for a single pattern's iterating export. Allocated by

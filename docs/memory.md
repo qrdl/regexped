@@ -76,9 +76,9 @@ A stream never holds the WHOLE input. Per open stream:
 
 | | Merged module | Standalone module | Component |
 |---|---|---|---|
-| State block and answer area (a few dozen bytes; a find stream's answer area also `results_per_call` results, 8 bytes per group each for a `groups_func`) | stub, in the program's memory | stub, a region | component |
-| A find stream's input buffer (up to `max_input_buffer`) | stub: Rust `Vec`, Go slice, C `malloc` or the caller's, AS heap | stub, a region | component |
-| Notes (`unbounded_buffer` only, asked for by `step`; an overlapping set's `find`: its pending match starts, 16 bytes each) | stub, as above | stub, a region | component |
+| State block and answer area (a few dozen bytes; a find stream's answer area holds a batch of results when the stream is opened with a batch size, 8 bytes each, 12 in a set, 8 per group for a `groups_func`) | stub, in the program's memory | stub, a region | component |
+| A find stream's input buffer (up to `max_input_buffer`; on a `find_func` up to twice that and 8 bytes) | stub: Rust `Vec`, Go slice, C `malloc` or the caller's, AS heap | stub, a region | component |
+| Notes (where the pattern needs them, asked for by `step`; an overlapping set's `find`: its pending match starts, 16 bytes each) | stub, as above | stub, a region | component |
 | The bytes a caller keeps for its matches (the keep count) | the CALLER | the CALLER | the CALLER |
 
 The last row is the caller's own memory, which no `max_memory` covers: see

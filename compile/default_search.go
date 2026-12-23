@@ -158,7 +158,7 @@ func assignDefaults(m *defaultModule, patterns []*compiledPattern, sets []*compi
 		if p.hasFindFunc() && p.findFromMode.native() && !p.prefixMatch {
 			p.defFind = m.forPattern(p, false)
 		}
-		if p.hasGroupsFromWrapper() && (!p.anchored || p.captureFromMode != ffAnchoredZeroOnly) {
+		if p.hasGroupsFromWrapper() && !p.oneRead && (!p.anchored || p.captureFromMode != ffAnchoredZeroOnly) {
 			p.defGroups = m.forPattern(p, false)
 		}
 		if p.batchFindExport != "" {

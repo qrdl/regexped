@@ -1,6 +1,6 @@
 # url-parts — URL parsing into components
 
-Finds all URLs in text and parses each into named capture groups using the **TDFA engine** — a tagged DFA with inline capture slot tracking.
+Finds all URLs in text and parses each into named capture groups in one read of the text, with no search before it.
 
 Groups extracted: `scheme`, `host`, `port`, `path`, `query`, `fragment`.
 

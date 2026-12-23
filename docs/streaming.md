@@ -71,29 +71,30 @@ reported, as the [csv-stream](../examples/wasmtime/go/csv-stream) and
 `groups_func` on an entry of its own without `streaming:`. In v0.9 a
 `groups_func` on a streaming entry kept its whole-input export.
 
-A groups stream's automaton is larger than the find stream's of the same
-regexp: each state also keeps which groups are set and which hold the same
-position. Columns, a URL, a timestamp cost one to three times the states.
-Optional groups and groups in an alternation inside a loop multiply them:
-`(a)?(b)?…(j)?!` with 10 optional groups has 2,055 states against 19, and
-`(?:(a)|(b)|(c)|(d)|(e))*z` has 14,445 against 14 — over the default
-`max_states`, so it is a compile error until the entry raises the limit, and
-with six such groups no limit is enough (65,536 states is the most). The error
-says so. `regexped compile --verbose` prints the state count. Where it is too
-large, use fewer capture groups, or stream the `find_func` and run a
-whole-input `groups_func` (an entry without `streaming:`) on each match.
+A `groups_func` stream works in one of two ways, the choice a whole-input
+`groups_func` gets ([engines.md](engines.md)):
+
+- **one read** — an automaton that reads each byte once, finds the matches and
+  fills their groups: `([a-z]+)-([0-9]+)`;
+- **the find first** — the `find_func` stream of the same regexp, which goes
+  straight to a literal where it has one, then a second look at each match for
+  its groups: `(\w+)=(\w+)`, `"([^"]*)"`, a regexp that may read any distance
+  past a match, or one whose groups automaton is over `max_states`.
+
+The two give the same results. They differ in what the stream keeps, and so in
+when `max_input_buffer` is required (below). `regexped compile --verbose=full`
+names the way under the stream.
 
 What does not stream, and is refused at config load with a message naming the
 entry:
 
-- `hints: [batch-find]` (a stream's `results_per_call` is its batching), and a
-  set's `prefer-match` / `prefer-no-match` (a stream's automaton takes no
-  hint);
+- `hints: [batch-find]` (a stream takes several results per call with
+  `batch: true`, below), and a set's `prefer-match` / `prefer-no-match` (a
+  set's stream takes no hint; a pattern's `find_func` and `groups_func`
+  streams do);
 - `anchor_literal:` where no export would scan for it;
-- a setting where it cannot act: `max_input_buffer`, `unbounded_buffer` and
-  `results_per_call` act only on a find stream, `set_switch_window` only on a
-  set's `find` that is not `overlapping: true` (an overlapping set's `find` is
-  one automaton, with no window to switch).
+- a setting where it cannot act: `max_input_buffer` and `batch: true` act only
+  on a find stream.
 
 ## The settings
 
@@ -101,26 +102,52 @@ entry:
 streaming: true                # on, every setting at its default
 streaming: {}                  # the same
 streaming:
-  unbounded_buffer: 64KiB      # allows an unbounded read-past (below); no default
-  max_input_buffer: 1MiB       # a find stream's input buffer; default: no limit of its own; at most 4 GiB − 1
-  results_per_call: 16         # results one step collects from the module; default 1 (see below)
+  max_input_buffer: 64KiB      # the most bytes one find stream keeps for a match not decided yet (below);
+                               #   no default, 4 bytes to 4 GiB − 1
   max_states: 8192             # every automaton of the entry; default 4,096 (16,384 Unicode), at most 65,536
-  set_switch_window: 4KiB      # a set's find; default 4 KiB
 ```
 
 Sizes take the units `max_memory` takes (`KB`/`MB` = 1,000, `KiB`/`MiB` =
-1,024). `max_dfa_states` has no effect on a stream: its automata are bounded by
-`max_states`, and an automaton over it is a compile error naming the entry.
+1,024). `max_states` bounds the automata a stream adds, and one over it is a
+compile error naming the entry (a `groups_func` whose automaton is over it takes
+the find first instead). A `find_func` stream, and a `groups_func` stream that
+takes the find first, also use the pattern's whole-input find and capture code,
+which `max_dfa_states` bounds as it always does; on the other streams
+`max_dfa_states` has no effect.
 `max_states` is at most 65,536 (a load error above it): a streaming table
 numbers its states in 16 bits. A set's `find` has a second, fixed limit on the
 code of one combined automaton; a set over it is split, never refused
 ([sets.md](sets.md#streaming-sets)).
-`results_per_call` is at most 268,435,455 on a pattern and 178,956,970 on a set
-(a load error above it): a result takes 8 bytes (12 in a set, 8 per group
-with group 0 for a `groups_func`), and a stream's
-memory — its state block and results area — must fit in 2 GiB − 1, every
-offset into it being a 32-bit number; a find stream whose state block takes
-it over is a compile error.
+
+### Several results per call: `batch: true`
+
+`batch: true` on the ENTRY — beside `streaming:`, not inside it — lets the
+caller open its find streams with a BATCH SIZE: how many results the stub
+takes from the module in one call. `step` still gives them one at a time, and
+never waits for a batch to fill. It saves calls into the module where matches
+are many; in JavaScript, TypeScript and a component each call crosses a
+boundary, in a merged module it is an ordinary call.
+
+```yaml
+patterns:
+  - regexp: '[a-z]+@[a-z]+\.com'
+    find_func: mail
+    batch: true
+    streaming: {max_input_buffer: 64KiB}
+```
+
+| Language | One result per call | A batch of 16 |
+|---|---|---|
+| JS, TS | `mail()` | `mail(16)` |
+| Rust | `mail()?` | `mail_batch(16)?` |
+| Go | `mail()` | `mail_batch(16)` |
+| C | `mail_open(&s)` | `mail_batch_open(&s, results, 16)`, `results` the caller's array of 16 |
+| AssemblyScript | `mail()` | `mail_batch(16)`, null for a size out of range |
+
+A size of 0 is the bad-batch-size error, and so is one whose results pass
+2 GiB − 1: more than 268,435,455 for a `find_func` (8 bytes each), 178,956,970
+for a set (12), or (2³¹ − 1) / (8 × groups) for a `groups_func`, group 0
+counted. JavaScript and TypeScript bring the size into that range instead.
 
 ## The model
 
@@ -162,24 +189,24 @@ The two shapes do their work in different calls:
   memory is a few bytes, whatever the input.
 - **Find** (`find_func`, `groups_func`, a set's `find`): `push` COPIES the chunk into the
   stream's input buffer and returns; `step` reads it. A caller may push
-  several chunks before stepping, up to `max_input_buffer` — read-ahead.
+  several chunks before stepping, as far as the buffer goes — read-ahead.
 
 ### Flow control
 
-On a find stream `push` may take FEWER bytes than the chunk: the input buffer
-is at `max_input_buffer`. That is not an error. The caller steps — the stream
+On a find stream with `max_input_buffer`, `push` may take FEWER bytes than the
+chunk: the input buffer is full. That is not an error. The caller steps — the stream
 reads what it holds and frees room — and pushes the rest. Every example does
 this: the chunk is kept until a push has taken all of it, and the next read
 from the source waits.
 
-`max_input_buffer` must be at least K + 4 bytes, K the most bytes the pattern
-reads past a match before it is decided (`compile --verbose` reports K as
-"reads up to K B past a match"); under it the config is a compile error. Keep
-it WELL above K: at K + 4 a push takes 4 bytes at a time. And a caller that
-pushes ahead of reading — push, push, push without stepping — with the buffer
-at its limit is slow: each push moves the kept bytes to the front for a few
-bytes of room. It stays linear in the input, but steps between pushes are
-cheaper.
+On a `groups_func` of one read and a set's `find`, `max_input_buffer` must be at
+least K + 4 bytes, K the most bytes the pattern reads past a match before it is
+decided (`compile --verbose` reports K as "reads up to K B past a match");
+under it the config is a compile error. Keep it WELL above K: at K + 4 a push
+takes 4 bytes at a time. And a caller that pushes ahead of reading — push,
+push, push without stepping — with the buffer at its limit is slow: each push
+moves the kept bytes to the front for a few bytes of room. It stays linear in
+the input, but steps between pushes are cheaper.
 
 ### Order
 
@@ -246,47 +273,81 @@ but the last `keep` of them. Rebasing there with `rebase(keep)` makes position
 directly and positions never grow. Every example that prints matches does
 exactly this.
 
-> **WARNING: the keep count is the CALLER's memory.** The stream stores none
-> of those bytes, and `max_memory` does not cover them. On ordinary input the
-> count is small — the start of the line or row being matched. On
-> adversarial input it is not: a line that never ends, a quote never closed,
-> keeps every byte, up to 2 GiB. A caller that keeps those bytes must set its
-> own limit, as every example does (1 MiB, an error naming the offset past
-> it).
+> **WARNING: the keep count is the CALLER's memory.** `max_memory` does not
+> cover those bytes. On ordinary input the count is small — the start of the
+> line or row being matched. On adversarial input it is not: a line that never
+> ends, a quote never closed, keeps every byte.
+>
+> - On a `find_func` stream, and a `groups_func` stream that takes the find
+>   first, `max_input_buffer` limits it: the stream keeps the same bytes itself
+>   and stops with the input-buffer cap error, so the count never passes twice
+>   the setting (below).
+> - On a `groups_func` of one read and a set's `find` nothing does, up to 2 GiB: the stream
+>   stores none of a match still open. A caller that keeps those bytes must set
+>   its own limit.
 
 An attempt alive for more than 2 GiB is the attempt-too-old error: the stream
 is dead.
 
-## Read-past and `unbounded_buffer`
+## What a find stream keeps: `max_input_buffer`
 
-To decide a match's END, a stream may have to read PAST it: `[a-z]+` has
-ended only when the next byte is not a letter; `a\w*z|a` over `aaaa…` has
-matched `a` only once it is clear no `z` follows, which may be the end of the
-input. The bytes read past an undecided end are the stream's own, kept in its
-input buffer, because the search restarts there.
+A find stream keeps the end of its input for as long as a match there is not
+decided. Whether that can grow without end decides whether the entry must say
+`max_input_buffer`, the most bytes ONE stream may keep; without it, such an
+entry is a compile error. **64 KiB is a good starting value.**
 
-- Most patterns read a BOUNDED number of bytes past a match (K, reported by
-  `compile --verbose`): one byte for `[a-z]+`, none for a literal.
-- Some read an UNBOUNDED number: a greedy loop whose class contains what
-  follows it — `[\w.]+\.[a-z]{2,}`, `a\w*z|a`. Such a pattern is a
-  compile error unless the entry says `unbounded_buffer: SIZE`.
+| Stream | It keeps | `max_input_buffer` is required when |
+|---|---|---|
+| `find_func` | the text from the earliest place a match may still start | a match can have any length: `[a-z]+`, `"[^"]*"` |
+| `groups_func`, the find first | the same | the same: `(\w+)=(\w+)`, `"([^"]*)"` |
+| `groups_func`, one read | the bytes read past a match's end before that end is certain | never: `([a-z]+)-([0-9]+)` |
+| a set's `find` | the same | that number has no bound: `[\w.]+\.[a-z]{2,}`, `a\w*z\|a` |
+| a set's `find` with `overlapping: true` | no text; 16 bytes per start not decided yet | a member's match can have any length ("Overlapping sets", below) |
 
-`unbounded_buffer` is the per-stream CAP on those kept bytes — a cap on KEPT
-BYTES, not on memory. Past it the stream answers its own error,
-unbounded-buffer-cap, and is dead: raise the setting, or the input is
-adversarial. Over the kept bytes the stream keeps NOTES, which keep its work
-linear (without them, `a\w*z|a` over `a`×n re-reads the tail at every match:
-quadratic). The notes add about ⌈rows / 8⌉ bytes per kept byte, `rows` a
-property of the pattern; `compile --verbose=full` reports it per export as
-the notes record and the largest notes buffer a stream asks for. Measured on
-the unbounded patterns of perftest and the examples: 1-5 bytes per kept byte;
-on a 96-pattern WAF set, p50 2, p90 8, max 50.
+Past the limit the stream answers its own error, input-buffer cap, and is dead:
+raise the setting, or the input is adversarial. Every match certain before that
+has been given.
 
-**64 KiB is the recommended starting value.** Measured over 39 MB of ordinary
+**On a `find_func` stream, and a `groups_func` stream that takes the find first,
+the limit is the longest match you accept.** With
+`max_input_buffer: 64KiB` a line of 70,000 bytes ends a stream of
+`(?m)^[^\n]* ERROR [^\n]*` with the error, and so does a run of 70,000 letters
+under `[a-z]+@[a-z]+\.com`, though it holds no match: until it ends, an
+address may still begin there. Text no match can start in is dropped at once,
+however long.
+
+**Such a stream may keep up to twice the limit for a while.** Some texts decide
+their open starts one at a time, and the kept text is searched again after
+each: `a(?:[^,]*,){8}b` over `a,a,a,a,a,a,a,a,` and a long text, where every
+later comma decides one start. To keep the total work proportional to the
+input, a stream may search again 2 bytes for every byte pushed, plus 4,096;
+once that is used up it waits for more input, or for `finish`. While it waits
+the limit is not judged and the buffer may grow to twice `max_input_buffer`,
+and a match may be given later than it was certain. It is never lost and never
+wrong. Ordinary text does not get there.
+
+**A match is given as soon as it is certain**, with one exception: where the
+automaton that decides it is over `max_states`, long counted repeats
+(`x{1,500}`) are treated in it as endless ones, and a match may then wait until
+its start is further back than the longest match, or until the input ends.
+`compile --verbose=full` says which: "reports a match as soon as it is
+certain", or "once its start is more than N B old". And a `groups_func` stream
+that takes the find first, of a regexp with `\b`, `\B` or `$`, gives a match that
+ends exactly where the bytes pushed end once the next byte, or `finish`, is
+there: a group may depend on it.
+
+A set's `find` that reads past a match without bound keeps
+NOTES over the kept bytes, so that its work stays linear (without them,
+`a\w*z|a` over `a`×n re-reads the tail at every match: quadratic). They add
+about ⌈rows / 8⌉ bytes per kept byte, `rows` a property of the pattern;
+`compile --verbose=full` reports it as the notes record and the largest notes
+buffer a stream asks for. Measured on the unbounded patterns of perftest and
+the examples: 1-5 bytes per kept byte; on a 96-pattern WAF set, p50 2, p90 8,
+max 50. How many bytes such patterns keep past a match, over 39 MB of ordinary
 files — HTML, JSON, JavaScript, CSS, logs, prose, Go source, base64 data-URI
 pages — each as one stream:
 
-| Unbounded patterns | over 16 KiB | over 64 KiB | over 256 KiB | over 1 MiB | most kept |
+| Patterns with an unbounded read-past | over 16 KiB | over 64 KiB | over 256 KiB | over 1 MiB | most kept |
 |---|---|---|---|---|---|
 | the examples (18) | 1 | 0 | 0 | 0 | 27,875 B |
 | perftest (9) | 2 | 2 | 1 | 0 | 325,571 B |
@@ -295,7 +356,7 @@ pages — each as one stream:
 The patterns that pass 64 KiB are those whose class runs across whole
 documents: `` `[^`]+` `` over minified JavaScript, and a WAF rule's
 `[^']*'…;` over a 2 MB CSS file kept the WHOLE file. For such a pattern
-the kept bytes are bounded by the input, not by the pattern; set the cap from
+the kept bytes are bounded by the input, not by the pattern; set the limit from
 the largest input you accept, or rewrite the class to stop at a line end.
 
 ### Overlapping sets: pending starts
@@ -308,19 +369,19 @@ alive from it, in the stream's notes.
 
 - When every member's match has a bounded length — `abc`, `[a-z]{2,8}@`,
   `\d{3}-\d{4}` — the starts pending at once are bounded too, the stream sizes
-  its notes itself, and `unbounded_buffer` is not needed.
+  its notes itself, and `max_input_buffer` is not needed.
 - A member whose match can grow without bound — `b+`, `[a-z]+`, `a\w*z` —
   keeps a start pending for as long as its match may still grow: `b+` over a
   run of `b`s keeps EVERY start of the run pending until the run ends, because
   the match from each one ends there. Unlike a find that is not overlapping,
   this holds for a plain `[a-z]+` too, which reads only one byte past its
   match. Such a set is a compile error unless the entry says
-  `unbounded_buffer: SIZE`.
+  `max_input_buffer: SIZE`.
 
-For an overlapping set `unbounded_buffer` is the CAP on the notes that hold
+For an overlapping set `max_input_buffer` is the CAP on the notes that hold
 the pending starts. The notes are asked for as they are needed, up to it; past
 it the stream answers its own error, pending-starts-cap, and is dead. With
-`unbounded_buffer: 64KiB`, the set {`fo+[0-9]`, `b+`, `q?[a-z]@`} holds 4,093
+`max_input_buffer: 64KiB`, the set {`fo+[0-9]`, `b+`, `q?[a-z]@`} holds 4,093
 to 4,095 pending starts: a run of 4,096 `b`s, every one a start `b+` still
 matches from, ends the stream with that error, and a run of 4,094 does when
 it is pushed a byte at a time (on the last byte of a push the next byte is not
@@ -345,9 +406,10 @@ are its own.
 | below floor | `rebase(y)` with y under the keep count | nothing changed |
 | rebase not now | `rebase` at any time but those above | nothing changed |
 | position overflow | a position would pass 2³² − 1 (2³² − 2 on a `groups_func` stream): a push, or `rebase(2³² − 1)` on a `groups_func` stream | nothing changed; a push: rebase first, a rebase: use a lower y |
-| unbounded-buffer cap | more kept bytes than `unbounded_buffer` | FATAL |
+| input-buffer cap | more kept bytes than `max_input_buffer` | FATAL |
 | attempt too old | a match attempt alive for more than 2 GiB | FATAL |
-| pending-starts cap | an overlapping set's `find`: more pending match starts than `unbounded_buffer` holds | FATAL |
+| pending-starts cap | an overlapping set's `find`: more pending match starts than `max_input_buffer` holds | FATAL |
+| bad batch size | opening with a batch size of 0, or over the most ("Several results per call") | no stream was opened; a component's stream answers it to the first `next` and is dead |
 | input closed | a `wasi: 0.3.0` component's `push` after the writer of the stream's input was dropped — only to a caller that drives the WIT itself: a stub keeps the writer | nothing taken; the stream answers it to every later push of bytes |
 
 Their names per language:
@@ -358,14 +420,17 @@ Their names per language:
 | stream finished | `StreamFinished` | `ErrStreamFinished` | `RX_ERR_STREAM_FINISHED` | `… the stream is finished …` | `stream-finished` |
 | below floor | `BelowFloor` | `ErrBelowFloor` | `RX_ERR_BELOW_FLOOR` | `rebase below the stream's floor …` | `below-floor` |
 | position overflow | `PositionOverflow` | `ErrPositionOverflow` | `RX_ERR_POSITION_OVERFLOW` | `… would pass 2^32 - 1 …` | `position-overflow` |
-| unbounded-buffer cap | `UnboundedBufferCap` | `ErrUnboundedBufferCap` | `RX_ERR_UNBOUNDED_BUFFER_CAP` | `… more bytes than its unbounded_buffer …` | `unbounded-buffer-cap` |
+| input-buffer cap | `InputBufferCap` | `ErrInputBufferCap` | `RX_ERR_INPUT_BUFFER_CAP` | `… more bytes than its max_input_buffer …` | `input-buffer-cap` |
 | rebase not now | `RebaseNotNow` | `ErrRebaseNotNow` | `RX_ERR_REBASE_NOT_NOW` | `rebase is allowed only …` | `rebase-not-now` |
 | attempt too old | `AttemptTooOld` | `ErrAttemptTooOld` | `RX_ERR_ATTEMPT_TOO_OLD` | `… alive for more than 2 GiB …` | `attempt-too-old` |
-| pending-starts cap | `PendingStartsCap` | `ErrPendingStartsCap` | `RX_ERR_PENDING_STARTS_CAP` | `… more pending match starts than its unbounded_buffer …` | `pending-starts-cap` |
+| pending-starts cap | `PendingStartsCap` | `ErrPendingStartsCap` | `RX_ERR_PENDING_STARTS_CAP` | `… more pending match starts than its max_input_buffer …` | `pending-starts-cap` |
+| bad batch size | `BadBatchSize` | `ErrBadBatchSize` | `RX_ERR_BAD_BATCH_SIZE` (AssemblyScript: null) | — | `bad-batch-size` |
 | input closed | — | — | — | — | `input-closed` |
 
 The pending-starts cap is named only by the stubs and WIT of a config with an
-overlapping streaming set, the only stream that can answer it. Input closed is
+overlapping streaming set, the only stream that can answer it, and bad batch
+size only by those of a config with `batch: true` on a streaming entry. Input
+closed is
 in the WIT of a `wasi: 0.3.0` component only, and no stub names it: a stub
 keeps the writer of its stream's input for as long as the stream lives, so only
 a caller that drives the WIT itself can receive it.
@@ -386,15 +451,18 @@ WHO holds a stream's memory depends on the output kind (see
   the component's memory.
 
 Per open stream: a one-shot stream a few dozen bytes; a find stream also its
-input buffer — up to `max_input_buffer` (with no limit set, it grows to the
-largest chunk pushed plus the bytes kept) — and, with `unbounded_buffer`, its
-notes. An overlapping set's `find` keeps no bytes in its input buffer, only
+input buffer — with no `max_input_buffer` it grows to the largest chunk pushed
+plus the bytes kept; with it, to at most that size on a `groups_func` of one
+read and a set, and to twice that and 8 bytes on a `find_func` and a
+`groups_func` that takes the find first — and its notes. These two's notes hold the starts it keeps text for and what its find
+notes down per byte (`compile --verbose=full`: "per open stream, grows with its
+input buffer"). An overlapping set's `find` keeps no bytes in its input buffer, only
 the chunk being read; its notes hold its pending starts (see "Overlapping
 sets: pending starts"). `max_memory` counts EVERY open stream: a service that opens one stream
 per request shares one budget among them, and an adversarial input can make
 ONE stream's notes ask for memory, so out of memory from `step` is to be
 expected there. `regexped compile` WARNS for each streaming find with
-`unbounded_buffer` when `max_memory` is not set: each stream is capped, but
+`max_input_buffer` when `max_memory` is not set: each stream is capped, but
 nothing caps all of an instance's open streams together.
 
 WebAssembly memory NEVER SHRINKS: memory grown for streams — a burst of open
@@ -407,8 +475,8 @@ over each stream's state block by address; the address is NOT CHECKED, so a
 block handed over must be the one `open` initialised (see
 [wasm.md](wasm.md)).
 
-`compile --verbose` reports each stream's state block, answer area, K and
-input-buffer minimum; `--verbose=full` its automaton and notes.
+`compile --verbose=full` reports each stream's state block, answer area,
+input-buffer minimum, its automaton and its notes.
 
 Close is MANDATORY in every language — Rust's `Drop` does it, the others are
 explicit:
@@ -438,16 +506,22 @@ instructions, exact), for single patterns and sets, every capability, over
 1 MiB inputs pushed in chunks of 256 B to 64 KiB — with the tool that measures
 your own config and input the same way.
 
-The streams that cost most are finds whose whole-input body jumps to a literal
-in the MIDDLE of the pattern with a SIMD scan: a stream has to follow every
-attempt with its automaton instead. A pattern with a prefix literal keeps its
-SIMD scan while idle in a stream too, and so does one whose literal of 2+
-bytes sits behind a prefix of BOUNDED length (`[a-zA-Z]{2,8}://\S+` scans for
-`://` and starts the automaton up to 8 bytes before it; case-insensitive
-letters included) — a find stream, and a set's `scan_any` / `scan_all`, where
-such a member gets an automaton of its own. An attempt inside a loop that few
-bytes leave (`[^\n]*`, `[^,\n]*`) is crossed 16 bytes at a time; `compile
---verbose` lists these under the stream ("while idle", "in a looping state").
+A `find_func` stream, and a `groups_func` stream that takes the find first, run
+the pattern's whole-input find over the bytes they keep, so whatever makes that find fast — a SIMD scan for a literal, a
+`prefer-match` or `prefer-no-match` hint, `anchor_literal:` — makes the stream
+fast too. They cost most where matches are long and chunks are small: each push
+into the middle of a match has to be followed to know whether the match goes
+on.
+
+The other streams follow every byte with an automaton of their own. A pattern
+with a prefix literal keeps a SIMD scan while idle, and so does one whose
+literal of 2+ bytes sits behind a prefix of BOUNDED length
+(`[a-zA-Z]{2,8}://\S+` scans for `://` and starts the automaton up to 8 bytes
+before it; case-insensitive letters included) — a `groups_func` stream of one
+read, and a set's `scan_any` / `scan_all`, where such a member gets an automaton of its
+own. An attempt inside a loop that few bytes leave (`[^\n]*`, `[^,\n]*`) is
+crossed 16 bytes at a time; `compile --verbose=full` lists these under the
+stream ("while idle", "in a looping state").
 
 A streaming set's `scan_any` over several automata (`--verbose` lists them)
 runs each over 4 KB of a chunk before the next takes the same 4 KB, so a match
@@ -463,6 +537,5 @@ its input buffer. Under `wasi: 0.3.0` the input comes through a `stream<u8>`:
 ONE copy, by the host, from the caller's chunk into the stream — 2.4× to 2.8×
 faster than 0.2 at 64 KiB chunks, slower below about 768 bytes (see
 [component.md](component.md#wasi-030-the-input-through-a-streamu8)). A find
-stream's step at the default `results_per_call: 1`
-crosses the component boundary once per result: raise it for match-dense
-input.
+stream's step crosses the component boundary once per result: open it with a
+batch size ("Several results per call") for match-dense input.

@@ -28,10 +28,11 @@ output: merged.wasm
 patterns:
   - regexp: 'a\w*z|a'
     find_func: unb_find
-    streaming: {unbounded_buffer: 64KiB}
+    streaming: {max_input_buffer: 64KiB}
   - regexp: '[a-z]+@[a-z]+\.com'
     find_func: mail_find
-    streaming: {max_input_buffer: 64, results_per_call: 4}
+    batch: true
+    streaming: {max_input_buffer: 8KiB}
   - regexp: 'ab+c'
     match_func: abc_match
     streaming: true
@@ -41,7 +42,8 @@ patterns:
     streaming: true
   - regexp: '(?P<user>[a-z]+)@([a-z]+)(\.com)?'
     groups_func: grp_groups
-    streaming: {results_per_call: 3}
+    batch: true
+    streaming: {max_input_buffer: 64KiB}
 sets:
   - name: sx
     find: sx_find
@@ -50,12 +52,14 @@ sets:
     match_any: sx_many
     match_all: sx_mall
     regexps: ['foo[0-9]+', 'b+', 'q[a-z]*@[a-z]+\.com']
-    streaming: {results_per_call: 2}
+    batch: true
+    streaming: true
   - name: so
     find: so_find
     overlapping: true
     regexps: ['fo+[0-9]', 'b+', 'q?[a-z]@']
-    streaming: {unbounded_buffer: 64KiB, results_per_call: 2}
+    batch: true
+    streaming: {max_input_buffer: 64KiB}
 `
 
 // invokedU32 is the i32 `wasmtime --invoke` printed for line k, as a uint32.
@@ -297,7 +301,7 @@ macro_rules! drive_find {
 fn unb(x: &[u8], c: usize) -> u32 { drive_find!(unb_find(), x, c) }
 
 fn grp(x: &[u8], c: usize) -> u32 {
-    let mut s = match grp_groups() { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
+    let mut s = match grp_groups_batch(3) { Ok(s) => s, Err(_) => return mix(BASIS, ERR) };
     let (mut h, mut cnt, mut base, mut pushed, mut sent, mut fin) = (BASIS, 0u32, 0usize, 0usize, 0usize, false);
     loop {
         match s.step() {
@@ -341,7 +345,7 @@ fn grp(x: &[u8], c: usize) -> u32 {
     }
     mix(h, cnt)
 }
-fn mail(x: &[u8], c: usize) -> u32 { drive_find!(mail_find(), x, c) }
+fn mail(x: &[u8], c: usize) -> u32 { drive_find!(mail_find_batch(4), x, c) }
 
 // A set's find stream: the results' hash summed, so their order does not
 // matter (an overlapping set's results come in no fixed order).
@@ -386,8 +390,8 @@ macro_rules! drive_set {
     mix(sum, cnt)
     }};
 }
-fn sx(x: &[u8], c: usize) -> u32 { drive_set!(sx_find(), x, c) }
-fn so(x: &[u8], c: usize) -> u32 { drive_set!(so_find(), x, c) }
+fn sx(x: &[u8], c: usize) -> u32 { drive_set!(sx_find_batch(2), x, c) }
+fn so(x: &[u8], c: usize) -> u32 { drive_set!(so_find_batch(2), x, c) }
 
 // An id stream: a step after every push (the stream keeps what it found),
 // then finish and the rest. any: the id (NONE for none); else a sum.
@@ -509,6 +513,11 @@ fn main() {
         println!("{} {}", big(), bigover());
         return;
     }
+    // "batch": a batch size refused, and one kept to, alone.
+    if std::env::args().nth(1).as_deref() == Some("batch") {
+        println!("{}", batch());
+        return;
+    }
     for f in [unb as fn(&[u8], usize) -> u32, mail, abc, sx, sx_a, sx_l, sx_ma, sx_ml, pre, grp, so] {
         for &(p, n) in INPUTS {
             let x = p.repeat(n).into_bytes();
@@ -528,6 +537,24 @@ fn big_chunk() -> Vec<u8> {
     let mut x = vec![b'b'; BIG_RUN + 1];
     x[0] = b'a';
     x
+}
+
+// A batch size of none, or of more results than 2 GiB of them: refused at the
+// opening. A stream opened with no batch size beside it works as ever.
+fn batch() -> u32 {
+    let bad = matches!(mail_find_batch(0), Err(Error::BadBatchSize))
+        && matches!(mail_find_batch(1 << 28), Err(Error::BadBatchSize))
+        && matches!(grp_groups_batch(0), Err(Error::BadBatchSize))
+        && matches!(grp_groups_batch(1 << 28), Err(Error::BadBatchSize))
+        && matches!(sx_find_batch(0), Err(Error::BadBatchSize))
+        && matches!(sx_find_batch(1 << 28), Err(Error::BadBatchSize));
+    let mut s = match mail_find() { Ok(s) => s, Err(_) => return 0 };
+    let ok = matches!(s.push(b"a@b.com c@d.com "), Ok(Pushed::Taken(16)))
+        && s.finish().is_ok()
+        && matches!(s.step(), Ok(Step::Match((0, 7))))
+        && matches!(s.step(), Ok(Step::Match((8, 15))))
+        && matches!(s.step(), Ok(Step::Done));
+    (bad && ok) as u32
 }
 
 // The chunk in ONE push: all of it taken, and the match ends where it does in
@@ -657,7 +684,7 @@ unsigned oom(void) {
 `)
 	} else {
 		b.WriteString(`#include "stubs.h"
-static unsigned char in_buf[70000], notes_buf[65536];
+static unsigned char in_buf[140000], notes_buf[4 << 20];
 /* N is handed over scribbled over: the module clears what it uses. */
 static void scribble_notes(void) {
     volatile unsigned char *p = notes_buf;
@@ -671,21 +698,22 @@ static void scribble_notes(void) {
     if (f##_notes_max() && f##_set_notes(&s, notes_buf, f##_notes_max()) != 0) return ERRV; \
 } while (0)
 
-/* The caller's buffer full of bytes not stepped over: push takes none and
+/* The caller's buffer full of bytes no match can start at, not stepped over: push takes none and
    answers 0, not an error; after a step the next push takes bytes. */
 __attribute__((export_name("full")))
 unsigned full(void) {
     rx_mail_find_stream_t s;
     rx_match_t m;
-    unsigned char text[256];
+    static unsigned char text[20000];
     size_t cap = mail_find_input_min();
     unsigned ok = 0;
     volatile unsigned char *t = text;
     for (size_t k = 0; k < sizeof text; k++) {
-        t[k] = 'x';
+        t[k] = ' ';
     }
     if (cap >= sizeof text || mail_find_open(&s) != 0) return 0;
     if (mail_find_set_input(&s, in_buf, cap) == 0 &&
+        mail_find_set_notes(&s, notes_buf, mail_find_notes_max()) == 0 &&
         mail_find_push(&s, text, cap) == (int)cap &&
         mail_find_push(&s, text, 1) == 0 &&
         mail_find_step(&s, &m) == RX_STEP_NEED_INPUT &&
@@ -702,7 +730,7 @@ unsigned full(void) {
    stub's RX_STREAM_MOVE_), then re-read. The letters vary, so bytes not moved
    differ from those that should have been. Every a is a match of its own,
    found where it is. */
-static unsigned char runs[101 * 700];
+static unsigned char runs[101 * 2000];
 __attribute__((export_name("moved")))
 unsigned moved(void) {
     rx_unb_find_stream_t s;
@@ -780,14 +808,14 @@ static size_t build(int i) {
     return k;
 }
 
-#define DRIVE_FIND(f) \
+#define DRIVE_FIND(f, open) \
 static unsigned f##_drive(size_t len, size_t c) { \
     rx_##f##_stream_t s; \
     rx_match_t m; \
     unsigned h = BASIS, cnt = 0; \
     size_t base = 0, pushed = 0, sent = 0; \
     int fin = 0, r; \
-    if (f##_open(&s) != 0) return mix(BASIS, ERRV); \
+    if (open != 0) return mix(BASIS, ERRV); \
     GIVE(f, s); \
     for (;;) { \
         r = f##_step(&s, &m); \
@@ -816,8 +844,11 @@ static unsigned f##_drive(size_t len, size_t c) { \
     f##_close(&s); \
     return r < 0 ? mix(BASIS, ERRV) : mix(h, cnt); \
 }
-DRIVE_FIND(unb_find)
-DRIVE_FIND(mail_find)
+static rx_match_t mail_res[4];
+static rx_set_match_t set_res[2];
+static rx_stream_group_t grp_res[3 * GRP_GROUPS_GROUPS];
+DRIVE_FIND(unb_find, unb_find_open(&s))
+DRIVE_FIND(mail_find, mail_find_batch_open(&s, mail_res, 4))
 
 static unsigned abc_drive(size_t len, size_t c) {
     rx_abc_match_stream_t s;
@@ -846,7 +877,7 @@ static unsigned sx_drive(size_t len, size_t c) {
     unsigned sum = 0, cnt = 0;
     size_t base = 0, pushed = 0, sent = 0;
     int fin = 0, r;
-    if (sx_find_open(&s) != 0) return mix(BASIS, ERRV);
+    if (sx_find_batch_open(&s, set_res, 2) != 0) return mix(BASIS, ERRV);
     GIVE(sx_find, s);
     for (;;) {
         r = sx_find_step(&s, &m);
@@ -882,7 +913,7 @@ static unsigned so_drive(size_t len, size_t c) {
     unsigned sum = 0, cnt = 0;
     size_t base = 0, pushed = 0, sent = 0;
     int fin = 0, r;
-    if (so_find_open(&s) != 0) return mix(BASIS, ERRV);
+    if (so_find_batch_open(&s, set_res, 2) != 0) return mix(BASIS, ERRV);
     GIVE(so_find, s);
     for (;;) {
         r = so_find_step(&s, &m);
@@ -918,7 +949,7 @@ static unsigned grp_drive(size_t len, size_t c) {
     unsigned h = BASIS, cnt = 0;
     size_t base = 0, pushed = 0, sent = 0;
     int fin = 0, r;
-    if (grp_groups_open(&s) != 0) return mix(BASIS, ERRV);
+    if (grp_groups_batch_open(&s, grp_res, 3) != 0) return mix(BASIS, ERRV);
     GIVE(grp_groups, s);
     for (;;) {
         r = grp_groups_step(&s, g);
@@ -1098,6 +1129,21 @@ unsigned far(void) {
     return ok;
 }
 
+/* A batch size of none, or of more results than 2 GiB of them, is refused. */
+__attribute__((export_name("badbatch")))
+unsigned badbatch(void) {
+    rx_mail_find_stream_t f;
+    rx_grp_groups_stream_t g;
+    rx_sx_find_stream_t s;
+    return mail_find_batch_open(&f, mail_res, 0) == RX_ERR_BAD_BATCH_SIZE &&
+           mail_find_batch_open(&f, mail_res, (size_t)1 << 28) == RX_ERR_BAD_BATCH_SIZE &&
+           mail_find_batch_open(&f, 0, 4) == RX_ERR_NULL_ARG &&
+           grp_groups_batch_open(&g, grp_res, 0) == RX_ERR_BAD_BATCH_SIZE &&
+           grp_groups_batch_open(&g, grp_res, (size_t)1 << 28) == RX_ERR_BAD_BATCH_SIZE &&
+           sx_find_batch_open(&s, set_res, 0) == RX_ERR_BAD_BATCH_SIZE &&
+           sx_find_batch_open(&s, set_res, (size_t)1 << 28) == RX_ERR_BAD_BATCH_SIZE;
+}
+
 /* A one-shot chunk of more than 64 MiB, which a wasi 0.3.0 component's stub
    pushes in pieces: an a and BIG_RUN b's (abc_match is ab+c, undecided over
    all of them), in memory grown for it. */
@@ -1251,6 +1297,9 @@ func TestStreamStubs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("wasmtime: %v\n%s", err, out)
 		}
+		if out, err := exec.Command("wasmtime", "run", filepath.Join(dir, "merged.wasm"), "batch").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a bad batch size: %v %q, want 1", err, out)
+		}
 		lines := strings.Fields(string(out))
 		if len(lines) != len(ops) {
 			t.Fatalf("%d results, want %d:\n%s", len(lines), len(ops), out)
@@ -1327,7 +1376,7 @@ func TestStreamStubs(t *testing.T) {
 		dir := t.TempDir()
 		files := map[string]string{
 			"regexped.yaml": "import_module: rx\nwasm_file: rx.wasm\nstub_file: stubs.js\npatterns:\n" +
-				"  - regexp: 'a\\w*z|a'\n    find_func: unb_find\n    streaming: {unbounded_buffer: 64KiB}\n" +
+				"  - regexp: 'a\\w*z|a'\n    find_func: unb_find\n    streaming: {max_input_buffer: 64KiB}\n" +
 				"  - regexp: '^(aa|a)*b'\n    groups_func: bt_groups\n",
 			"drive.mjs": `import { readFileSync } from 'node:fs';
 import * as rx from './stubs.js';
@@ -1420,6 +1469,7 @@ console.log(got.join(' '));
 				{"oom", "push answers out of memory every time malloc fails", alloc},
 				{"moved", "a match moved to the start of a caller's buffer", !alloc},
 				{"far", "a match_func stream's end past 2 GiB", true},
+				{"badbatch", "a bad batch size", true},
 			} {
 				if !c.on {
 					continue
@@ -1515,6 +1565,9 @@ func componentStubLegs(t *testing.T, bin string, p3 bool, compare func(*testing.
 			t.Fatalf("wasmtime: %v\n%s", err, out)
 		}
 		compare(t, parseLines(t, out))
+		if out, err := runWasmtime(t, dir, "composed.wasm", "batch"); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a bad batch size: %v %q, want 1", err, out)
+		}
 		if p3 {
 			// A one-shot push of more than abi.StreamPieceBytes: the stub's
 			// piece loop, and its position check for the whole chunk (the
@@ -1557,7 +1610,7 @@ func componentStubLegs(t *testing.T, bin string, p3 bool, compare func(*testing.
 			t.Fatalf("generate wrote no consumer world: %v", err)
 		}
 		end := strings.LastIndex(string(cw), "}")
-		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n" +
+		world := string(cw[:end]) + "    export line: func(k: s32) -> u32;\n    export far: func() -> u32;\n    export badbatch: func() -> u32;\n" +
 			"    export big: func() -> u32;\n    export bigover: func() -> u32;\n" + string(cw[end:])
 		if err := os.WriteFile(filepath.Join(dir, "wit", "consumer.wit"), []byte(world), 0o644); err != nil {
 			t.Fatal(err)
@@ -1575,6 +1628,9 @@ func componentStubLegs(t *testing.T, bin string, p3 bool, compare func(*testing.
 		// stub's pushes write the input themselves and never wait.
 		if out, err := runWasmtime(t, dir, "--invoke", "far()", "composed.wasm"); err != nil || strings.TrimSpace(string(out)) != "1" {
 			t.Errorf("a match_func stream's end past 2 GiB: %v %q, want 1", err, out)
+		}
+		if out, err := runWasmtime(t, dir, "--invoke", "badbatch()", "composed.wasm"); err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Errorf("a bad batch size: %v %q, want 1", err, out)
 		}
 		if p3 {
 			// A one-shot push of more than abi.StreamPieceBytes: the stub's
@@ -1740,6 +1796,11 @@ func TestStreamStubSources(t *testing.T) {
 			names := []string{"abc_match", "pre_match", "unb_find", "mail_find", "sx_find", "sx_any", "sx_all", "sx_many", "sx_mall", "so_find", "plain_pat", "plain_find"}
 			if k.st == "wit" {
 				names = []string{"abc-match", "pre-match", "prefix-push", "unb-find", "mail-find", "sx-find", "sx-any", "sx-all", "sx-many", "sx-mall", "so-find", "plain-pat", "plain-find"}
+			}
+			// The batch opener's error (JS and TS take any size: they clamp it).
+			if w := map[string]string{"rust": "BadBatchSize", "c": "RX_ERR_BAD_BATCH_SIZE", "go": "ErrBadBatchSize",
+				"as": "mail_find_batch(", "wit": "bad-batch-size"}[k.st]; w != "" {
+				names = append(names, w)
 			}
 			// The overlapping set's own error, named in every language.
 			names = append(names, map[string]string{"rust": "PendingStartsCap", "c": "RX_ERR_PENDING_STARTS_CAP",
@@ -2031,7 +2092,7 @@ func pre(x []byte, c int) uint32 {
 // grp drives the groups stream: each group's start and end, none twice for a
 // group that took no part.
 func grp(x []byte, c int) uint32 {
-	s, err := grp_groups()
+	s, err := grp_groups_batch(3)
 	if err != nil {
 		return mix(basis, errv)
 	}
@@ -2082,19 +2143,38 @@ func grp(x []byte, c int) uint32 {
 func span(m StreamSpan) (uint32, uint, uint) { return 0, m.Start, m.End }
 func setm(m SetMatch) (uint32, uint, uint)   { return uint32(m.PatternID), m.Start, m.End }
 
+// A batch size of none, or of more results than 2 GiB of them, is refused.
+func badBatch() bool {
+	for _, n := range []uint{0, 1 << 28} {
+		if _, err := mail_find_batch(n); err != ErrBadBatchSize {
+			return false
+		}
+		if _, err := grp_groups_batch(n); err != ErrBadBatchSize {
+			return false
+		}
+		if _, err := sx_find_batch(n); err != ErrBadBatchSize {
+			return false
+		}
+	}
+	return true
+}
+
 func main() {
+	if !badBatch() {
+		panic("a bad batch size taken")
+	}
 	fs := []func([]byte, int) uint32{
 		func(x []byte, c int) uint32 { s, err := unb_find(); return driveFind[StreamSpan](s, err, x, c, span, false) },
-		func(x []byte, c int) uint32 { s, err := mail_find(); return driveFind[StreamSpan](s, err, x, c, span, false) },
+		func(x []byte, c int) uint32 { s, err := mail_find_batch(4); return driveFind[StreamSpan](s, err, x, c, span, false) },
 		abc,
-		func(x []byte, c int) uint32 { s, err := sx_find(); return driveFind[SetMatch](s, err, x, c, setm, true) },
+		func(x []byte, c int) uint32 { s, err := sx_find_batch(2); return driveFind[SetMatch](s, err, x, c, setm, true) },
 		func(x []byte, c int) uint32 { s, err := sx_any(); return driveIDs(s, err, x, c, true) },
 		func(x []byte, c int) uint32 { s, err := sx_all(); return driveIDs(s, err, x, c, false) },
 		func(x []byte, c int) uint32 { s, err := sx_many(); return driveIDs(s, err, x, c, true) },
 		func(x []byte, c int) uint32 { s, err := sx_mall(); return driveIDs(s, err, x, c, false) },
 		pre,
 		grp,
-		func(x []byte, c int) uint32 { s, err := so_find(); return driveFind[SetMatch](s, err, x, c, setm, true) },
+		func(x []byte, c int) uint32 { s, err := so_find_batch(2); return driveFind[SetMatch](s, err, x, c, setm, true) },
 	}
 	for _, f := range fs {
 		for _, in := range inputs {
@@ -2188,15 +2268,15 @@ function pre(x, c) {
 }
 const fs = [
     (x, c) => driveFind(rx.unb_find, x, c, false),
-    (x, c) => driveFind(rx.mail_find, x, c, false),
+    (x, c) => driveFind(() => rx.mail_find(4), x, c, false),
     abc,
-    (x, c) => driveFind(rx.sx_find, x, c, true),
+    (x, c) => driveFind(() => rx.sx_find(2), x, c, true),
     (x, c) => driveIDs(rx.sx_any, x, c, true),
     (x, c) => driveIDs(rx.sx_all, x, c, false),
     (x, c) => driveIDs(rx.sx_many, x, c, true),
     (x, c) => driveIDs(rx.sx_mall, x, c, false),
     pre,
-    (x, c) => driveFind(rx.grp_groups, x, c, false),
+    (x, c) => driveFind(() => rx.grp_groups(3), x, c, false),
     (x, c) => driveFind(rx.so_find, x, c, true),
 ];
 const out = [];
@@ -2207,7 +2287,7 @@ console.log(out.join('\n'));
 
 // streamStubASDriver: line(k) answers operation k through the AS stub.
 func streamStubASDriver() string {
-	return `import { unb_find, mail_find, abc_match, pre_match, sx_find, sx_any, sx_all, sx_many, sx_mall, grp_groups, so_find,
+	return `import { unb_find, mail_find_batch, abc_match, pre_match, sx_find_batch, sx_any, sx_all, sx_many, sx_mall, grp_groups_batch, so_find_batch,
   STEP_MATCH, STEP_DONE, STEP_NEED_INPUT, PUSH_COMPLETE, GROUP_UNSET, GRP_GROUPS_GROUPS } from "./stubs";
 
 const BASIS: u32 = 2166136261;
@@ -2239,7 +2319,7 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
 		for _, f := range []string{"unb_find", "mail_find", "sx_find", "so_find"} {
 			set := f == "sx_find" || f == "so_find"
 			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
-  const s = %[1]s();
+  %[4]sconst s = %[1]s%[5]s;
   if (s == null) return mix(BASIS, ERRV);
   let h = BASIS, sum: u32 = 0, cnt: u32 = 0, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
   while (true) {
@@ -2270,7 +2350,7 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
   return %[2]v ? mix(sum, cnt) : mix(h, cnt);
 }
 
-`, f, set, map[bool]string{true: "s.id", false: "0"}[set])
+`, f, set, map[bool]string{true: "s.id", false: "0"}[set], map[bool]string{true: "// A batch size of none, or of more than 2 GiB of results, is refused.\n  if (" + f + "_batch(0) != null || " + f + "_batch(1 << 28) != null) return ERRV;\n  "}[f != "unb_find"], map[bool]string{true: "_batch(3)", false: "()"}[f != "unb_find"])
 		}
 		for _, x := range [][2]string{{"abc_match", "true"}, {"sx_any", "true"}, {"sx_all", "false"}, {"sx_many", "true"}, {"sx_mall", "false"}} {
 			fmt.Fprintf(&b, `function drive_%[1]s(x: ArrayBuffer, c: i32): u32 {
@@ -2298,7 +2378,7 @@ function slice(x: ArrayBuffer, a: i32, b: i32): ArrayBuffer { return x.slice(a, 
 `, x[0], x[1], map[bool]string{true: "s.end", false: "<u32>s.id"}[x[0] == "abc_match"])
 		}
 		b.WriteString(`function drive_grp_groups(x: ArrayBuffer, c: i32): u32 {
-  const s = grp_groups();
+  const s = grp_groups_batch(3);
   if (s == null) return mix(BASIS, ERRV);
   let h = BASIS, cnt: u32 = 0, base: u32 = 0, pushed: u32 = 0, sent: i32 = 0, fin = false, bad = false;
   while (true) {
@@ -2413,7 +2493,7 @@ max_memory: 4MiB
 patterns:
   - regexp: 'a\w*z|a'
     find_func: unb_find
-    streaming: {unbounded_buffer: 64MiB}
+    streaming: {max_input_buffer: 64MiB}
 `
 
 var streamMemX1 = strings.Repeat("a", 20000) + "z b"
@@ -3227,8 +3307,10 @@ func TestStreamStubMemory(t *testing.T) {
 func TestTSStreamStubsCompileAlone(t *testing.T) {
 	on := config.StreamingConfig{On: true}
 	set := []config.SetConfig{{Name: "s", ScanAny: "sa", Patterns: config.PatternSelector{All: true}, Streaming: on}}
+	capped := config.StreamingConfig{On: true, MaxInputBuffer: config.MemorySizeOf(1024)}
 	for _, cfg := range []config.BuildConfig{
-		{Patterns: []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: on}}},
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: capped}}},
+		{Patterns: []config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: capped, Batch: true}}},
 		{Patterns: []config.PatternEntry{{Regexp: `a+`, MatchFunc: "m", Streaming: on}}},
 		{Patterns: []config.PatternEntry{{Regexp: `a+`, Name: "a"}}, Sets: set},
 		{Patterns: []config.PatternEntry{{Regexp: `a+`, Name: "a", MatchFunc: "m", Streaming: on}}, Sets: set},

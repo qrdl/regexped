@@ -16,4 +16,4 @@ sets:
     match_any: ma
     match_all: ml
     patterns: all
-    streaming: {unbounded_buffer: 64MiB}
+    streaming: {max_input_buffer: 64MiB}

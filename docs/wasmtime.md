@@ -207,13 +207,13 @@ Per-language wasmtime examples live under [`examples/wasmtime/`](../examples/was
 | Rust | [`rust/secrets/`](../examples/wasmtime/rust/secrets/) 🧩 | DFA find | Three-pattern credential scan (GitHub PAT, JWT, AWS) as a **component**: a wasip2 guest composed with `wac` |
 | Rust | [`rust/secret-scanner/`](../examples/wasmtime/rust/secret-scanner/) 🧩 | Set `find` | Multi-pattern secret detection from a native host, loading the set as a module (the WASM export called directly, gate array and all) and as a component |
 | Rust | [`rust/stream-errors/`](../examples/wasmtime/rust/stream-errors/) 🧩 | Stream find | Error lines of a log read from stdin as a **stream**, one synchronous loop; a WASIp3 component (`wasi: 0.3.0`) |
-| Go | [`go/csv/`](../examples/wasmtime/go/csv/) | TDFA named groups | CSV parse + email validation |
+| Go | [`go/csv/`](../examples/wasmtime/go/csv/) | Named groups | CSV parse + email validation |
 | Go | [`go/sql-injection/`](../examples/wasmtime/go/sql-injection/) | Backtracking | SQL injection capture groups |
 | Go | [`go/secret-scanner/`](../examples/wasmtime/go/secret-scanner/) | Set `find` | Set composition from Go (wasip1), via the generated `iter.Seq` |
-| Go | [`go/csv-stream/`](../examples/wasmtime/go/csv-stream/) | Stream find + TDFA groups | CSV rows found in a **stream** by a writer goroutine, each row parsed by a whole-input groups search |
+| Go | [`go/csv-stream/`](../examples/wasmtime/go/csv-stream/) | Stream find + groups | CSV rows found in a **stream** by a writer goroutine, each row parsed by a whole-input groups search |
 | Go | [`go/secrets-gate/`](../examples/wasmtime/go/secrets-gate/) | Set `scan_any` stream | A set's `scan_any` as a **stream**: reader and scanner goroutines, the reader cancelled at the first secret |
-| C | [`c/url-parts/`](../examples/wasmtime/c/url-parts/) 🧩 | TDFA named groups | Parse URLs into `scheme`/`host`/`port`/…, as a module and as a component by two routes |
-| AssemblyScript | [`as/find-email/`](../examples/wasmtime/as/find-email/) | TDFA | Email extraction with `user`/`domain` groups |
+| C | [`c/url-parts/`](../examples/wasmtime/c/url-parts/) 🧩 | Named groups | Parse URLs into `scheme`/`host`/`port`/…, as a module and as a component by two routes |
+| AssemblyScript | [`as/find-email/`](../examples/wasmtime/as/find-email/) | Named groups | Email extraction with `user`/`domain` groups |
 | AssemblyScript | [`as/inject-scanner/`](../examples/wasmtime/as/inject-scanner/) | Set | Injection pattern scanner |
 
 Streams are described in [streaming.md](streaming.md).
@@ -241,4 +241,4 @@ componentize-go and served by `wasmtime serve` — see
 - [CLI reference](cli.md) — `compile`, `generate`, `merge` flags
 - [WASM internals](wasm.md) — exported functions, memory layout, table formats
 - [Pattern sets](sets.md) — multi-pattern composition pipeline
-- [Engines](engines.md) — DFA, TDFA, Backtracking selection rules
+- [Engines](engines.md) — DFA, one-read captures, TDFA, Backtracking selection rules

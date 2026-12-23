@@ -1,0 +1,4 @@
+# Unicode mode: groups_func by the find and one forward pass over its match.
+patterns:
+  - regexp: '(\pL+)@(\pL+)\.com'
+    groups_func: uni_pass

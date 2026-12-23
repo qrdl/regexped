@@ -214,3 +214,30 @@ func memberWalkStates(t *dfaTable) []dominantWalkState {
 	}
 	return out
 }
+
+// recordingMemberStates keeps the states of ms a walk that RECORDS match ends
+// may cross in one stride. The stride moves the end of every pattern accepting
+// unconditionally in the state; a pattern that accepts there only before one of
+// the loop's own bytes — `a\n*(?m:$)` beside `a\n*`, before each '\n' of a run,
+// or `az*\B` beside `az*` — has ends inside the run nothing would record.
+func recordingMemberStates(t *dfaTable, ms []dominantWalkState) []dominantWalkState {
+	var out []dominantWalkState
+	for _, m := range ms {
+		s := m.WASMState - 1
+		var before uint64
+		for _, c := range m.Members {
+			if c == '\n' {
+				before |= t.midAcceptNLStates[s]
+			}
+			if isWordCharByte(c) {
+				before |= t.midAcceptWStates[s]
+			} else {
+				before |= t.midAcceptNWStates[s]
+			}
+		}
+		if before&^t.midAcceptStates[s] == 0 {
+			out = append(out, m)
+		}
+	}
+	return out
+}

@@ -18,8 +18,6 @@ func streamOn(settings ...string) config.StreamingConfig {
 	st := config.StreamingConfig{On: true}
 	for i := 0; i+1 < len(settings); i += 2 {
 		switch settings[i] {
-		case "unbounded_buffer":
-			st.UnboundedBuffer, _ = config.ParseMemorySize(settings[i+1])
 		case "max_input_buffer":
 			st.MaxInputBuffer, _ = config.ParseMemorySize(settings[i+1])
 		case "max_states":
@@ -47,7 +45,7 @@ func TestStreamCompileErrors(t *testing.T) {
 		{"match_func over max_states", config.PatternEntry{Regexp: `AKIA[0-9A-Z]{16}`, MatchFunc: "m", Streaming: streamOn("max_states", "3")},
 			[]string{"its streaming match_func automaton is over max_states (3 states)"}},
 		{"unbounded read-past", config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", Streaming: streamOn()},
-			[]string{"unbounded number of bytes past a match's end", "streaming: {unbounded_buffer: 64KB}", "this entry", "turn streaming off"}},
+			[]string{"unbounded number of bytes past a match's end", "streaming: {max_input_buffer: 64KB}", "this entry", "turn streaming off"}},
 		{"mode contradiction", config.PatternEntry{Regexp: `a`, FindFunc: "f", ByteMode: true, Unicode: &tru, Streaming: streamOn()},
 			[]string{"contradict"}},
 		{"syntax", config.PatternEntry{Regexp: `a(`, FindFunc: "f", Streaming: streamOn()}, []string{"missing closing )"}},
@@ -91,32 +89,21 @@ func TestStreamCompileErrors(t *testing.T) {
 		Streaming: streamOn("max_states", "65536")}}, 0, true); err != nil {
 		t.Errorf("max_states 65,536: %v", err)
 	}
-	// A groups automaton over max_states: why, and every way out. Its find
-	// automaton has 14 states.
+	// A groups automaton over max_states: the find goes first, and needs a
+	// limit on what it keeps.
 	five := config.PatternEntry{Regexp: `(?:(a)|(b)|(c)|(d)|(e))*z`, GroupsFunc: "g", Streaming: streamOn()}
-	_, _, err := Compile([]config.PatternEntry{five}, 0, true)
-	for _, w := range []string{"its streaming groups automaton is over max_states (4096 states)", "multiply its states",
-		"streaming: {max_states: N} (at most 65536)", "use fewer capture groups", "turn streaming off",
-		"run a whole-input groups_func (on an entry without streaming:)"} {
-		if err == nil || !strings.Contains(err.Error(), w) {
-			t.Errorf("groups over max_states: %v lacks %q", err, w)
-		}
+	if _, _, err := Compile([]config.PatternEntry{five}, 0, true); err == nil || !strings.Contains(err.Error(), "this STREAMING groups keeps a match's bytes") {
+		t.Errorf("groups over max_states, no max_input_buffer: %v", err)
 	}
-	five.GroupsFunc, five.FindFunc = "", "f"
+	five.Streaming = streamOn("max_input_buffer", "64KB")
 	if _, _, err := Compile([]config.PatternEntry{five}, 0, true); err != nil {
-		t.Errorf("its find stream: %v", err)
+		t.Errorf("groups over max_states: %v", err)
 	}
 	// At the hard cap the limit cannot be raised, and the error does not say
 	// to — it named max_states as the way out, which the load then refused.
-	for _, err := range []error{streamLimitError("p", "its streaming find automaton", config.MaxStreamStates),
-		streamGroupsLimitError("p", config.MaxStreamStates)} {
-		if msg := err.Error(); !strings.Contains(msg, "over 65536 states, the most max_states can be") ||
-			strings.Contains(msg, "aise it") || !strings.Contains(msg, "turn streaming off") {
-			t.Errorf("at the cap: %v", err)
-		}
-	}
-	if err := streamGroupsLimitError("p", config.MaxStreamStates); !strings.Contains(err.Error(), "use fewer capture groups") {
-		t.Errorf("groups at the cap: %v", err)
+	if msg := streamLimitError("p", "its streaming find automaton", config.MaxStreamStates).Error(); !strings.Contains(msg, "over 65536 states, the most max_states can be") ||
+		strings.Contains(msg, "aise it") || !strings.Contains(msg, "turn streaming off") {
+		t.Errorf("at the cap: %v", msg)
 	}
 	// The read-past errors name a groups stream's search as such.
 	for _, c := range []struct {
@@ -124,44 +111,12 @@ func TestStreamCompileErrors(t *testing.T) {
 		want string
 	}{
 		{config.PatternEntry{Regexp: `(\w+)=(\w+)(?:,(\w+)=(\w+))*`, GroupsFunc: "g", Streaming: streamOn()},
-			"a STREAMING groups search of it can read an unbounded number of bytes"},
+			"a match of it can have any length, and this STREAMING groups"},
 		{config.PatternEntry{Regexp: `(a)b{0,8}`, GroupsFunc: "g", Streaming: streamOn("max_input_buffer", "4")},
 			"below the 5 bytes a STREAMING groups search of it needs"},
 	} {
 		if _, _, err := Compile([]config.PatternEntry{c.re}, 0, true); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.re.Regexp, err, c.want)
-		}
-	}
-	// A find stream's memory over 2 GiB - 1: results_per_call at the most
-	// the load admits, plus the state block. In a component the results
-	// area's offset wrapped, and next wrote over the resource.
-	maxRes := func(n int) config.StreamingConfig {
-		st := streamOn()
-		st.ResultsPerCall = config.Count(n)
-		return st
-	}
-	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a+`, MatchFunc: "m", FindFunc: "f",
-		Streaming: maxRes(config.MaxStreamLayoutBytes / 8)}}, 0, true); err == nil ||
-		!strings.Contains(err.Error(), "find_func: the stream's memory") ||
-		!strings.Contains(err.Error(), "results_per_call: 268435455 × 8 bytes") || !strings.Contains(err.Error(), "lower results_per_call") {
-		t.Errorf("pattern results area: %v", err)
-	}
-	setCfg := config.BuildConfig{Sets: []config.SetConfig{{Name: "s", Find: "f", MatchAny: "m", Regexps: []string{`a+`},
-		Streaming: maxRes(config.MaxStreamLayoutBytes / 12)}}}
-	if _, _, err := CompileFile(setCfg, ""); err == nil || !strings.Contains(err.Error(), `set "s": find: the stream's memory`) ||
-		!strings.Contains(err.Error(), "results_per_call: 178956970 × 12 bytes") {
-		t.Errorf("set results area: %v", err)
-	}
-	// A large results area that fits is built.
-	if _, _, err := Compile([]config.PatternEntry{{Regexp: `a+`, FindFunc: "f", Streaming: maxRes(1 << 20)}}, 0, true); err != nil {
-		t.Errorf("results_per_call 1 Mi: %v", err)
-	}
-	// The check counts a wasi 0.3.0 representation whole: its reading end
-	// and closed flag after the 0.2 fields.
-	for _, sz := range []StreamSize{{StateBytes: 13, OutBytes: 8 * 3, ResultsPerCall: 3}, {StateBytes: 1 << 20, OutBytes: 12 * 1001, ResultsPerCall: 1001, IDSpace: 70}} {
-		e := streamExport{size: sz, in: &streamIn{}}
-		if got, max := int64(e.allocBytes()), streamLayoutBytes(sz); got > max {
-			t.Errorf("%+v: a 0.3.0 representation takes %d bytes, the check counts %d", sz, got, max)
 		}
 	}
 	// An automaton needing more registers than a table entry's 12 bits hold.
@@ -195,14 +150,14 @@ func TestStreamCompileErrors(t *testing.T) {
 		t.Errorf("member lists: %v", err)
 	}
 	// The opt-in builds it, notes and all; match_func alongside.
-	sp, err := buildStreamPattern(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", MatchFunc: "m", Streaming: streamOn("unbounded_buffer", "64KB")})
+	sp, err := buildStreamPattern(config.PatternEntry{Regexp: `a\w*z|a`, FindFunc: "f", MatchFunc: "m", Streaming: streamOn("max_input_buffer", "64KB")})
 	if err != nil || sp.readPast != streamReadPastUnbounded || sp.match == nil || len(sp.find.rows) == 0 {
 		t.Fatalf("opted in: %+v %v", sp, err)
 	}
 	// A notes record over 255 bytes.
 	d := sp.find
 	d.rows = make([]int32, 8*maxNotesBytesPerPos+1)
-	if _, err := checkReadPast(d, `pattern "p"`, "", streamOn("unbounded_buffer", "64KB")); err == nil ||
+	if _, err := checkReadPast(d, `pattern "p"`, "", streamOn("max_input_buffer", "64KB")); err == nil ||
 		!strings.Contains(err.Error(), "256 bytes of notes per kept byte") || !strings.Contains(err.Error(), "simplify the pattern") {
 		t.Errorf("notes record: %v", err)
 	}
@@ -237,7 +192,7 @@ func TestStreamSetErrors(t *testing.T) {
 		}
 	}
 	// Every capability, every member, under a limit that splits the products.
-	cfg, sc := mk(config.SetConfig{Find: "f", ScanAny: "a", MatchAll: "m", Streaming: streamOn("unbounded_buffer", "1KB", "max_states", "40")})
+	cfg, sc := mk(config.SetConfig{Find: "f", ScanAny: "a", MatchAll: "m", Streaming: streamOn("max_input_buffer", "1KB", "max_states", "40")})
 	ss, err := buildStreamSet(cfg, sc)
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +260,7 @@ func TestStreamProductLimits(t *testing.T) {
 // runs side by side.
 func TestStreamSetProductOps(t *testing.T) {
 	yml := "import_module: t\npatterns: []\nsets:\n  - name: s\n    find: sf\n    unicode: false\n" +
-		"    streaming: {unbounded_buffer: 64KiB}\n    regexps:\n"
+		"    streaming: {max_input_buffer: 64KiB}\n    regexps:\n"
 	for _, p := range []string{`\w+@\w|\w`, `\d[^\n]\w`, `[^@][^\n]\d.`, `0x[0-9a-f]{1,4}h|0`,
 		`-?\d{1,3}(?:\.\d{1,3})?`, `(?:\w\W){1,2}\d|\w`, `[^;]=\w{1,3};|[^;]`, `[^x]\w\d`,
 		`[^\n]\s\d\d`, `[a-f]{2,4}x|[a-f]`, `[A-Z][a-z]\d|[A-Z]`} {

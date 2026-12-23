@@ -1,6 +1,9 @@
 package compile
 
-import "regexp/syntax"
+import (
+	"regexp/syntax"
+	"slices"
+)
 
 // The IDLE SKIP of a streaming find (the prototype's self-loop skip, A3/D19):
 // while no attempt is alive the walk is in an IDLE state — a start state of
@@ -92,6 +95,9 @@ func (f *streamFindEmit) planIdleSkip() {
 	for s := range f.perm {
 		f.perm[s] = int32(s) //nolint:gosec // under 2^16
 	}
+	if f.noIdle {
+		return
+	}
 	var idle []int32
 	seen := map[int32]bool{}
 	for k := 0; k < 4; k++ {
@@ -129,11 +135,14 @@ func (f *streamFindEmit) planIdleSkip() {
 		// pattern's find only, not a set member's.
 		f.prefix, f.fold, f.lead = l.lit, l.folded(), l.lead
 	}
-	all := false // an exit byte that acts by itself: no pair
+	all := false                    // an exit byte that acts by itself: no pair
+	follow := map[byte]*[256]bool{} // an exit byte's own second bytes
 	for c1 := 0; c1 < 256 && !all; c1++ {
 		if !exit[c1] {
 			continue
 		}
+		own := new([256]bool)
+		follow[byte(c1)] = own
 		for _, s := range idle {
 			s1, ai := next(s, c1)
 			a := d.actions[ai]
@@ -142,8 +151,11 @@ func (f *streamFindEmit) planIdleSkip() {
 				break
 			}
 			for c2 := 0; c2 < 256; c2++ {
-				if to, a2 := next(s1, c2); to != idleOf(c2) || a2 != 0 {
-					second[c2] = true
+				// What c1 started is over where c2 leads as from idleness: a c2
+				// that starts an attempt of its own is probed in its own lane.
+				to, a2 := next(s1, c2)
+				if to0, a0 := next(idleOf(c1), c2); to != to0 || a2 != a0 {
+					second[c2], own[c2] = true, true
 				}
 			}
 		}
@@ -162,13 +174,20 @@ func (f *streamFindEmit) planIdleSkip() {
 	if nSecond <= maxSkipExitBytes {
 		f.pair = true
 		f.second = setBytes(&second)
+		if !lazyPair(f.exit) {
+			f.fused = fusedPair(f.exit, f.second, follow)
+		}
 	}
 	// A probe that stops at nearly every byte costs more than the walk it
 	// replaces: the skip is emitted only where its set — or the pair's
 	// second set — is sparse in text, by the rarity model the find's
 	// Shufti gate uses (url-find's letters: the drive +2,369% → +3,525%
 	// over the whole-input find with the skip, at 64 KB chunks).
-	f.skip = f.prefix != nil || shuftiBeatsScalar(f.exit) || f.pair && shuftiBeatsScalar(f.second)
+	// prefer-no-match says text rarely holds what starts a match — not that it
+	// holds few characters above ASCII, whose bytes are most of an exit set
+	// over letters in Unicode mode.
+	f.noMatch = f.noMatch && !(d.unicode && len(f.exit) > 0 && f.exit[len(f.exit)-1] >= 0x80)
+	f.skip = f.prefix != nil || f.noMatch || shuftiBeatsScalar(f.exit) || f.pair && shuftiBeatsScalar(f.second)
 	// Idle states first: the walk tests `state < nIdle`.
 	k := int32(len(idle)) //nolint:gosec // ≤ 4
 	isIdle := map[int32]int32{}
@@ -199,6 +218,7 @@ func setBytes(in *[256]bool) []byte {
 // mask, and the two v128 chunks.
 type skipLocals struct {
 	from, mask uint32
+	zero       uint32 // never written: a base of 0 (utf8Run); only with such a loop
 	v0, v1     byte
 	// The prefix scan's length and position, relative to I (prefix only).
 	ln, as uint32
@@ -337,6 +357,9 @@ func (x *sfNext) prefixSkip(sk skipLocals) {
 // idleAfterSkip: moved, the idle state of the byte before.
 func (x *sfNext) idleAfterSkip(sk skipLocals) {
 	f, w := x.f, x.w
+	if f.nIdle == 1 && f.idleNextOff == 0 {
+		return // one idle state
+	}
 	w.get(x.kP)
 	w.get(sk.from)
 	w.op(0x47) // ne
@@ -385,8 +408,12 @@ func (x *sfNext) idleSkip(sk skipLocals) {
 	x.openIdle()
 	{
 		x.probeRun(sk, need, f.exit, func() {
+			if f.fused != nil {
+				w.b = f.fused.emit(w.b, x.kP, byte(sk.v0), byte(sk.v1)) //nolint:gosec // < 128
+				return
+			}
 			w.b = emitShuftiMask(w.b, f.exit, sk.v0, false)
-			if f.pair && lazyPair(f.exit) {
+			if f.pair && f.lazyIdle() {
 				emitLazyPair(w, x.kP, sk, f.second)
 			} else if f.pair {
 				w.get(x.kP)
@@ -413,13 +440,13 @@ func (x *sfNext) probeRun(sk skipLocals, need int32, exit []byte, mask func()) {
 	w.set(sk.from)
 	found := w.block()
 	tail := w.block()
-	l := w.loop()
 	w.get(x.kP)
 	w.i32(need)
 	w.op(0x6A)
 	w.get(x.kPE)
 	w.op(0x4B) // gt_u: fewer than a probe left
 	w.brIf(tail)
+	l := w.loop()
 	w.get(x.kP)
 	w.op(0xFD, 0x00, 0x00, 0x00) // v128.load
 	w.op(0x21, sk.v0)
@@ -435,17 +462,20 @@ func (x *sfNext) probeRun(sk skipLocals, need int32, exit []byte, mask func()) {
 	w.get(x.kP)
 	w.i32(16)
 	w.op(0x6A)
-	w.set(x.kP)
-	w.br(l)
+	w.tee(x.kP)
+	w.i32(need)
+	w.op(0x6A)
+	w.get(x.kPE)
+	w.op(0x4D) // le_u: another probe's bytes left
+	w.brIf(l)
 	w.end() // loop
 	w.end() // tail
 	// Fewer than a probe left: one masked probe over the 16 bytes ending
-	// at the chunk's end (the exit set alone), when I holds them.
+	// at the chunk's end (the exit set alone); what lies before the chunk is
+	// read and not looked at.
 	w.get(x.kPE)
-	w.get(x.kI)
-	w.op(0x6B)
 	w.i32(16)
-	w.op(0x4F) // ge_u: I holds 16 bytes
+	w.op(0x4F) // ge_u: there are 16 bytes to load
 	w.get(x.kP)
 	w.get(x.kPE)
 	w.op(0x49) // lt_u
@@ -497,6 +527,75 @@ func hasTopByte(set []byte) bool {
 	return false
 }
 
+// pairTables probe two neighbouring bytes at once: a lane's bit k is set when
+// its byte is one of group k's exit bytes and the next byte one of the bytes
+// that keep what THOSE start — `us`, `st`, `to` and `ER`, where the two sets
+// apart also stop at every `te` and `so`. Nibble tables, so a group stands for
+// the product of its nibbles: a stop too many costs a step of the walk.
+type pairTables struct{ lo0, hi0, lo1, hi1 [16]byte }
+
+// fusedPair is the pair tables of exit's bytes by their own second bytes
+// (follow), or nil: over 8 different sets of them, or not worth it — the two
+// sets probed apart stop hardly more often (by byteFreq).
+func fusedPair(exit, second []byte, follow map[byte]*[256]bool) *pairTables {
+	freq := func(set []byte) (n int) {
+		for _, b := range set {
+			n += int(byteFreq[b]) + 1
+		}
+		return n
+	}
+	var groups []*[256]bool
+	t := &pairTables{}
+	own := 0
+	for _, c := range exit {
+		k := slices.IndexFunc(groups, func(g *[256]bool) bool { return *g == *follow[c] })
+		if k < 0 {
+			k = len(groups)
+			groups = append(groups, follow[c])
+		}
+		if k == 8 {
+			return nil
+		}
+		t.lo0[c&15] |= 1 << k
+		t.hi0[c>>4] |= 1 << k
+		next := setBytes(follow[c])
+		for _, d := range next {
+			t.lo1[d&15] |= 1 << k
+			t.hi1[d>>4] |= 1 << k
+		}
+		own += freq([]byte{c}) * freq(next)
+	}
+	if 10*own > 7*freq(exit)*freq(second) {
+		return nil
+	}
+	return t
+}
+
+// emit pushes the mask of the 16 positions from local p where a pair begins;
+// v0 holds the bytes there, v1 is a scratch.
+func (t *pairTables) emit(b []byte, p uint32, v0, v1 byte) []byte {
+	con := func(c [16]byte) { b = append(append(b, 0xFD, 0x0C), c[:]...) } // v128.const
+	var low [16]byte
+	for i := range low {
+		low[i] = 0x0F
+	}
+	probe := func(v byte, lo, hi [16]byte) {
+		con(lo)
+		b = append(b, 0x20, v)
+		con(low)
+		b = append(b, 0xFD, 0x4E, 0xFD, 0x0E) // v128.and; i8x16.swizzle
+		con(hi)
+		b = append(b, 0x20, v, 0x41, 0x04, 0xFD, 0x6D, 0xFD, 0x0E) // i32.const 4; i8x16.shr_u; swizzle
+		b = append(b, 0xFD, 0x4E)
+	}
+	probe(v0, t.lo0, t.hi0)
+	b = append(lget(b, p), 0xFD, 0x00, 0x00, 0x01, 0x21, v1) // v128.load offset 1
+	probe(v1, t.lo1, t.hi1)
+	b = append(b, 0xFD, 0x4E)
+	con([16]byte{})
+	return append(b, 0xFD, 0x24, 0xFD, 0x64) // i8x16.ne; i8x16.bitmask
+}
+
 // lazyPairMaxFreq: an idle skip's pair probe is lazy while the exit set's
 // bytes are together under this share of text, per mille (byteFreq).
 const lazyPairMaxFreq = 100
@@ -517,6 +616,10 @@ func lazyPair(exit []byte) bool {
 	}
 	return sum < lazyPairMaxFreq
 }
+
+// lazyIdle: the idle skip probes the pair's second byte on an exit hit alone
+// — where the exit bytes are rare in text, or said to be (prefer-no-match).
+func (f *streamFindEmit) lazyIdle() bool { return f.noMatch || lazyPair(f.exit) }
 
 // emitLazyPair follows the exit probe's mask on the stack: when it has a
 // hit, ANDs it with the pair probe one byte on (the second set); the mask

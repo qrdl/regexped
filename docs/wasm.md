@@ -109,7 +109,7 @@ WebAssembly memory never shrinks. Every Backtracking call needs it — `groups`,
 `match`, `find` and a set's Backtracking members alike: each one takes at least
 its frame stack's starting size, so such a host's memory grows on every call
 until it reaches 4 GiB or `max_memory`. Measured with perftest's html-tags pattern
-(`groups_func`) looping over the tags of a 10 KB HTML page, one call per tag:
+(a `groups_func` on Backtracking) looping over the tags of a 10 KB HTML page, one call per tag:
 
 | documents processed | memory, global at 0 | memory, global set |
 |---|---|---|
@@ -290,8 +290,7 @@ offsets in it, never an address, so the block may move between calls; and the
 module allocates nothing for a stream. Its address is not checked: a block
 handed over must be the one `open` initialised. Sizes come from the compile
 (`compile.StreamSize`, which the stub generators read): the state block, the
-answer area, a find stream's results per call, its smallest input buffer
-(K + 4) and its largest notes buffer.
+answer area, a find stream's smallest input buffer and its notes buffer.
 
 **One-shot** — `match_func`, and a set's `scan_any`, `scan_all`, `match_any`,
 `match_all` — scans each chunk where it is:
@@ -321,16 +320,17 @@ owns, and tells the module what it did to it:
 
 The caller's push is four steps: ask `_discardable`; when the chunk does not
 fit at I's end, drop those bytes and move the rest to the front; grow I when it
-still does not fit, under `max_input_buffer`; copy, then call `_push`. On WANT
+still does not fit, up to the stream's limit; copy, then call `_push`. On WANT
 NOTES it allocates (or grows, keeping the old records at their offsets) a notes
 buffer N of the size asked, any contents — the module clears what it uses — and
 calls `_next` again with it; N is never freed while the stream lives. Errors:
 −12 stream finished, −13 below floor, −14 position overflow, −15
-unbounded-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
+input-buffer cap (fatal), −16 rebase not now, −17 attempt too old (fatal),
 −18 pending-starts cap (fatal; an overlapping set's `find` only, whose notes
 hold its pending match starts, 16 bytes each);
-a find stream answers −2 from no call of its own — out of memory is the
-caller's, when it cannot grow I or N. A `groups_func` stream's positions stop at
+out of memory is mostly the caller's, when it cannot grow I or N; `_next` itself
+answers −2 only where the find or the groups of a match run Backtracking and it
+cannot have its working memory (fatal). A `groups_func` stream's positions stop at
 2³² − 2, one below the other streams', so that `0xFFFFFFFF` is never a
 position: the position-overflow error comes first, from the push that would
 pass it and from `_rebase(a, 0xFFFFFFFF)`. `internal/streamstub` is the harnesses'

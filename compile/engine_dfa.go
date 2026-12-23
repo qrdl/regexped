@@ -5432,7 +5432,11 @@ func genSuffixWASMWalkEndCtr(ctr *sparseCounter, walkEnd int32, t *dfaTable, tab
 		lmWideShufti:         lmShufti,
 		lmCharLoop:           lmShufti,
 		forceWordChar:        t.hasWordBoundary,
-		utf8Text:             utf8Text,
+		// The run skips read the layout, not the bitmask tables below: without
+		// the newline accepts in it, a skip crossed the '\n' a (?m:$) accepts
+		// before, and `a[^b]*(?m:$)` lost its match.
+		forceNewline: t.hasNewlineBoundary,
+		utf8Text:     utf8Text,
 	})
 
 	// Both mid-accept and non-mid-accept dominants are
@@ -5530,7 +5534,7 @@ func genSuffixWASMWalkEndCtr(ctr *sparseCounter, walkEnd int32, t *dfaTable, tab
 		// only at position 0.
 		futureOff:           futureOff,
 		future:              futureWASM,
-		memberSkip:          memberWalkStates(t),
+		memberSkip:          recordingMemberStates(t, memberWalkStates(t)),
 		wasmStart:           uint32(t.startState + 1),
 		wasmMidStart:        uint32(t.midStartState + 1),
 		wasmMidStartNewline: uint32(t.midStartNewlineState + 1),

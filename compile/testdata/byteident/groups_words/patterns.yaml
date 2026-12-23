@@ -1,0 +1,8 @@
+# groups_func by one read behind a search for the words every match holds
+# (needed_words.go): a text without one is answered without being read. One
+# word at any distance into a match, and two of which a match holds either.
+patterns:
+  - regexp: '(\w+)[ =](https?)'
+    groups_func: words_one
+  - regexp: '(\d+)ms|(\d+)ns took'
+    groups_func: words_two

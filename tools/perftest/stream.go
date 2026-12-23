@@ -180,7 +180,7 @@ func compileStreamFind(pattern string) (*streamCompiled, string, error) {
 		return nil, "", err
 	}
 	re := config.PatternEntry{Regexp: pattern, FindFunc: "sfind",
-		Streaming: config.StreamingConfig{On: true, UnboundedBuffer: u}}
+		Streaming: config.StreamingConfig{On: true, MaxInputBuffer: u}}
 	w, top, sizes, err := compile.CompileWithSearchSizes([]config.PatternEntry{re}, tableBase, true, 0, withMode(compile.CompileOptions{}))
 	if err != nil {
 		for _, why := range []string{"not built yet", "max_states"} {

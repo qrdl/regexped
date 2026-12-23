@@ -55,6 +55,13 @@ type PatternReport struct {
 	// Find is the find kind (findKind*) and FindWhy the reason the classifier
 	// gave; SwitchTo is what a "switch" find hands over to.
 	Find, FindWhy, SwitchTo string
+	// Groups is how a whole-input groups_func fills its groups
+	// (whole_groups.go), "" for the TDFA, Backtracking or a specialised body.
+	Groups string
+	// GroupsWay is that way: GroupsWayOneRead (the export searches on its own
+	// and keeps nothing), GroupsWayJump, or GroupsWayAuto where Groups is not
+	// a whole-text groups automaton's.
+	GroupsWay GroupsWay
 	// scans are the scan strategies the find bodies recorded, each with the
 	// index of its note so a discarded body's scan is dropped with its note.
 	scans []scanRecord
@@ -124,7 +131,7 @@ func (r *Reporter) noteModule(g *moduleGlobals) {
 // code: that engine's frame stacks and fallback memo grow with the input, so
 // without a cap an adversarial input can grow the module's memory until the
 // host runs out of it; with a cap the search answers "unknown" (-2) instead.
-// And once per streaming find with unbounded_buffer: each of its streams
+// And once per streaming find with max_input_buffer: each of its streams
 // keeps up to that many bytes, plus their notes, and nothing caps the streams
 // of an instance together. rep is the Reporter the compile filled.
 func WarnUnboundedMemory(cfg config.BuildConfig, rep *Reporter) {
@@ -132,7 +139,7 @@ func WarnUnboundedMemory(cfg config.BuildConfig, rep *Reporter) {
 		return
 	}
 	// Only a find whose read-past the compile found UNBOUNDED keeps up to
-	// unbounded_buffer: a bounded one ignores the key.
+	// max_input_buffer: a bounded one ignores the key.
 	unbounded := map[string]bool{}
 	for _, p := range rep.Patterns {
 		for _, st := range p.Streams {
@@ -145,8 +152,8 @@ func WarnUnboundedMemory(cfg config.BuildConfig, rep *Reporter) {
 		}
 	}
 	warnStream := func(owner string, st config.StreamingConfig) {
-		slog.Warn(fmt.Sprintf("%s keeps up to %s per stream (unbounded_buffer) and max_memory is not set: nothing limits the memory of all its open streams together",
-			owner, st.UnboundedBuffer),
+		slog.Warn(fmt.Sprintf("%s keeps up to %s per stream (max_input_buffer) and max_memory is not set: nothing limits the memory of all its open streams together",
+			owner, st.MaxInputBuffer),
 			"hint", "set max_memory (for example `max_memory: 64MiB`): a stream that would need more answers the out-of-memory error instead of growing memory")
 	}
 	for _, re := range cfg.Patterns {

@@ -705,8 +705,8 @@ func streamErrText(err error) string {
 	var se *streamstub.Error
 	if errors.As(err, &se) {
 		switch se.Code {
-		case abi.StreamUnboundedBufferCap:
-			return fmt.Sprintf("%s: the stream had to keep more bytes than unbounded_buffer allows (status %d)", se.Call, se.Code)
+		case abi.StreamInputBufferCap:
+			return fmt.Sprintf("%s: the stream had to keep more bytes than max_input_buffer allows (status %d)", se.Call, se.Code)
 		case abi.StreamPositionOverflow:
 			return fmt.Sprintf("%s: the stream's position passed 4 GiB (status %d); a caller rebases before that", se.Call, se.Code)
 		}

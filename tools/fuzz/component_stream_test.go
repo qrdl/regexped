@@ -37,17 +37,19 @@ patterns:
     regexp: 'foo[0-9]+'
     match_func: am
     find_func: af
-    streaming: {unbounded_buffer: 64KB, results_per_call: 2}
+    batch: true
+    streaming: {max_input_buffer: 64KB}
   - name: b
     regexp: 'a\w*z|a'
     find_func: bf
-    streaming: {unbounded_buffer: 64KB}
+    streaming: {max_input_buffer: 64KB}
   - name: c
     regexp: '(?:ab)+'
   - name: d
     regexp: '(fo+)(?:([0-9])|x)?'
     groups_func: dg
-    streaming: {results_per_call: 2}
+    batch: true
+    streaming: true
 sets:
   - name: s
     find: sf
@@ -56,7 +58,7 @@ sets:
     match_any: sma
     match_all: sml
     patterns: [a, b, c]
-    streaming: {unbounded_buffer: 64KB}
+    streaming: {max_input_buffer: 64KB}
   - name: s2
     find: s2f
     patterns: [a, c]
@@ -66,6 +68,14 @@ sets:
 type streamHarness struct {
 	*setHarness
 	names map[string]generate.PatternResourceNames
+	// batched: the constructors of the streams with `batch: true`, which take
+	// a batch size (batch; 0: 2); groups: a groups stream's groups, group 0
+	// included.
+	batched map[string]bool
+	batch   int32
+	groups  map[string]int
+	// overlap: a set's find is overlapping, so the enum has pending-starts-cap.
+	overlap bool
 	// pipes stand in a wasi 0.3.0 component's input streams; readers is each
 	// open resource's reading end. nil under 0.2.
 	pipes   *streamPipes
@@ -75,11 +85,23 @@ type streamHarness struct {
 // open constructs a stream resource: under wasi 0.3.0 over a new pipe's
 // reading end.
 func (h *streamHarness) open(n generate.PatternResourceNames) int32 {
-	if !n.InputStream {
-		return h.call(n.Constructor)
+	var args []any
+	r := int32(0)
+	if n.InputStream {
+		r = h.pipes.open()
+		args = append(args, r)
 	}
-	r := h.pipes.open()
-	handle := h.call(n.Constructor, r)
+	if h.batched[n.Constructor] {
+		size := h.batch
+		if size == 0 {
+			size = 2
+		}
+		args = append(args, size)
+	}
+	handle := h.call(n.Constructor, args...)
+	if !n.InputStream {
+		return handle
+	}
 	if h.readers == nil {
 		h.readers = map[int32]int32{}
 	}
@@ -125,7 +147,30 @@ func newStreamHarness(t *testing.T, cfgYAML string, p3 bool) *streamHarness {
 		t.Fatal(err)
 	}
 	store, inst, mem, pipes := instantiateCoreModulePipes(t, compileCore(t, core))
-	return &streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names, pipes: pipes}
+	return (&streamHarness{setHarness: &setHarness{t: t, store: store, inst: inst, mem: mem}, names: names, pipes: pipes}).describe(cfg)
+}
+
+// describe reads the entries of cfg a harness must know about: the batched
+// constructors and the groups streams' groups.
+func (h *streamHarness) describe(cfg config.BuildConfig) *streamHarness {
+	h.batched, h.groups = map[string]bool{}, map[string]int{}
+	for _, re := range cfg.Patterns {
+		if re.GroupsFunc != "" {
+			h.groups[re.GroupsFunc] = regexp.MustCompile(re.Regexp).NumSubexp() + 1
+		}
+		for _, fn := range []string{re.FindFunc, re.GroupsFunc} {
+			if fn != "" && re.Batch {
+				h.batched[h.names[fn].Constructor] = true
+			}
+		}
+	}
+	for _, set := range cfg.Sets {
+		if set.Batch {
+			h.batched[h.names[set.Find].Constructor] = true
+		}
+		h.overlap = h.overlap || set.Overlapping
+	}
+	return h
 }
 
 // forWasi runs f under wasi 0.2 and 0.3.0.
@@ -159,21 +204,23 @@ func (h *streamHarness) b8(addr int32) byte { return h.mem.UnsafeData(h.store)[a
 func (h *streamHarness) findDrive(res string, set bool, chunks [][]byte) ([][3]uint32, error) {
 	got, capped, _, err := h.findDriveRebase(res, set, chunks, false)
 	if capped {
-		return nil, fmt.Errorf("next: error %d", witUnboundedBufferCap)
+		return nil, fmt.Errorf("next: error %d", witInputBufferCap)
 	}
 	return got, err
 }
 
 // The error-code cases a stream drive reads (the WIT enum's order).
 const (
-	witStreamFinished     = 3
-	witBelowFloor         = 4
-	witUnboundedBufferCap = 6
+	witStreamFinished = 3
+	witBelowFloor     = 4
+	witInputBufferCap = 6
+	// witPendingStartsCap: the enum has it only where a find is overlapping.
+	witPendingStartsCap = 9
 )
 
 // findDriveRebase is findDrive, rebasing at every need-input when rebase is
 // set (the matches are given as input offsets all the same), and stopping
-// with capped when next answers the unbounded_buffer cap; taken is the bytes
+// with capped when next answers the max_input_buffer cap; taken is the bytes
 // the stream accepted.
 func (h *streamHarness) findDriveRebase(res string, set bool, chunks [][]byte, rebase bool) (got [][3]uint32, capped bool, taken uint32, err error) {
 	rows, capped, taken, err := h.driveRebase(res, set, false, chunks, rebase)
@@ -203,7 +250,7 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 			if h.b8(ret) == 1 {
 				code := h.b8(ret + 4)
 				h.post(n.Next, ret)
-				if code == witUnboundedBufferCap {
+				if code == witInputBufferCap || h.overlap && code == witPendingStartsCap {
 					capped = true
 				}
 				return fmt.Errorf("next: error %d", code)
@@ -212,20 +259,24 @@ func (h *streamHarness) driveRebase(res string, set, groups bool, chunks [][]byt
 			ptr, cnt := int32(h.u32(ret+8)), int32(h.u32(ret+12))
 			switch kind {
 			case 0:
+				per := int32(h.groups[res]) //nolint:gosec // a few groups
+				if groups && (cnt == 0 || cnt%per != 0) {
+					return fmt.Errorf("%d groups in the results' list, a match has %d", cnt, per)
+				}
 				for i := int32(0); i < cnt; i++ {
 					switch {
 					case groups:
-						gp, gn := int32(h.u32(ptr+8*i)), int32(h.u32(ptr+8*i+4)) //nolint:gosec // addresses
-						var row []uint32
-						for g := int32(0); g < gn; g++ {
-							at := gp + 12*g
-							if h.b8(at) == 0 {
-								row = append(row, abi.StreamGroupNone, abi.StreamGroupNone)
-								continue
-							}
-							row = append(row, h.u32(at+4)+base, h.u32(at+8)+base)
+						// One flat list: every match's groups in turn.
+						if i%per == 0 {
+							got = append(got, nil)
 						}
-						got = append(got, row)
+						row := &got[len(got)-1]
+						at := ptr + 12*i
+						if h.b8(at) == 0 {
+							*row = append(*row, abi.StreamGroupNone, abi.StreamGroupNone)
+							continue
+						}
+						*row = append(*row, h.u32(at+4)+base, h.u32(at+8)+base)
 					case set:
 						at := ptr + 12*i
 						got = append(got, []uint32{h.u32(at), h.u32(at+4) + base, h.u32(at+8) + base})
@@ -756,7 +807,7 @@ func TestComponentStreamOutOfMemory(t *testing.T) {
 }
 
 func testComponentStreamOutOfMemory(t *testing.T, p3 bool) {
-	h := newStreamHarness(t, "max_memory: 1500KB\n"+componentStreamConfig, p3)
+	h := newStreamHarness(t, "max_memory: 1500KB\n"+strings.ReplaceAll(componentStreamConfig, "64KB", "10MB"), p3)
 	n := h.names["af"]
 	handle := h.open(n)
 	// Under 0.2 the chunk is lowered into the component's memory beside the
@@ -803,12 +854,12 @@ patterns:
     unicode: true
     match_func: am
     find_func: af
-    streaming: {unbounded_buffer: 64KB}
+    streaming: {max_input_buffer: 64KB}
   - name: b
     regexp: 'ж[^,]*,|ж'
     unicode: true
     find_func: bf
-    streaming: {unbounded_buffer: 64KB}
+    streaming: {max_input_buffer: 64KB}
 `
 	var cfg config.BuildConfig
 	if err := yaml.Unmarshal([]byte(cfgYAML), &cfg); err != nil {

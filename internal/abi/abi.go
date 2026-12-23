@@ -429,9 +429,9 @@ const (
 	// nothing taken (rebase first), or a groups stream's rebase(2³² − 1),
 	// nothing changed (use a lower y).
 	StreamPositionOverflow = -14
-	// StreamUnboundedBufferCap: a `find` stream would keep more bytes than its
-	// unbounded_buffer allows. FATAL: the stream is dead.
-	StreamUnboundedBufferCap = -15
+	// StreamInputBufferCap: a `find` stream would keep more bytes than its
+	// max_input_buffer allows. FATAL: the stream is dead.
+	StreamInputBufferCap = -15
 	// StreamRebaseNotNow: `rebase` on a `find` stream other than on a new
 	// stream or after NEED INPUT with no byte taken since; nothing changed.
 	StreamRebaseNotNow = -16
@@ -440,10 +440,17 @@ const (
 	// place of NEED INPUT. FATAL: the stream is dead.
 	StreamAttemptTooOld = -17
 	// StreamPendingStartsCap: an overlapping set `find` stream would hold
-	// more pending match starts than its unbounded_buffer allows (the
+	// more pending match starts than its max_input_buffer allows (the
 	// memory they take, 16 bytes each). FATAL: the stream is dead.
 	StreamPendingStartsCap = -18
+	// BadBatchSize: a batch size of 0, or one whose results do not fit in
+	// 2 GiB − 1 bytes (MaxBatch). Answered by a stub, and by a component's
+	// resource at its first next, before anything is searched.
+	BadBatchSize = -19
 )
+
+// MaxBatch is the largest batch size of results of entryBytes bytes each.
+func MaxBatch(entryBytes int) uint32 { return uint32((1<<31 - 1) / entryBytes) } //nolint:gosec // under 2^31
 
 // StreamPieceBytes is the most a `wasi: 0.3.0` component stream reads in one
 // push: a find stream's push takes at most this much, and the generated
@@ -475,6 +482,10 @@ const (
 	// notes-armed drives); a stub never does.
 	StreamFindFlagsOff = 32
 	StreamFindArmed    = 8
+	// StreamFindNoAllowance is a flag of a find_func stream: it never waits
+	// for its re-reading allowance (compile/stream_jump.go), so every match is
+	// reported once it is settled. Only a harness sets it.
+	StreamFindNoAllowance = 1 << 12
 )
 
 // StreamGroupsEntryBytes is one `groups_func` stream result in out for a

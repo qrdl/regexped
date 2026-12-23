@@ -957,17 +957,24 @@ func fillSearchSizes(patterns []*compiledPattern, into map[string]SearchSize) {
 				into[name] = sz
 			}
 		}
+		if p.oneRead {
+			into[p.groupsExport] = SearchSize{}
+		}
 		if p.stream != nil && p.stream.match != nil {
 			ss := p.stream.match.size()
 			into[p.stream.match.exportName()] = SearchSize{Stream: &ss}
 		}
-		if p.stream != nil && p.stream.find != nil {
-			ss := p.stream.find.size()
-			into[p.stream.find.export] = SearchSize{Stream: &ss}
+		if p.stream != nil && p.stream.jump != nil {
+			ss := p.stream.jump.size()
+			into[p.stream.jump.export] = SearchSize{Stream: &ss}
 		}
 		if p.stream != nil && p.stream.groups != nil {
 			ss := p.stream.groups.size()
 			into[p.stream.groups.export] = SearchSize{Stream: &ss}
+		}
+		if p.stream != nil && p.stream.jumpGroups != nil {
+			ss := p.stream.jumpGroups.size()
+			into[p.stream.jumpGroups.export] = SearchSize{Stream: &ss}
 		}
 		if p.stream != nil && p.stream.set != nil {
 			for _, e := range p.stream.set.oneShots {

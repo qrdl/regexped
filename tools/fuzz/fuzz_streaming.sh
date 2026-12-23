@@ -8,8 +8,8 @@
 #                    memory moved and notes armed at random, settings,
 #                    output kind and byte_mode at random; a third of the
 #                    cases also as a component's core module
-#   FuzzStreamLong   the same over 1-32 KB inputs under small unbounded_buffer
-#                    caps (the −15 past the cap)
+#   FuzzStreamLong   the same over 1-32 KB inputs under small max_input_buffer
+#                    limits (the −15 past the limit)
 #
 # Both targets pick byte or Unicode mode per case themselves, so UNICODE is
 # not used here.

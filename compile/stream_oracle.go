@@ -274,7 +274,8 @@ func (o *StreamFindOracle) Groups() [][]int {
 func (o *StreamFindOracle) Keep() int { return o.r.keep() }
 
 // Kept is the bytes read past the recorded match's end at the stream's NEED
-// INPUT (0 with none recorded): what a find's unbounded_buffer caps.
+// INPUT (0 with none recorded): what max_input_buffer caps for an
+// automaton that can read past a match without bound.
 func (o *StreamFindOracle) Kept() int {
 	r := o.r
 	if r.done || !r.d.states[r.st].matched {

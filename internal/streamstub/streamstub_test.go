@@ -256,7 +256,7 @@ func TestMoveState(t *testing.T) {
 	}
 }
 
-var findSize = compile.StreamSize{StateBytes: 64, OutBytes: 32, ResultsPerCall: 4, InputMin: 5}
+var findSize = compile.StreamSize{StateBytes: 64, OutBytes: 8, InputMin: 5}
 
 // findFake is a `find` module modelled by the bytes it believes are in I:
 // push drops `dropped` from the front and appends `written`, and every next
@@ -326,7 +326,7 @@ func TestOpenFind(t *testing.T) {
 	if s.cap != 2 || s.limit != 6 {
 		t.Errorf("cap %d limit %d", s.cap, s.limit)
 	}
-	if s, _ = OpenFind(f, "f", sz, bump(f, 0), FindOptions{Limit: 9}); s.limit != 9 || s.cap != 4 {
+	if s, _ = OpenFind(f, "f", sz, bump(f, 0), FindOptions{Limit: 9}); s.limit != 9 || s.cap != 1 {
 		t.Errorf("cap %d limit %d", s.cap, s.limit)
 	}
 }
@@ -335,7 +335,7 @@ func TestOpenFind(t *testing.T) {
 // a move to I's start that then fits, a move and a grow, a new address each
 // time — then the results, NEED INPUT with the keep count, and DONE.
 func TestFindDrive(t *testing.T) {
-	for _, opts := range []FindOptions{{}, {MoveInput: true}, {Options: Options{MoveState: true, Overwrite: true}}} {
+	for _, opts := range []FindOptions{{Cap: 4}, {Cap: 4, MoveInput: true}, {Cap: 4, Options: Options{MoveState: true, Overwrite: true}}} {
 		ff := newFindFake(t)
 		s, err := OpenFind(ff, "f", findSize, bump(ff.fake, 0), opts)
 		if err != nil {
@@ -647,7 +647,7 @@ func TestSetFind(t *testing.T) {
 	sz.ArmFlags = []int{40, 72}
 	sz.StateBytes = 128
 	ff := newFindFake(t)
-	s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{Armed: true})
+	s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{Armed: true, Cap: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,16 +673,63 @@ func TestSetFind(t *testing.T) {
 	}
 }
 
+// A find_func stream's re-reading allowance, switched off or emptied: a flag
+// and a word of its state block.
+func TestFindAllowance(t *testing.T) {
+	sz := findSize
+	sz.CreditOff = 24
+	for _, c := range []struct {
+		opts   FindOptions
+		flags  uint32
+		credit uint32
+	}{{FindOptions{}, 0, 4096}, {FindOptions{NoCredit: true}, 0, 0}, {FindOptions{NoAllowance: true}, abi.StreamFindNoAllowance, 4096}} {
+		ff := newFindFake(t)
+		ff.ans["f_open"] = func(a []int32) (int64, error) {
+			binary.LittleEndian.PutUint32(ff.mem[int(a[0])+sz.CreditOff:], 4096)
+			return 0, nil
+		}
+		s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), c.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fl := binary.LittleEndian.Uint32(ff.mem[int(s.a)+abi.StreamFindFlagsOff:])
+		cr := binary.LittleEndian.Uint32(ff.mem[int(s.a)+sz.CreditOff:])
+		if fl != c.flags || cr != c.credit {
+			t.Errorf("%+v: flags %#x, credit %d; want %#x, %d", c.opts, fl, cr, c.flags, c.credit)
+		}
+	}
+}
+
+// Buffers that never grow: an input buffer of InputMin bytes, the notes that
+// go with it given at once, and WANT NOTES an error.
+func TestFindFixed(t *testing.T) {
+	for _, c := range []struct{ most, least, want int }{{0, 0, 0}, {64, 0, 64}, {64, 24, 24}} {
+		sz := findSize
+		sz.NotesMax, sz.NotesMin = int64(c.most), int64(c.least)
+		ff := newFindFake(t)
+		s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{Fixed: true})
+		if err != nil || s.NotesBytes() != c.want || s.limit != sz.InputMin {
+			t.Fatalf("%+v: %v, notes %d, limit %d", c, err, s.NotesBytes(), s.limit)
+		}
+		ff.next = func(a []int32) (int64, error) {
+			binary.LittleEndian.PutUint32(ff.mem[a[4]:], 64)
+			return abi.StreamNextWantNotes, nil
+		}
+		if _, _, err := s.Step(); err == nil {
+			t.Errorf("%+v: WANT NOTES granted", c)
+		}
+	}
+}
+
 // A groups_func stream's results: each group's start and end after group 0,
 // abi.StreamGroupNone for a group that took no part.
 func TestGroupsFind(t *testing.T) {
 	sz := findSize
 	sz.Answer = compile.StreamAnswerGroups
 	sz.Groups = 3
-	sz.ResultsPerCall = 2
-	sz.OutBytes = 2 * abi.StreamGroupsEntryBytes(3)
+	sz.OutBytes = abi.StreamGroupsEntryBytes(3)
 	ff := newFindFake(t)
-	s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{})
+	s, err := OpenFind(ff, "f", sz, bump(ff.fake, 0), FindOptions{Cap: 2})
 	if err != nil {
 		t.Fatal(err)
 	}

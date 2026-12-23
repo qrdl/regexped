@@ -29,7 +29,7 @@ static int rx_stream_err_(unsigned char code) {
     case 3: return RX_ERR_STREAM_FINISHED;
     case 4: return RX_ERR_BELOW_FLOOR;
     case 5: return RX_ERR_POSITION_OVERFLOW;
-    case 6: return RX_ERR_UNBOUNDED_BUFFER_CAP;
+    case 6: return RX_ERR_INPUT_BUFFER_CAP;
     case 7: return RX_ERR_REBASE_NOT_NOW;
 {PSC}    default: return RX_ERR_ATTEMPT_TOO_OLD;
     }
@@ -49,6 +49,9 @@ func cComponentStreamErrOf(cfg config.BuildConfig) string {
 	}
 	if cfg.WasiP3() {
 		psc += fmt.Sprintf("    case %d: return RX_ERR_STREAM_FINISHED;\n", inputClosedCase(cfg))
+	}
+	if cfg.AnyBatchStream() {
+		psc += fmt.Sprintf("    case %d: return RX_ERR_BAD_BATCH_SIZE;\n", badBatchCase(cfg))
 	}
 	return strings.Replace(cComponentStreamErr, "{PSC}", psc, 1)
 }
@@ -75,10 +78,15 @@ func genCComponentStream(module, field, f, kebab string, sz *compile.StreamSize,
 		"{SNEW}", ffi+"stream_new", "{SWRITE}", ffi+"stream_write", "{SCANCEL}", ffi+"stream_cancel_write",
 		"{SDROP}", ffi+"stream_drop_writable",
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete))
+	// A stream with `batch: true` is opened with its batch size, last.
+	newArgs, batchArg, noArgs := "", "", "void"
+	if sz != nil && sz.Batch {
+		newArgs, batchArg, noArgs = ", int batch", ", (int)r_cap", "int batch"
+	}
 	var b strings.Builder
 	if p3 {
 		fmt.Fprintf(&b, `__attribute__((__import_module__("%[1]s"), __import_name__("[constructor]%[2]s")))
-extern int %[3]snew(int data);
+extern int %[3]snew(int data%[4]s);
 
 __attribute__((__import_module__("%[1]s"), __import_name__("[stream-new-0][constructor]%[2]s")))
 extern unsigned long long %[3]sstream_new(void);
@@ -89,16 +97,16 @@ extern unsigned int %[3]sstream_write(unsigned int writer, const unsigned char *
 __attribute__((__import_module__("%[1]s"), __import_name__("[stream-cancel-write-0][constructor]%[2]s")))
 extern unsigned int %[3]sstream_cancel_write(unsigned int writer);
 
-`, module, kebab, ffi)
+`, module, kebab, ffi, newArgs)
 		b.WriteString(cComponentImportDecl(module, "[stream-drop-writable-0][constructor]"+kebab, ffi+"stream_drop_writable",
 			"unsigned int writer"))
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
 			"int handle, unsigned int len, unsigned char *ret"))
 	} else {
 		fmt.Fprintf(&b, `__attribute__((__import_module__("%s"), __import_name__("[constructor]%s")))
-extern int %snew(void);
+extern int %snew(%s);
 
-`, module, kebab, ffi)
+`, module, kebab, ffi, noArgs)
 		b.WriteString(cComponentImportDecl(module, "[method]"+kebab+".push", ffi+"push",
 			"int handle, const unsigned char *ptr, unsigned int len, unsigned char *ret"))
 	}
@@ -113,11 +121,11 @@ extern int %snew(void);
 	b.WriteString(cComponentImportDecl(module, "[resource-drop]"+kebab, ffi+"drop", "int handle"))
 	switch field {
 	case "find_func", "groups_func", "find":
-		b.WriteString(r.Replace(cStreamP3(cComponentFindStream(f, field == "find", sz, p3), p3)))
+		b.WriteString(r.Replace(cStreamP3(cComponentFindStream(f, field == "find", sz, p3), p3, batchArg)))
 	case "match_func":
-		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3), sz, p3, true)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(prefixEdit(sz != nil && sz.Prefix, cComponentMatchStream, cComponentPrefixEdits...), p3, ""), sz, p3, true)))
 	default:
-		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(cComponentIDStream(field, sz), p3), sz, p3, false)))
+		b.WriteString(r.Replace(cOneShotPieces(cStreamP3(cComponentIDStream(field, sz), p3, ""), sz, p3, false)))
 	}
 	if p3 {
 		b.WriteString(r.Replace(`/* The writing end, then the resource; cleared, so a second close does
@@ -146,10 +154,11 @@ void {F}_close({T} *s) {
 // cStreamP3 turns a stream body into its wasi 0.3.0 form: open makes the
 // input stream and keeps its writing end in a[0]'s upper half, and push
 // writes the chunk to it from the caller's bytes before the resource's push
-// reads it.
-func cStreamP3(src string, p3 bool) string {
+// reads it. batch is the constructor's last argument, "" for a stream with no
+// batch size.
+func cStreamP3(src string, p3 bool, batch string) string {
 	if !p3 {
-		return src
+		return replaceEachOnce(src, "{NEW}();", "{NEW}("+strings.TrimPrefix(batch, ", ")+");")
 	}
 	return replaceEachOnce(src,
 		"    s->a[0] = (unsigned long long)(unsigned int){NEW}();\n",
@@ -157,7 +166,7 @@ func cStreamP3(src string, p3 bool) string {
     unsigned long long ends = {SNEW}();
     unsigned int reader = (unsigned int)ends;
     unsigned long long writer = ends >> 32;
-    s->a[0] = (unsigned long long)(unsigned int){NEW}((int)reader) | (writer << 32);
+    s->a[0] = (unsigned long long)(unsigned int){NEW}((int)reader`+batch+`) | (writer << 32);
 `,
 		"    {PUSH}((int)s->a[0], buf, (unsigned int)len, area);\n",
 		`    /* The chunk is written from the caller's bytes; the resource's push
@@ -459,23 +468,22 @@ func cComponentFindStream(f string, set bool, sz *compile.StreamSize, p3 bool) s
 		kth = "        m->pattern_id = (int)s->b[3 * s->at];\n        m->start = (size_t)s->b[3 * s->at + 1];\n        m->end = (size_t)s->b[3 * s->at + 2];"
 	}
 	stepDecl := mtype + " *m"
+	div := "" // a groups stream's list holds every group
 	copyB := "    for (unsigned int k = 0; k < count * {ENTRY}; k++) s->b[k] = rx_cabi_u32(raw + 4 * k);"
 	if sz.Groups > 0 {
-		// A groups stream: list<list<option<tuple<u32, u32>>>> — an outer
-		// entry is (ptr, len), an inner one @0 disc, @4 start, @8 end — into
-		// the module stub's B layout, so the rest is its code.
+		// A groups stream: list<option<tuple<u32, u32>>>, the matches' groups
+		// one after another — an entry is @0 disc, @4 start, @8 end — into the
+		// module stub's B layout, so the rest is its code.
 		entry = 2 * sz.Groups
 		stepDecl = "rx_stream_group_t m[static " + toUpperIdent(f) + "_GROUPS]"
 		first, kth = cStreamGroupsCopy(sz.Groups, "0", "    "), cStreamGroupsCopy(sz.Groups, "s->at", "")
-		copyB = fmt.Sprintf(`    for (unsigned int k = 0; k < count; k++) {
-        const unsigned char *g = (const unsigned char *)(size_t)rx_cabi_u32(raw + 8 * k);
-        unsigned int glen = rx_cabi_u32(raw + 8 * k + 4);
-        for (unsigned int j = 0; j < %[1]d; j++) {
-            int set = j < glen && g[12 * j] != 0;
-            s->b[%[2]d * k + 2 * j] = set ? rx_cabi_u32(g + 12 * j + 4) : 0x%[3]Xu;
-            s->b[%[2]d * k + 2 * j + 1] = set ? rx_cabi_u32(g + 12 * j + 8) : 0x%[3]Xu;
-        }
-    }`, sz.Groups, entry, abi.StreamGroupNone)
+		copyB = fmt.Sprintf(`    for (unsigned int k = 0; k < count * %[1]d; k++) {
+        const unsigned char *g = raw + 12 * k;
+        int set = g[0] != 0;
+        s->b[2 * k] = set ? rx_cabi_u32(g + 4) : 0x%[2]Xu;
+        s->b[2 * k + 1] = set ? rx_cabi_u32(g + 8) : 0x%[2]Xu;
+    }`, sz.Groups, abi.StreamGroupNone)
+		mtype, div = "rx_stream_group_t", fmt.Sprintf(" / %d", sz.Groups)
 	}
 	lim := uint64(0x7FFFFFFF)
 	if sz.MaxInputBuffer.IsSet() {
@@ -490,11 +498,12 @@ func cComponentFindStream(f string, set bool, sz *compile.StreamSize, p3 bool) s
 	if lim == 0x7FFFFFFF {
 		limit = "0x7FFFFFFFu"
 	}
-	return strings.NewReplacer("{RES}", fmt.Sprint(sz.ResultsPerCall), "{ENTRY}", fmt.Sprint(entry), "{STEPDECL}", stepDecl,
-		"{COPY}", strings.ReplaceAll(copyB, "{ENTRY}", fmt.Sprint(entry)),
-		"{FIRSTM}", first, "{KTHM}", kth, "{LIMIT}", limit,
-		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax)).Replace(`size_t {F}_input_min(void) { return {INMIN}; }
-size_t {F}_notes_max(void) { return {NOTESMAX}; }
+	return strings.NewReplacer("{ENTRY}", fmt.Sprint(entry), "{STEPDECL}", stepDecl, "{DIV}", div,
+		"{MT}", mtype, "{MGROUPS}", cBatchGroups(sz.Groups), "{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*entry)),
+		"{COPY}", cBatchResults(sz.Batch, strings.ReplaceAll(copyB, "{ENTRY}", fmt.Sprint(entry))),
+		"{FIRSTM}", cBatchResults(sz.Batch, first), "{KTHM}", cBatchResults(sz.Batch, kth), "{LIMIT}", limit,
+		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax), "{NOTESFIX}", fmt.Sprint(sz.NotesFixed())).Replace(cBatchBody(sz.Batch, `size_t {F}_input_min(void) { return {INMIN}; }
+size_t {F}_notes_max(void) { return {NOTESFIX}; }
 
 int {F}_open({T} *s) {
     if (!s) return RX_ERR_NULL_ARG;
@@ -553,7 +562,7 @@ int {F}_finish({T} *s) {
     return 0;
 }
 
-` + cComponentStreamRebase + `int {F}_step({T} *s, {STEPDECL}) {
+`+cComponentStreamRebase+`int {F}_step({T} *s, {STEPDECL}) {
     if (s->at < s->batch) {
 {KTHM}
         s->at++;
@@ -583,9 +592,9 @@ int {F}_finish({T} *s) {
         m->end = 0;
         return RX_STEP_NEED_INPUT;
     }
-    unsigned int count = rx_cabi_u32(area + 12);
+    unsigned int count = rx_cabi_u32(area + 12){DIV};
     RX_CABI_EXPECT_OURS(mark, count);
-    if (count > {RES}) count = {RES};
+    if (count > 1) count = 1;
     const unsigned char *raw = (const unsigned char *)(size_t)rx_cabi_u32(area + 8);
 {COPY}
     regexped_cabi_release(mark);
@@ -600,5 +609,5 @@ int {F}_finish({T} *s) {
     return RX_STEP_MATCH;
 }
 
-`)
+`))
 }

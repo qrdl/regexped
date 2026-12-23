@@ -31,6 +31,9 @@ add a fixture for it.
 | `match_only` | `(?:https?)://(?:[^/]+)/(?:.*)` | `match_func` alone: anchored body, no find sibling | Compiled DFA |
 | `find_only` | `\d{4}-\d{2}-\d{2}` | `find_func` alone | Compiled DFA |
 | `tdfa_groups` | `(?<scheme>…)://(?<host>…)/(?<path>…)` | TDFA capture path with named groups | TDFA |
+| `groups_one_read` | `([a-z]+)\s+([0-9]+)`, `(a.*?b)(c+)`, `\b([a-z]+)(\d)\b` | `groups_func` by one read of the text: no find before it, the captures in registers | one read |
+| `groups_words` | `(\w+)[ =](https?)`, `(\d+)ms\|(\d+)ns took` | one read behind the search for the words every match holds, one word and two | one read |
+| `groups_pass` | `(\w+)@(\w+)\.com`, `(\d{2}):(\d{2})`, `(\w+)\.(\w+)$` | the find, then one forward pass over the match it reports — for the three finds that leave text out: straight to a literal behind a loop, to one a bounded distance in, backward from the end | the find + one pass |
 | `affix_capture` | `<([^>]*)>` | one capture between fixed literals: the groups export's capture body writes group 1 from the match extent minus the literals' bytes, with no walk (`affixSingleCapture`) — the capture engine the selector names is never built | Backtracking |
 | `bt_groups` | `(a.*?b)(c+)` | Backtracking capture path (the non-greedy quantifier makes it TDFA-ineligible), with the work budget and fallback body every Backtracking program without a zero-width cycle carries. Its find step — the find `groups` locates a match with — carries the find work counter, so it also pins the dispatcher that `groups` reaches the find through | Backtracking |
 | `bt_empty_loop` | `^(\w*\|)*c` | Backtracking capture path over a program with a ZERO-WIDTH CYCLE (the outer `*`'s body can match empty through the `\|` branch). Such a program gets no ordinary body: its fast body is the bare tail call into the FALLBACK body, memoised at every Alt, whose frame stack and memo are sized from the input at call time and found through the module's scratch globals (exported, standalone, as `regexped:scratch_base`). `bt_groups` above pins the other shape — an ordinary body with the WORK BUDGET, an i64 counter charged on every frame pop whose exhaustion tail-calls the same fallback | Backtracking |
@@ -50,6 +53,11 @@ add a fixture for it.
 | `lit_anchor_switch` | `\w+abc\d` | the literal-anchored find with the counter; its backward walker stamps where it stopped, so a FAILED backward walk is charged too | Compiled DFA |
 | `lit_anchor_hinted` | `https?://[^/ ]+/api/v1/[a-z]+` + `anchor_literal: '/api/v1/'` | the literal-anchored find split at the literal the hint names instead of the first one (`http`): the SIMD scan looks for `/api/v1/`, the backward DFA walks the scheme and host. The parts around it cannot contain it, so the find is today's with no counter, where the unhinted pattern takes the switch | Compiled DFA |
 | `alt_lit_switch` | `x{3}abc\w*z\|y{3}ghi\w*z` | the alternation literal-anchored find with the counter; each branch's backward walker and forward verifier stamp where they stopped | Compiled DFA |
+
+`tdfa_groups`, `bt_groups`, `bt_alt_dispatch`, `unicode_tdfa`, `unicode_bt` and
+`unicode_tdfa_char_run` pin the TDFA and Backtracking capture bodies. A
+`groups_func` takes one of those only where no groups automaton can serve it, so
+the test compiles these six with that way asked for (`byteIdentEngines`).
 
 ## Set fixtures
 
@@ -99,6 +107,8 @@ character — and resolve to Unicode mode instead.
 | `unicode_dfa_find` | `[α-ω0-9]{150}x` | a lowered two-byte class run past 256 states: the plain DFA find over a u16 table |
 | `bt_alt_dispatch` | `\b(get\|head\|post\|delete) (\S+)`, `\b(\w+a\|[a-z]+b\|[0-9a-z]+c\|x)(\d)` | the first-byte dispatch at an alternation chain's head, in both encodings: direct for the keywords, compact where most bytes start most arms | Backtracking |
 | `unicode_compiled_dfa` | `é[0-9]{2}` | a multi-byte literal, match and find, within 256 states |
+| `unicode_groups_one_read` | `([α-ω]+)\s([0-9]+)`, `<([^>]+)>(x)` | `groups_func` by one read over a lowered program; whole characters crossed 16 bytes at a time in the negated class |
+| `unicode_groups_pass` | `(\pL+)@(\pL+)\.com` | the find, then one forward pass over its match |
 | `unicode_tdfa` | `([α-ω]+)-([0-9]+)` | captures around multi-byte classes on TDFA |
 | `unicode_bt` | `(é.*?b)(c+)` | captures on Backtracking over a lowered program |
 | `unicode_lit_anchor` | `\pL+@example\.com` | the literal-anchored find's backward DFA over the reversed, lowered pattern |

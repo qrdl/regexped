@@ -1,6 +1,6 @@
 # Regexp Engines
 
-Regexped implements four engines: **Compiled DFA**, **DFA**, **TDFA**, and **Backtracking**. The right engine is selected automatically at compile time based on the pattern and the requested function types.
+Regexped implements four engines — **Compiled DFA**, **DFA**, **TDFA** and **Backtracking** — and, for capture groups, the automaton its streams run ([one read](#groups_func-one-read-of-the-text)). The right one is selected automatically at compile time based on the pattern and the requested function types.
 
 ---
 
@@ -9,11 +9,14 @@ Regexped implements four engines: **Compiled DFA**, **DFA**, **TDFA**, and **Bac
 Selection priority (highest first):
 
 0. **No capture pass** — a capture pattern whose ONE group is the whole match, or the match less a literal prefix and suffix (`(a+)$`, `<([^>]+)>`, `([^,]+),`): the find locates the match and the group is read off it, with no capture engine at all (`compile/whole_capture.go`)
-1. **TDFA** — pattern has capture groups AND qualifies for tagged-DFA (no non-greedy quantifiers, no line anchors, no word boundaries, no ambiguous alternations) AND TDFA has ≤ `MaxDFAStates` states AND ≤ `MaxTDFARegs` registers
-2. **Backtracking** — pattern has capture groups but fails the TDFA check
-3. **Compiled DFA** — no captures; minimised DFA has ≤ 256 states (default threshold)
-4. **DFA** — no captures; minimised DFA ≤ `MaxDFAStates` states
-5. **Backtracking** — no captures; DFA exceeds `MaxDFAStates` (fallback for match/find)
+1. **One read**, or **the find and one pass** — a pattern with several capture groups, or one that is not a plain slice of the match, whose capture automaton stays under 4,096 states (16,384 in Unicode mode; a written `max_dfa_states` replaces both): see [groups_func: one read of the text](#groups_func-one-read-of-the-text). Most capture patterns end here
+2. **TDFA** — the capture automaton is over its limit; pattern has capture groups AND qualifies for tagged-DFA (no non-greedy quantifiers, no line anchors, no word boundaries, no ambiguous alternations) AND TDFA has ≤ `MaxDFAStates` states AND ≤ `MaxTDFARegs` registers
+3. **Backtracking** — as 2, but the pattern fails the TDFA check; and every capture pattern but the shortcuts of 0 under `max_dfa_states: 0`
+4. **Compiled DFA** — no captures; minimised DFA has ≤ 256 states (default threshold)
+5. **DFA** — no captures; minimised DFA ≤ `MaxDFAStates` states
+6. **Backtracking** — no captures; DFA exceeds `MaxDFAStates` (fallback for match/find)
+
+The rest of this section is the choice between 2 and 3.
 
 A pattern qualifies for TDFA if it has no:
 - Non-greedy quantifiers (`*?`, `+?`, `??`) anywhere in the pattern
@@ -491,9 +494,70 @@ Sets make the same choice per member, with one difference: see
 
 ---
 
+## groups_func: one read of the text
+
+A `groups_func` runs the automaton a [stream](streaming.md)'s `groups_func` runs: a
+determinized Pike VM whose states hold the live threads in priority order and
+whose transitions move capture positions between registers, WASM locals. It has
+none of the TDFA's exclusions — non-greedy quantifiers, line anchors, word
+boundaries and ambiguous alternations are all states like any other — and it
+never backtracks. It is minimized (Hopcroft). One of two ways serves a pattern
+(`compile/whole_groups.go`; `--verbose=full` prints which, and why, on the
+`groups:` line):
+
+- **One read** (`engine: one read`): the automaton reads the text once from the
+  search position and answers at the first decided match, its groups already in
+  registers. No find runs before it, nothing is read twice, and it keeps nothing
+  between calls: no notes, no search block, no memory that grows with the input.
+  A pattern with this way whose entry has no other export compiles no find at
+  all.
+- **The find, then one pass**: the pattern's ordinary find gives the match's
+  extent, and one forward pass of the *anchored* automaton over that match fills
+  the groups. The pass is told where the match ends, so it keeps no record of
+  one, and which groups a match ending there has is read from a table by the
+  state it ends in and the byte after it. Chosen where the find leaves out text
+  one read would step through:
+  - it scans for a literal inside the match, a bounded distance from its start
+    (`(\d{2}):(\d{2})`: the `:`), or behind a loop (`(\w+)=(\w+)`: the
+    `=`; one read would open an attempt at every word);
+  - every match ends at the end of the text (`(\w+)\.(\w+)$`): one backward
+    pass finds it;
+  - deciding a match's end may take reading any distance past it (`(a*b)|(a)`),
+    where one read would need notes to stay linear and the find has its own.
+
+What makes a read cheap is what makes a stream cheap: while no attempt is alive
+it skips 16 bytes at a time to a byte that can start one, or to the pattern's
+literal; and in a state that loops on nearly every byte (`[^\n]*`, `[^"]*`, a
+run of whole UTF-8 characters) it skips to a byte that leaves the loop. Two more
+things only a whole text allows. A one-read body stops when none of the words
+every match contains (`ERROR` or `WARN` in `(?m)^(\S+) (ERROR|WARN) (.*)`) is in
+the text left: it looks for them at once in a search from the text's start and
+512 bytes into any other, so a text with no match costs about the scan of it.
+And all of the text is there to be read, so no call stops for more input.
+
+**Hints.** Under `prefer-no-match` a one-read body skips to a byte that can start
+a match even where such bytes are common in text. Under `prefer-match` the pass
+crosses runs of whole UTF-8 characters without testing first whether the run is
+long enough to pay.
+
+Fuel (WASM instructions) against the TDFA and Backtracking this replaced, over
+48 capture patterns and logs, CSV, JSON, HTML, headers and prose of 9 bytes to
+16 KB: −70% in total, and no pattern dearer than 5% except on three 64-byte
+no-match texts, by 20 to 64 instructions a call.
+
+A pattern over the state limit, or whose code would be too large, keeps its find
+and the TDFA or Backtracking below; `max_dfa_states: 0` asks for Backtracking.
+
+A streaming `groups_func` makes the same choice, with `max_states` as the limit:
+one read is then the automaton over each chunk as it comes, and the find first is
+the `find_func` stream — the find over the bytes the stream keeps — with the pass,
+or the TDFA or Backtracking, over each match it reports.
+
+---
+
 ## TDFA Engine (Tagged DFA)
 
-**Used for:** `groups_func` — O(n) capture tracking for patterns that qualify.
+**Used for:** `groups_func` where the capture automaton of [one read](#groups_func-one-read-of-the-text) is over its limit and the pattern qualifies — O(n) capture tracking.
 
 **State limit:** the TDFA state count is bounded at compile time (default 1024; adjustable via `CompileOptions.MaxDFAStates`). The register count is also bounded (default 32; adjustable via `CompileOptions.MaxTDFARegs`). Patterns exceeding either limit fall back to Backtracking.
 
@@ -529,7 +593,7 @@ Capture slot values are reconstructed from registers at match acceptance time. T
 
 ## Backtracking Engine (BitState)
 
-**Used for:** `groups_func` when the pattern has captures but is not TDFA-eligible; and `match_func`, `find_func` when the DFA exceeds `MaxDFAStates` states (default 1024).
+**Used for:** `groups_func` when the capture automaton of [one read](#groups_func-one-read-of-the-text) is over its limit and the pattern is not TDFA-eligible; and `match_func`, `find_func` when the DFA exceeds `MaxDFAStates` states (default 1024).
 
 **Complexity:** every call is bounded by the [work budget](#work-budget-and-the-fallback-body): linear work in the fast body before it either finishes or hands over, then O(numInstructions × inputLen) in the memoised fallback body. Space is the fast body's frame stack — claimed at call time and grown with the search for `groups_func`, reserved at compile time for `match_func` and `find_func`; a call that outgrows it is answered by the fallback, whose stack and bitset are sized from the input at call time. The answer is `-2` (unknown) only when linear memory cannot grow far enough for them — never a hang.
 
@@ -901,7 +965,7 @@ body alone, the fallback alone and the two together against Go.
 
 ## Hybrid Modules
 
-When a config entry sets both `match_func`/`find_func` AND `groups_func`, a single WASM module is generated containing both a DFA function (match and/or find) and a groups function (TDFA or Backtracking depending on the pattern), sharing the same memory region.
+When a config entry sets both `match_func`/`find_func` AND `groups_func`, a single WASM module is generated containing both a DFA function (match and/or find) and a groups function (one read, a pass over the match, TDFA or Backtracking, depending on the pattern), sharing the same memory region.
 
 ---
 
@@ -1037,7 +1101,9 @@ character boundary — at an exit byte, before a character the chunk cuts, or
 before the first invalid sequence, which the byte walk then handles. The
 validity check is the three-table SIMD check of Keiser and Lemire. It serves
 the DFA and Compiled DFA find and match bodies, the start-anywhere forward
-pass and the TDFA capture body, in Unicode mode only; byte mode is unchanged.
+pass, the TDFA capture body and the `groups_func` automaton, in Unicode mode
+only; byte mode is unchanged. (The TDFA figures below are the TDFA's own; most
+of these patterns now take [one read or a pass](#groups_func-one-read-of-the-text).)
 The TDFA is not minimized, so there the loop is a group of states with
 identical rows — `[^>]`'s two ASCII ranges give two — and the skip runs where
 the walk enters the group, in the tag-op dispatch's arm of each state that

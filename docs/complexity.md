@@ -34,7 +34,7 @@ bounded by program size × input length.
 | a set's scan pair over such members | work counter, then a union automaton | [Sets](#sets) |
 | `overlapping: true` over long overlapping matches | the answer cache, the program sweep | [Overlapping sets](#overlapping-sets) |
 | unbounded memory for any of the above | sizes per byte, call-time growth, square-root regions, `max_memory`, declining | [Memory](#memory) |
-| a STREAM re-reading the bytes kept past an undecided match (`a\w*z\|a` over `a`×N) | notes over the kept bytes, the `unbounded_buffer` cap | [Streams](#streams) |
+| a STREAM re-reading the bytes kept past an undecided match (`a\w*z\|a` over `a`×N) | a re-reading allowance (`find_func`) or notes over the kept bytes, the `max_input_buffer` cap | [Streams](#streams) |
 
 ## Engines: one call
 
@@ -43,7 +43,14 @@ transition per byte, O(n) per call, no stack. The table is built at compile
 time and bounded by `max_dfa_states`; a pattern over the bound takes another
 engine rather than a larger table.
 
-**TDFA** (`groups_func` where it qualifies): a tagged DFA, also one transition
+**One read** (most `groups_func`s): one transition per byte plus register moves,
+from the search position to the first decided match, at most a bounded number of
+bytes past it; O(n) per call and over a drive, no stack, nothing kept between
+calls. A pattern whose read-past has no bound takes its find — linear by its own
+means, below — and one pass over the match instead
+([engines.md](engines.md#groups_func-one-read-of-the-text)).
+
+**TDFA** (`groups_func` where that automaton is over its limit): a tagged DFA, also one transition
 per byte plus register copies; O(n) per call.
 
 ### Backtracking calls
@@ -287,12 +294,22 @@ matches.
 A [stream](streaming.md) is a drive the module runs itself, chunk by chunk, so
 the same two questions apply: does it re-read, and what does it keep.
 
-- **Read-past.** To decide a match's end a find stream may read past it; the
+- **A `find_func` stream** runs the pattern's whole-input find over the bytes
+  it keeps, and drops the bytes no match can start in any more. A search that
+  begins where an earlier one was already looking reads kept bytes AGAIN. That
+  is paid for from an allowance: 2 bytes for every byte pushed, plus 4,096.
+  Once it is used up the stream waits for more input, or for `finish`, so all
+  its re-reading together stays proportional to the input whatever the text
+  is. The check that says where a match may still start reads backward over
+  the bytes just pushed, and keeps a note per kept byte so that it stops where
+  an earlier check passed the same way.
+- **Read-past, on a `groups_func` and a set's `find`.** To decide a match's end
+  such a stream may read past it; the
   search then restarts at the end and reads those bytes again. A pattern whose
   read-past is BOUNDED (K bytes, reported by `--verbose`) re-reads at most K
   bytes per match: linear. An UNBOUNDED one (`a\w*z|a` over `a`×N: the first
   `a` is decided only when no `z` follows, and the next attempt re-reads the
-  whole tail) would be quadratic. It compiles only with `unbounded_buffer`,
+  whole tail) would be quadratic. It compiles only with `max_input_buffer`,
   and keeps NOTES over the kept bytes, as the whole-input per-search notes
   do: a stream ARMS when its re-read bytes pass 4 × its progress + 64, and
   from then a second copy of the walk stops at every (state, position) it has
@@ -300,11 +317,13 @@ the same two questions apply: does it re-read, and what does it keep.
   grow in ONE request to what the re-read needs, rounded to a power of two
   (growing ×2 per request re-walked the stretch each time: n · log n).
 - **Memory.** A find stream keeps in its input buffer the bytes it may still
-  read again: at most K, or with `unbounded_buffer`, at most that many — past
-  it the stream answers its own error and is dead, so ONE hostile stream
-  cannot take the memory of the others. The notes add about ⌈rows / 8⌉ bytes
-  per kept byte. `max_input_buffer` caps the buffer outright: a push takes
-  what fits. A one-shot stream keeps no input at all.
+  read again: from the earliest open start on a `find_func`, at most K past an
+  undecided match on the others. Where that can grow without end the entry must
+  set `max_input_buffer`; past it the stream answers its own error and is dead,
+  so ONE hostile stream cannot take the memory of the others. A `find_func`
+  stream that waits for its allowance may hold up to twice the limit. The
+  notes add about ⌈rows / 8⌉ bytes per kept byte. A one-shot stream keeps no
+  input at all.
 - **A set's find stream** steps the members whose read-past is bounded
   together, in as few combined automata (products) as fit `max_states` and a
   fixed limit of 65,536 operations on one product's code, which keeps the
@@ -312,7 +331,7 @@ the same two questions apply: does it re-read, and what does it keep.
   also carries the search that would start at the match's end. The other
   members — an unbounded read-past, or a possible empty match in Unicode
   mode — run side by side, each re-reading as a pattern's stream does. An
-  automaton reads at most `set_switch_window` bytes ahead of the one furthest
+  automaton reads at most 4 KiB ahead of the one furthest
   behind, so the bytes the set must keep for the slowest stay bounded by it
   plus the side-by-side members' read-past.
 - **An overlapping set's find stream** reads every byte once and re-reads
@@ -322,7 +341,7 @@ the same two questions apply: does it re-read, and what does it keep.
   is touched again only when its match is reported or it dies. What grows
   with the input is the number of pending starts — a member whose match can
   grow without bound (`b+` over `b`×N) keeps N — at 16 bytes each, capped by
-  `unbounded_buffer`: past it the stream answers pending-starts-cap and is
+  `max_input_buffer`: past it the stream answers pending-starts-cap and is
   dead ([streaming.md](streaming.md#overlapping-sets-pending-starts)).
 - **The caller's keep count is not bounded by regexped.** The bytes a caller
   keeps to print a match — a line never ended, a quote never closed — grow up
@@ -348,9 +367,9 @@ cannot have it.
 | answer cache | a row per position (mask + one end per member) up to 64 MiB, then the square root of the input | allocated by the stub only when the drive asks for it — the call where it would sweep; a drive that never sweeps holds the 48-byte header alone |
 | program sweep | 4 bytes per position per swept member, checkpointed the same way | the end of the same region, after the cache |
 | default state (standalone, raw callers) | what a stub would allocate | grown on first use, reused, regrown to at least twice the size only when a drive needs more |
-| a find stream's input buffer | up to `max_input_buffer`; else the largest chunk pushed plus the kept bytes (≤ K, or ≤ `unbounded_buffer`) | per open stream, held by the stub (a component: by itself) |
-| a find stream's notes | about ⌈rows / 8⌉ per kept byte | once the stream arms |
-| an overlapping set's find stream's notes | 16 bytes per pending start per member, up to `unbounded_buffer` (sized by the compiler when every member's match is bounded) | as starts become pending |
+| a find stream's input buffer | up to `max_input_buffer` (twice that and 8 bytes on a `find_func`); else the largest chunk pushed plus the kept bytes | per open stream, held by the stub (a component: by itself) |
+| a find stream's notes | about ⌈rows / 8⌉ per kept byte | a `find_func`: with its input buffer; the others: once the stream arms |
+| an overlapping set's find stream's notes | 16 bytes per pending start per member, up to `max_input_buffer` (sized by the compiler when every member's match is bounded) | as starts become pending |
 
 - **Call-time growth.** The fallback's memory and every frame stack are placed
   at a scratch base and grown with `memory.grow` when they do not fit — nothing

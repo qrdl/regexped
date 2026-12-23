@@ -1,0 +1,8 @@
+# Unicode mode: groups_func by one read of the text, over the lowered program,
+# whole characters crossed 16 bytes at a time in the negated class.
+patterns:
+  - regexp: '([α-ω]+)\s([0-9]+)'
+    groups_func: uni_one_read
+  - regexp: '<([^>]+)>(x)'
+    groups_func: uni_one_read_chars
+    unicode: true

@@ -30,14 +30,19 @@ func goStreamShared(cfg config.BuildConfig) string {
 	epscVar, epscCase := "", ""
 	if cfg.AnyOverlappingStream() {
 		e := streamErrorNamed(pendingStartsCap)
-		epscVar = fmt.Sprintf("\t// %s: an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.\n\t%s = errors.New(%q)\n",
+		epscVar = fmt.Sprintf("\t// %s: an overlapping set find stream would hold more pending match starts than its max_input_buffer allows. The stream is dead.\n\t%s = errors.New(%q)\n",
 			ns("ErrPendingStartsCap"), ns("ErrPendingStartsCap"), e.msg)
 		epscCase = fmt.Sprintf("\tcase %d:\n\t\treturn %s\n", e.code, ns("ErrPendingStartsCap"))
 	}
-	return streamErrorText("{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
+	if cfg.AnyBatchStream() {
+		e := streamErrorNamed(badBatchSize)
+		epscVar += fmt.Sprintf("\t// %s: a batch size of 0, or one whose results pass 2 GiB; nothing opened.\n\t%s = errors.New(%q)\n",
+			ns("ErrBadBatchSize"), ns("ErrBadBatchSize"), e.msg)
+	}
+	return streamErrorText("{OOM}", fmt.Sprint(abi.BTStackOverflow), "{EOOM}", ns("ErrOutOfMemory"), "{STEPKIND}", ns("StepKind"), "{STEP}", ns("Step"), "{STEPMATCH}", ns("StepMatch"),
 		"{STEPNEED}", ns("StepNeedInput"), "{STEPDONE}", ns("StepDone"), "{SPAN}", ns("StreamSpan"),
 		"{EFIN}", ns("ErrStreamFinished"), "{EFLOOR}", ns("ErrBelowFloor"), "{EPOS}", ns("ErrPositionOverflow"),
-		"{ECAP}", ns("ErrUnboundedBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
+		"{ECAP}", ns("ErrInputBufferCap"), "{ENOW}", ns("ErrRebaseNotNow"), "{EOLD}", ns("ErrAttemptTooOld"),
 		"{ESTATUS}", ns("ErrStreamStatus"), "{STATUS}", streamStatusMsg+streamStatusMsgEnd, "{EPSCVAR}", epscVar, "{EPSCCASE}", epscCase).Replace(`// {STEPKIND} is what a stream's Step yields.
 type {STEPKIND} int
 
@@ -71,8 +76,8 @@ var (
 	{EFLOOR} = errors.New("{MSG:BelowFloor}")
 	// {EPOS}: a position would pass 2^32 - 1; nothing taken: Rebase first.
 	{EPOS} = errors.New("{MSG:PositionOverflow}")
-	// {ECAP}: the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.
-	{ECAP} = errors.New("{MSG:UnboundedBufferCap}")
+	// {ECAP}: the stream would keep more bytes than its max_input_buffer allows. The stream is dead.
+	{ECAP} = errors.New("{MSG:InputBufferCap}")
 	// {ENOW}: Rebase other than on a new stream or after a need-input step with no byte taken since.
 	{ENOW} = errors.New("{MSG:RebaseNotNow}")
 	// {EOLD}: a match attempt has been alive for more than 2 GiB. The stream is dead.
@@ -83,13 +88,15 @@ var (
 
 func rxStreamError(code int32) error {
 	switch code {
+	case {OOM}: // a search that could not get memory
+		return {EOOM}
 	case {CODE:StreamFinished}:
 		return {EFIN}
 	case {CODE:BelowFloor}:
 		return {EFLOOR}
 	case {CODE:PositionOverflow}:
 		return {EPOS}
-	case {CODE:UnboundedBufferCap}:
+	case {CODE:InputBufferCap}:
 		return {ECAP}
 	case {CODE:RebaseNotNow}:
 		return {ENOW}
@@ -302,11 +309,12 @@ func (s *%[4]s) groupsAt(k int) []%[1]s {
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprint(min(sz.MaxInputBuffer.Bytes(), 1<<31-1))
 	}
-	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{E}", fmt.Sprint(entry), "{GROUPSAT}", groupsAt,
+	r := goStreamReplacer(cfg, cfg.ImportModule, f, sz, mc, "{E}", fmt.Sprint(entry), "{GROUPSAT}", groupsAt,
 		"{ITEM}", item, "{WHAT}", what, "{LIMIT}", limit, "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
-		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
+		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+4*entry), "{ABYTES}", fmt.Sprint(((sz.StateBytes+7)/8)*8),
+		"{EBYTES}", fmt.Sprint(4*entry), "{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*entry)), "{EBATCH}", namespaced(cfg, "ErrBadBatchSize"),
 		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
-	src := r.Replace(`//go:wasmimport {IM} {F}_open
+	src := r.Replace(prefixEdit(sz.Batch, `//go:wasmimport {IM} {F}_open
 //go:noescape
 func ffi_{F}_open(a unsafe.Pointer, aSize int32) int32
 
@@ -334,7 +342,7 @@ func ffi_{F}_rebase(a unsafe.Pointer, y int32) int32
 // Close is mandatory.
 type {T} struct {
 	a       [{W}]uint64
-	b       [{E} * {RES}]uint32
+	b       [{E}]uint32
 	i       []byte // I: the bytes the module may still read
 	n       []byte // N: the notes the module asked for
 	started bool
@@ -456,7 +464,7 @@ func (s *{T}) Step() ({STEP}[{ITEM}], error) {
 	}
 	for {
 		r := ffi_{F}_next(s.ap(), unsafe.Pointer(unsafe.SliceData(s.i)), unsafe.Pointer(unsafe.SliceData(s.n)), int32(len(s.n)),
-			unsafe.Pointer(&s.b[0]), {RES})
+			unsafe.Pointer(&s.b[0]), 1)
 		switch {
 		case r == 0:
 			return {STEP}[{ITEM}]{Kind: {STEPNEED}, Keep: uint(s.b[0])}, nil
@@ -489,8 +497,37 @@ func (s *{T}) Close() {
 	s.giveAll()
 }
 
-`)
+`, goBatchEdits...))
 	return strings.NewReplacer("{FIRST}", r.Replace(first), "{KTH}", r.Replace(kth)).Replace(src)
+}
+
+// goBatchEdits make a find stream's template one of an entry with
+// `batch: true`: B holds as many results as the opener says.
+var goBatchEdits = []string{
+	"	b       [{E}]uint32\n", "	b       []uint32 // B: room for a batch of results\n",
+	`func {F}() (*{T}, error) {
+	s := &{T}{}
+	if !s.take({FIXED}) {
+		return nil, {EOOM}
+	}
+`, `func {F}() (*{T}, error) { return {F}_batch(1) }
+
+// {F}_batch opens a stream of {F} that takes up to batch results from the
+// module at a time: fewer calls where there are many matches. Its Step still
+// gives them one by one, and never waits for a batch to fill. {EBATCH} for a
+// batch of 0, or over {MAXBATCH}.
+func {F}_batch(batch uint) (*{T}, error) {
+	if batch == 0 || batch > {MAXBATCH} {
+		return nil, {EBATCH}
+	}
+	s := &{T}{}
+	if !s.take({ABYTES} + int(batch)*{EBYTES}) {
+		return nil, {EOOM}
+	}
+	s.b = make([]uint32, batch*{E})
+`,
+	"unsafe.Pointer(&s.b[0]), 1)", "unsafe.Pointer(&s.b[0]), int32(len(s.b)/{E}))",
+	"	s.i, s.n = nil, nil\n", "	s.i, s.n, s.b = nil, nil, make([]uint32, {E})\n	s.at, s.batch = 0, 0\n",
 }
 
 // genGoIDStream is a set's one-shot stream: the ids its pushes and finish

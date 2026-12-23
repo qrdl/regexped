@@ -21,7 +21,7 @@ import (
 // six exports drive them:
 //
 //   - next runs the automaton furthest behind, up to the WINDOW limit — the
-//     second furthest behind's position plus set_switch_window — so none
+//     second furthest behind's position plus setSwitchWindow — so none
 //     reads far ahead of another (E1 (b)); once every automaton has read
 //     every byte pushed, it asks each in turn, and answers NEED INPUT with
 //     the largest keep count when none has more to say.
@@ -494,8 +494,8 @@ type ssfSub struct {
 // setFindEmit is a streaming set find.
 type setFindEmit struct {
 	export  string
-	perCall int
 	window  uint32
+	batch   bool              // the set's batch: true
 	limit   config.MemorySize // max_input_buffer
 	subs    []ssfSub
 	block   int
@@ -505,8 +505,8 @@ type setFindEmit struct {
 }
 
 func (f *setFindEmit) size() StreamSize {
-	sz := StreamSize{StateBytes: f.block, OutBytes: f.perCall * abi.StreamSetFindEntryBytes, ResultsPerCall: f.perCall,
-		InputMin: f.inMin, MaxInputBuffer: f.limit, NotesMax: f.notes, IDSpace: f.idSpace, Answer: StreamAnswerSetFind}
+	sz := StreamSize{StateBytes: f.block, OutBytes: abi.StreamSetFindEntryBytes,
+		InputMin: f.inMin, MaxInputBuffer: f.limit, NotesMax: f.notes, IDSpace: f.idSpace, Answer: StreamAnswerSetFind, Batch: f.batch}
 	for _, s := range f.subs {
 		if s.side != nil && s.side.unbounded {
 			sz.ArmFlags = append(sz.ArmFlags, int(s.off)+sfbFlags)
@@ -515,11 +515,25 @@ func (f *setFindEmit) size() StreamSize {
 	return sz
 }
 
+// setSwitchWindow is how many bytes one automaton of a set find walks past
+// the others' positions before the next one takes over: enough that the
+// switches cost nothing, little enough to stay in the first-level cache.
+var setSwitchWindow uint32 = 4096
+
+// ForceSetSwitchWindow sets that window for every later compile: a harness's
+// switch, which makes the automata of a set take turns at every byte. It
+// returns the one before.
+func ForceSetSwitchWindow(n uint32) uint32 {
+	was := setSwitchWindow
+	setSwitchWindow = n
+	return was
+}
+
 // buildSetFindEmit lays out sc's streaming find over ss from tableBase.
 func buildSetFindEmit(sc config.SetConfig, ss *streamSet, ids []uint32, idSpace int, tableBase int64) (*setFindEmit, []byte, int64, error) {
 	owner := "set " + strconv.Quote(sc.Name)
 	st := sc.Streaming
-	f := &setFindEmit{export: sc.Find, perCall: st.ResultsPerCallOrDefault(), window: uint32(min(st.SetSwitchWindowBytes(), 1<<31)), //nolint:gosec // capped
+	f := &setFindEmit{export: sc.Find, window: setSwitchWindow, batch: sc.Batch,
 		limit: st.MaxInputBuffer, idSpace: idSpace}
 	at := int32(tableBase) //nolint:gosec // a table address
 	var data []byte
@@ -530,6 +544,7 @@ func buildSetFindEmit(sc config.SetConfig, ss *streamSet, ids []uint32, idSpace 
 		return o
 	}
 	k := 1 // read-past of a product member
+	bounded := 1
 	if ss.overlap != nil {
 		o, d, end, err := buildOverlapEmit(ss.overlap, ids, ss.overlapLabels, owner, st, at)
 		if err != nil {
@@ -584,14 +599,19 @@ func buildSetFindEmit(sc config.SetConfig, ss *streamSet, ids []uint32, idSpace 
 			f.notes = max(f.notes, int64(stride)*int64(fe.maxRecs))
 		}
 		k = max(k, fe.readPast)
+		if fe.unbounded {
+			f.limit = fe.limit
+		} else {
+			bounded = max(bounded, fe.readPast)
+		}
 		f.subs = append(f.subs, ssfSub{side: fe, off: place(fe.blockBytes()), blk: fe.blockBytes(), posOff: sfbPos, flOff: sfbFlags, ftOff: sfbFatal})
 	}
 	f.block = int((off + 7) &^ 7)
 	f.inMin = k + 4
-	if mib := st.MaxInputBuffer; mib.IsSet() && mib.Bytes() < uint64(f.inMin) { //nolint:gosec // a small bound
+	if mib := st.MaxInputBuffer; mib.IsSet() && mib.Bytes() < uint64(bounded+4) { //nolint:gosec // a small bound
 		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING find of it needs "+
 			"(%d bytes it may keep past a match, plus 4); raise max_input_buffer to at least %d, or turn streaming off for it",
-			owner, mib, f.inMin, k, f.inMin)
+			owner, mib, bounded+4, bounded, bounded+4)
 	}
 	return f, appendDataSegment(nil, int32(tableBase), data), int64(at), nil //nolint:gosec // a table address
 }

@@ -8,9 +8,9 @@ sets:
     find: of
     overlapping: true
     regexps: ['[a-z]+', 'a\w*z', '[^\n]*z', 'foo[0-9]+']
-    streaming: {unbounded_buffer: 64MiB}
+    streaming: {max_input_buffer: 64MiB}
   - name: small
     find: smf
     overlapping: true
     regexps: ['[a-z]+', 'foo[0-9]+']
-    streaming: {unbounded_buffer: 4KiB}
+    streaming: {max_input_buffer: 4KiB}

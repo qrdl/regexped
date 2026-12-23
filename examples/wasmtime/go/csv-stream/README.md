@@ -53,9 +53,10 @@ The Makefile installs nothing. Install these first:
   bytes pushed can still be part of a row not reported yet. `csvRows` drops
   the bytes before them and calls `Rebase(Keep)`, so stream positions index
   its kept bytes directly.
-- **A limit on the kept bytes.** A row that never ends keeps every byte of it
-  — kept by `csvRows`, not by the stream. Past 1 MiB the drive stops with an
-  error naming the offset.
+- **A limit on the longest row.** Until a row ends, a match may still start at
+  its first byte, so the stream keeps the row, and so does `csvRows`.
+  `max_input_buffer` is also the limit on that: a longer row ends the stream
+  with an error from `Step`.
 - **`Close` is mandatory**, as for every Go stream and iterator: it gives the
   stream's memory back (to `max_memory`'s count when the config sets one).
 

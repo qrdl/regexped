@@ -139,11 +139,16 @@ var streamErrors = []streamError{
 	{"StreamFinished", abi.StreamFinished, "regexped: the stream is finished: push or finish after finish"},
 	{"BelowFloor", abi.StreamBelowFloor, "regexped: rebase below the stream's floor (the keep count); nothing changed"},
 	{"PositionOverflow", abi.StreamPositionOverflow, "regexped: a stream position would pass 2^32 - 1 (2^32 - 2 on a groups stream); rebase to a lower position"},
-	{"UnboundedBufferCap", abi.StreamUnboundedBufferCap, "regexped: the stream would keep more bytes than its unbounded_buffer allows; the stream is dead"},
+	{"InputBufferCap", abi.StreamInputBufferCap, "regexped: the stream would keep more bytes than its max_input_buffer allows; the stream is dead"},
 	{"RebaseNotNow", abi.StreamRebaseNotNow, "regexped: rebase is allowed only on a new stream or after need-input, before a push takes a byte"},
 	{"AttemptTooOld", abi.StreamAttemptTooOld, "regexped: a match attempt has been alive for more than 2 GiB; the stream is dead"},
-	{"PendingStartsCap", abi.StreamPendingStartsCap, "regexped: the overlapping stream would hold more pending match starts than its unbounded_buffer allows; the stream is dead"},
+	{"PendingStartsCap", abi.StreamPendingStartsCap, "regexped: the overlapping stream would hold more pending match starts than its max_input_buffer allows; the stream is dead"},
+	{badBatchSize, abi.BadBatchSize, "regexped: the batch size is 0, or a batch of that many results passes 2 GiB"},
 }
+
+// badBatchSize is the error of opening a stream with a batch size it cannot
+// take: a config with no `batch: true` stream does not name it.
+const badBatchSize = "BadBatchSize"
 
 // pendingStartsCap is the stream error only an overlapping set find stream
 // answers: a config without one does not name it (cfg.AnyOverlappingStream).
@@ -160,11 +165,12 @@ func streamErrorNamed(name string) streamError {
 }
 
 // streamErrorsOf is streamErrors as cfg's stubs name them: without
-// PendingStartsCap unless cfg has an overlapping set find stream.
+// PendingStartsCap unless cfg has an overlapping set find stream, and without
+// BadBatchSize unless a stream of it takes a batch size.
 func streamErrorsOf(cfg config.BuildConfig) []streamError {
 	var out []streamError
 	for _, e := range streamErrors {
-		if e.name == pendingStartsCap && !cfg.AnyOverlappingStream() {
+		if e.name == pendingStartsCap && !cfg.AnyOverlappingStream() || e.name == badBatchSize && !cfg.AnyBatchStream() {
 			continue
 		}
 		out = append(out, e)

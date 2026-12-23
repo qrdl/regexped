@@ -42,6 +42,7 @@ type witSet struct {
 	// streams: a STREAMING set's capabilities, each a stream resource (no
 	// stateless function, no find resource of the old shape).
 	streams []witSetCap
+	batch   bool // its find takes a batch size
 }
 
 // witSets maps cfg.Sets onto WIT, rejecting anything unrepresentable rather
@@ -72,6 +73,7 @@ func witSets(cfg config.BuildConfig, claimed map[string]witFunc) ([]witSet, erro
 			}
 			seen[kebab] = c.Name
 			if s.Streaming.On {
+				ws.batch = s.Batch
 				ws.streams = append(ws.streams, witSetCap{kebab: kebab, origin: c.Name, field: c.Field, doc: streamDoc(c.Field)})
 				continue
 			}
@@ -167,7 +169,7 @@ func renderWitSets(cfg config.BuildConfig, sets []witSet) string {
 			for _, line := range strings.Split(c.doc, "\n") {
 				fmt.Fprintf(&b, "    /// %s\n", line)
 			}
-			b.WriteString(streamResource(c.kebab, c.field, "set-step", cfg.WasiP3()))
+			b.WriteString(streamResource(c.kebab, c.field, "set-step", cfg.WasiP3(), s.batch))
 		}
 		if s.resource != "" {
 			fmt.Fprintf(&b, `

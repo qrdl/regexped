@@ -116,6 +116,17 @@ var unicodeAll = flag.Bool("unicode-all", false, "with -unicode, also run the al
 // apply: every row, invalid input included, is judged.
 var unicodeOracle = flag.Bool("unicode-oracle", false, "with -unicode: the file's columns are Unicode mode's own answers (make_adjusted -unicode-variants); judge invalid-UTF-8 rows too")
 
+// groupsWay forces the way every groups export fills its groups
+// (compile.CompileOptions.GroupsWay); a pattern the way cannot serve keeps the
+// way that can. Unset, the compiler chooses, which leaves the TDFA and most of
+// Backtracking to the patterns no automaton takes.
+var groupsWay = flag.String("groups-way", "auto", "how a groups export fills its groups: auto = the compiler's choice; engines = the find, then the TDFA or Backtracking; one-read = one read of the text; jump = the find, then one pass over the match")
+
+var groupsWays = map[string]compile.GroupsWay{
+	"auto": compile.GroupsWayAuto, "engines": compile.GroupsWayEngines,
+	"one-read": compile.GroupsWayOneRead, "jump": compile.GroupsWayJump,
+}
+
 // withMode sets the mode -unicode asks for on o.
 func withMode(o compile.CompileOptions) compile.CompileOptions {
 	if *unicodeFlag {
@@ -171,6 +182,10 @@ func main() {
 	// wrong, and RE2's own columns are the oracle.
 	if *unicodeFlag && *highBytes {
 		fmt.Fprintln(os.Stderr, "-unicode and --high-bytes cannot be combined: the ASCII twin is an oracle for byte mode only")
+		os.Exit(2)
+	}
+	if _, ok := groupsWays[*groupsWay]; !ok {
+		fmt.Fprintf(os.Stderr, "--groups-way must be auto, engines, one-read or jump, got %q\n", *groupsWay)
 		os.Exit(2)
 	}
 	switch *searchBlock {
@@ -264,12 +279,12 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 		findMemory *wasmtime.Memory
 
 		// per-pattern groups mode (col 0 captures); nil when not applicable
-		groupsStore       *wasmtime.Store
-		groupsFn          *wasmtime.Func
-		groupsMemory      *wasmtime.Memory
-		numGroups         int
-		groupsIsBacktrack bool // true when backtracking engine is used
-		isCompiledDFA     bool // true when compiled DFA engine is used
+		groupsStore   *wasmtime.Store
+		groupsFn      *wasmtime.Func
+		groupsMemory  *wasmtime.Memory
+		numGroups     int
+		groupsPasses  *int // the counter of the way that fills the groups
+		isCompiledDFA bool // true when compiled DFA engine is used
 
 		// the stream leg (-stream): this pattern's streaming match_func
 		streamMod *streamMatch
@@ -287,6 +302,8 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 		npassCompiledDFA int
 		npassTDFA        int
 		npassBacktrack   int
+		npassOneRead     int // groups by one read of the text
+		npassJump        int // groups by one pass over the find's match
 		npassBTMatchFind int // BT match/find (--force-backtrack)
 		nHighByte        int // rows judged via an ASCII twin (--high-bytes)
 		nAllMatches      int // rows given a synthesised col4 (--all-matches)
@@ -372,7 +389,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			}
 			store, matchFn, memory = nil, nil, nil
 			findFn, findMemory = nil, nil
-			groupsStore, groupsFn, groupsMemory, numGroups, groupsIsBacktrack = nil, nil, nil, 0, false
+			groupsStore, groupsFn, groupsMemory, numGroups, groupsPasses = nil, nil, nil, 0, nil
 			isCompiledDFA = false
 			streamMod, streamFnd, streamGrp = nil, nil, nil
 
@@ -476,6 +493,9 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 			if btFallbackAlways {
 				compileOpts.BTWorkBudget = compile.BTWorkBudgetForceFallback
 			}
+			rep := &compile.Reporter{}
+			compileOpts.Report = rep
+			compileOpts.GroupsWay = groupsWays[*groupsWay]
 			wasmBytes, _, searchSizes, compErr := compile.CompileWithSearchSizes([]config.PatternEntry{re}, tableBase, true, forceGroupsEngine, withMode(compileOpts))
 			if compErr != nil && gateRefusedASCII(pattern, compErr) {
 				nfail += len(testStrings)
@@ -521,8 +541,9 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 				} else {
 					streamFnd = sf
 					streamSt.find.patterns++
+					streamSt.find.took(sf, pattern)
 				}
-				sg, why, serr := compileStreamGroups(engine, pattern, withMode(compile.CompileOptions{}), streamSt.groups.patterns%2 == 1)
+				sg, why, serr := compileStreamGroups(engine, pattern, withMode(compile.CompileOptions{GroupsWay: groupsWays[*groupsWay]}), streamSt.groups.patterns%2 == 1)
 				if serr != nil {
 					return fmt.Errorf("%s:%d: groups stream module for %q: %w", testFile, lineno, pattern, serr)
 				}
@@ -530,6 +551,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 				case sg != nil:
 					streamGrp = sg
 					streamSt.groups.patterns++
+					streamSt.groups.took(sg, pattern)
 					streamSt.capturing++
 				case why != "":
 					streamSt.groups.skipped[why] += len(testStrings)
@@ -566,7 +588,16 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 				groupsFn = inst.GetFunc(store, "groups")
 				groupsStore = store
 				groupsMemory = memory
-				groupsIsBacktrack = forceBacktrack || (engineType == compile.EngineBacktrack)
+				switch way := rep.Patterns[0].GroupsWay; {
+				case way == compile.GroupsWayOneRead:
+					groupsPasses = &npassOneRead
+				case way == compile.GroupsWayJump:
+					groupsPasses = &npassJump
+				case forceBacktrack || engineType == compile.EngineBacktrack:
+					groupsPasses = &npassBacktrack
+				default:
+					groupsPasses = &npassTDFA
+				}
 				if p2, p2Err := syntax.Parse(pattern, syntax.Perl); p2Err == nil {
 					numGroups = p2.MaxCap() + 1
 				}
@@ -976,11 +1007,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 					}
 					if endMatch && slotsMatch {
 						npass++
-						if groupsIsBacktrack {
-							npassBacktrack++
-						} else {
-							npassTDFA++
-						}
+						*groupsPasses++
 						if verbose {
 							fmt.Printf("PASS %s:%d pattern=%q input=%q (groups)\n", testFile, lineno, pattern, text)
 						}
@@ -1146,11 +1173,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 					}
 					if endMatch && slotsMatch {
 						npass++
-						if groupsIsBacktrack {
-							npassBacktrack++
-						} else {
-							npassTDFA++
-						}
+						*groupsPasses++
 						if verbose {
 							fmt.Printf("PASS %s:%d pattern=%q input=%q (groups-find)\n", testFile, lineno, pattern, text)
 						}
@@ -1240,11 +1263,7 @@ func run(testFile string, verbose bool, maxErrors int, validateGo bool, validate
 						}
 					} else {
 						npass++
-						if groupsIsBacktrack {
-							npassBacktrack++
-						} else {
-							npassTDFA++
-						}
+						*groupsPasses++
 						if verbose {
 							fmt.Printf("PASS %s:%d pattern=%q input=%q (groups-exhaust)\n", testFile, lineno, pattern, text)
 						}
@@ -1293,6 +1312,9 @@ done:
 		if streamSt.drives == 0 || streamSt.find.drives == 0 {
 			return errors.New("-stream: no match_func or find_func stream was driven")
 		}
+		if n := len(streamSt.find.late) + len(streamSt.groups.late); *streamLateMax >= 0 && n > *streamLateMax {
+			return fmt.Errorf("-stream: %d streams may give a match late, over -stream-late-max %d", n, *streamLateMax)
+		}
 		if streamSt.capturing > 0 && streamSt.groups.drives == 0 {
 			return fmt.Errorf("-stream: %d patterns have a capture group, and no groups_func stream was driven", streamSt.capturing)
 		}
@@ -1313,6 +1335,8 @@ done:
 	fmt.Printf("  %-38s %d\n", "Compiled DFA:", npassCompiledDFA)
 	fmt.Printf("  %-38s %d\n", "TDFA:", npassTDFA)
 	fmt.Printf("  %-38s %d\n", "Backtrack:", npassBacktrack)
+	fmt.Printf("  %-38s %d\n", "groups, one read:", npassOneRead)
+	fmt.Printf("  %-38s %d\n", "groups, one pass over the match:", npassJump)
 	if npassBTMatchFind > 0 {
 		fmt.Printf("  %-38s %d\n", "Backtrack (match/find):", npassBTMatchFind)
 	}

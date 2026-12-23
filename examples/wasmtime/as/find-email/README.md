@@ -1,6 +1,6 @@
 # find-email — email extraction with AssemblyScript
 
-Finds all email addresses in strings and parses each into `user` and `domain` named capture groups using the **TDFA engine**.
+Finds all email addresses in strings and parses each into `user` and `domain` named capture groups.
 
 ## Prerequisites
 

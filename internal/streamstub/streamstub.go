@@ -265,13 +265,20 @@ type FindOptions struct {
 	// Limit caps the input buffer (max_input_buffer; 0: the entry's own, or
 	// none), so a push may take only part of its chunk.
 	Limit int
-	// Cap is the results buffer's entries next is handed (0: the export's
-	// results_per_call).
+	// Fixed: a caller that hands over buffers which never grow — an input buffer
+	// of size.InputMin bytes, notes of size.NotesFixed().
+	Fixed bool
+	// Cap is the results buffer's entries next is handed: a batch size (0: 1,
+	// what a stream opened without one takes).
 	Cap int
 	// Armed arms the stream's notes from its first byte (a harness's switch,
 	// abi.StreamFindArmed; a stub never sets it): an unbounded find then asks
 	// for N at its first next and walks with notes throughout.
 	Armed bool
+	// NoAllowance: a find_func stream never waits for its re-reading credit
+	// (abi.StreamFindNoAllowance), so every match comes as soon as it is
+	// decided. NoCredit: it starts with none, so it waits often.
+	NoAllowance, NoCredit bool
 	// MoveNotes hands N over at a NEW address before every next, the old
 	// one scribbled over (the module must hold no address of N either).
 	MoveNotes bool
@@ -315,11 +322,13 @@ func OpenFind(m Module, name string, size compile.StreamSize, alloc Alloc, opts 
 	if size.OneShot {
 		return nil, fmt.Errorf("streamstub: %s is a one-shot stream", name)
 	}
-	s := &Find{m: m, name: name, size: size, alloc: alloc, opts: opts, cap: size.ResultsPerCall}
+	s := &Find{m: m, name: name, size: size, alloc: alloc, opts: opts, cap: 1}
 	if opts.Cap > 0 {
 		s.cap = opts.Cap
 	}
-	if s.limit = opts.Limit; s.limit == 0 && size.MaxInputBuffer.IsSet() {
+	if s.limit = opts.Limit; opts.Fixed {
+		s.limit = size.InputMin
+	} else if s.limit == 0 && size.MaxInputBuffer.IsSet() {
 		s.limit = int(size.MaxInputBuffer.Bytes()) //nolint:gosec // a configured size
 	}
 	var err error
@@ -347,6 +356,19 @@ func OpenFind(m Module, name string, size compile.StreamSize, alloc Alloc, opts 
 			binary.LittleEndian.PutUint32(mem[at:], binary.LittleEndian.Uint32(mem[at:])|abi.StreamFindArmed)
 		}
 	}
+	if at := int(s.a) + size.CreditOff; size.CreditOff > 0 {
+		mem := m.Mem()
+		if opts.NoCredit {
+			binary.LittleEndian.PutUint32(mem[at:], 0)
+		}
+		if opts.NoAllowance {
+			at = int(s.a) + abi.StreamFindFlagsOff
+			binary.LittleEndian.PutUint32(mem[at:], binary.LittleEndian.Uint32(mem[at:])|abi.StreamFindNoAllowance)
+		}
+	}
+	if n := size.NotesFixed(); opts.Fixed && n > 0 {
+		return s, s.placeNotes(int(n))
+	}
 	return s, nil
 }
 
@@ -371,7 +393,7 @@ func (s *Find) Notes() []byte { return s.m.Mem()[s.n : int(s.n)+s.nCap] }
 // start and the rest left as realloc leaves it — here scribbled over, since
 // the module clears what it uses.
 func (s *Find) notes(size int) error {
-	if size <= s.nCap || int64(size) > s.size.NotesMax {
+	if size <= s.nCap || int64(size) > s.size.NotesMax || s.opts.Fixed {
 		return fmt.Errorf("%s_next: WANT NOTES of %d bytes, holding %d, the most %d", s.name, size, s.nCap, s.size.NotesMax)
 	}
 	return s.placeNotes(size)

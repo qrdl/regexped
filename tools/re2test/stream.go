@@ -26,7 +26,9 @@ import (
 
 var streamFlag = flag.Bool("stream", false, "also drive every pattern's match_func as a STREAM (its streaming exports), every cut and 1-byte chunks, against the whole-input match export")
 
-// streamUnbounded is the unbounded_buffer every stream leg gives its entries:
+var streamLateMax = flag.Int("stream-late-max", -1, "with -stream: fail when more find_func streams than this may give a match later than it is certain (-1: any number)")
+
+// streamUnbounded is the max_input_buffer every stream leg gives its entries:
 // larger than any corpus input, so a pattern that needs it compiles and the
 // cap is never reached here (A8 "Test setup" 1).
 var streamUnbounded = func() config.MemorySize {
@@ -45,7 +47,8 @@ type streamMatch struct {
 	fns      map[string]*wasmtime.Func
 	size     compile.StreamSize
 	embedded bool
-	base     int32 // the first byte of memory 0 the drives may use
+	scratch  *wasmtime.Global // a standalone module's regexped:scratch_base, nil without one
+	base     int32            // the first byte of memory 0 the drives may use
 	cur      int32
 }
 
@@ -74,6 +77,11 @@ type findStats struct {
 	// match by an oracle that is not the stream's automaton; extentRows: a
 	// groups stream's rows of them judged on each match's extent alone.
 	allRows, extentRows int
+	// jump: the patterns whose stream runs the whole-input find.
+	jump int
+	// late: streams that do, whose matches may come later than they are
+	// certain (StreamSize.LateBy): a check that is loosened or missing.
+	late []string
 }
 
 func newStreamStats() *streamStats {
@@ -90,6 +98,16 @@ func (s *streamStats) print() {
 	s.groups.print("groups_func")
 }
 
+// took counts sf, pattern's stream.
+func (s *findStats) took(sf *streamFind, pattern string) {
+	if sf.jump {
+		s.jump++
+	}
+	if sf.size.LateBy != 0 {
+		s.late = append(s.late, pattern)
+	}
+}
+
 func (s *findStats) print(field string) {
 	fmt.Printf("Stream leg (%s): %d patterns, %d rows, %d drives: %d pass, %d fail\n",
 		field, s.patterns, s.rows, s.drives, s.pass, s.fail)
@@ -100,6 +118,10 @@ func (s *findStats) print(field string) {
 	}
 	fmt.Printf("  unbounded read-past (notes): %d rows; drives armed by the module's judge: %d; drives whose notes grew: %d\n",
 		s.unboundedRows, s.armedByJudge, s.notesGrew)
+	fmt.Printf("  patterns whose stream runs the whole-input find: %d\n", s.jump)
+	if s.jump > 0 {
+		fmt.Printf("  patterns whose matches may come late (a loosened or missing check): %d %q\n", len(s.late), s.late[:min(len(s.late), 5)])
+	}
 	for k, v := range s.skipped {
 		fmt.Printf("  stream skipped: %-40s %d rows\n", k, v)
 	}
@@ -109,7 +131,7 @@ func (s *findStats) print(field string) {
 // an embedded module; nil with a skip reason when it does not compile.
 func compileStreamMatch(engine *wasmtime.Engine, pattern string, opts compile.CompileOptions, embedded bool) (*streamMatch, string, error) {
 	re := config.PatternEntry{Regexp: pattern, MatchFunc: "smatch",
-		Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamUnbounded}}
+		Streaming: config.StreamingConfig{On: true, MaxInputBuffer: streamUnbounded}}
 	return compileStream(engine, re, "match_func", "smatch", opts, embedded)
 }
 
@@ -152,6 +174,9 @@ func compileStream(engine *wasmtime.Engine, re config.PatternEntry, field, name 
 	if !embedded {
 		sm.mem = sm.inst.GetExport(sm.store, "memory").Memory()
 		sm.base = int32((top + 65535) &^ 65535) //nolint:gosec // a small table top
+		if g := sm.inst.GetExport(sm.store, abi.ScratchBaseExport); g != nil {
+			sm.scratch = g.Global()
+		}
 	}
 	for _, n := range config.StreamExportNames(field, name) {
 		f := sm.inst.GetFunc(sm.store, n)
@@ -170,6 +195,11 @@ func (sm *streamMatch) Call(fn string, args ...int32) (int64, error) {
 	in := make([]interface{}, len(args))
 	for i, a := range args {
 		in[i] = a
+	}
+	if sm.scratch != nil {
+		if err := sm.scratch.Set(sm.store, wasmtime.ValI32((sm.cur+7)&^7)); err != nil {
+			return 0, err
+		}
 	}
 	r, err := sm.fns[fn].Call(sm.store, in...)
 	if err != nil {

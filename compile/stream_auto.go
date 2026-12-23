@@ -210,7 +210,7 @@ type sfBuilder struct {
 // buildStreamFind builds the streaming find automaton of rp — anchored, a
 // PREFIX match: one attempt, from position 0 — within limit states.
 func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, error) {
-	return buildStreamAuto(rp, limit, anchored, false, 0)
+	return buildStreamAuto(rp, limit, streamAutoOpts{anchored: anchored})
 }
 
 // buildStreamOverlap builds a member's automaton for an OVERLAPPING set find
@@ -219,7 +219,7 @@ func buildStreamFind(rp resolvedProg, limit int, anchored bool) (*streamAuto, er
 // an attempt may start anywhere. Start state ctx is state ctx (0 … 3), and no
 // transition leads back to one.
 func buildStreamOverlap(rp resolvedProg, limit int) (*streamAuto, error) {
-	return buildStreamAuto(rp, limit, true, true, 0)
+	return buildStreamAuto(rp, limit, streamAutoOpts{anchored: true, overlap: true})
 }
 
 // buildStreamGroups builds the streaming GROUPS automaton of rp: its find
@@ -235,7 +235,7 @@ func buildStreamOverlap(rp resolvedProg, limit int) (*streamAuto, error) {
 // pending start's empty match (Unicode mode, uE) has FIXED slots: the start's
 // closure between two bytes of kind other, taken once here.
 func buildStreamGroups(rp resolvedProg, limit, groups int) (*streamAuto, error) {
-	return buildStreamAuto(rp, limit, false, false, 2*(groups-1))
+	return buildStreamAuto(rp, limit, streamAutoOpts{nslots: 2 * (groups - 1)})
 }
 
 // search names what d searches for, in an error: "groups search" for a GROUPS
@@ -247,9 +247,21 @@ func (d *streamAuto) search() string {
 	return "find"
 }
 
-// buildStreamAuto is buildStreamFind, with nslots capture slots (a groups
-// automaton) when not 0.
-func buildStreamAuto(rp resolvedProg, limit int, anchored, overlap bool, nslots int) (*streamAuto, error) {
+// streamAutoOpts says which automaton buildStreamAuto builds.
+type streamAutoOpts struct {
+	anchored bool // one attempt
+	overlap  bool // …from a start state per kind of the byte before (buildStreamOverlap)
+	nslots   int  // capture slots 2…: a groups automaton
+	// once: a search that ends at its first match (whole_groups.go), so no
+	// state for the search after one: the guard, and a start inside a
+	// character.
+	once bool
+}
+
+// buildStreamAuto builds one of the streaming automata of rp within limit
+// states.
+func buildStreamAuto(rp resolvedProg, limit int, o streamAutoOpts) (*streamAuto, error) {
+	anchored, overlap, nslots := o.anchored, o.overlap, o.nslots
 	prog := rp.prog
 	d := &streamAuto{prog: prog, unicode: rp.unicode(), anchored: anchored, nslots: nslots}
 	b := &sfBuilder{d: d, dom: newDomProg(prog), idx: map[string]int32{}, walk: newProgWalk(prog), limit: limit}
@@ -307,8 +319,11 @@ func buildStreamAuto(rp resolvedProg, limit int, anchored, overlap bool, nslots 
 		for ctx := int8(0); ctx < 4; ctx++ {
 			for g := 0; g < 2; g++ {
 				for u := u8State(0); u < u8States; u++ {
-					if u != 0 && !d.uE {
-						d.restart[ctx][g][u] = d.restart[ctx][g][0]
+					if u != 0 && (!d.uE || o.once) || g == 1 && o.once {
+						d.restart[ctx][g][u] = d.restart[ctx][0][0]
+						if g == 1 && !o.once {
+							d.restart[ctx][g][u] = d.restart[ctx][g][0]
+						}
 						continue
 					}
 					id, err := b.add(&sfState{ctx: ctx, searching: true, guard: g == 1, u8: u})

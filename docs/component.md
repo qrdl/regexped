@@ -633,9 +633,9 @@ resource error-lines {
 | `scan_all`, `match_all` | `record ids-push { found: list<u32>, complete: bool }` | `list<u32>` | — | — |
 
 `error-code` gains the stream cases — `stream-finished`, `below-floor`,
-`position-overflow`, `unbounded-buffer-cap`, `rebase-not-now`,
+`position-overflow`, `input-buffer-cap`, `rebase-not-now`,
 `attempt-too-old`, `pending-starts-cap` where an overlapping set's `find`
-streams, and `input-closed` under `wasi: 0.3.0` — ONLY in a config that streams: a non-streaming config's WIT
+streams, `bad-batch-size` where a streaming entry has `batch: true`, and `input-closed` under `wasi: 0.3.0` — ONLY in a config that streams: a non-streaming config's WIT
 and component are unchanged. The component holds every stream's memory itself,
 on its own heap, and frees it when the resource is dropped (a find stream's
 input and notes as soon as `next` answers `done` or an error).
@@ -649,13 +649,16 @@ themselves. `push` then copies what it takes once more, into the stream's own
 buffer: the canonical ABI tells the allocator only a size, not which stream
 the bytes are for, so the lowered block cannot be the buffer.
 
-A find stream's `next` returns a LIST of results, one crossing per call: at
-the default `results_per_call: 1`, one per match. It allocates nothing — the
-list is the stream's own results buffer, valid until the next call on the
-stream (a WIT consumer's bindings copy it out on return); a `groups_func`
-stream's lists are lowered into an area of its own of
-`results_per_call × (8 + 12 × groups)` bytes, allocated with the stream. Raise
-`results_per_call` for match-dense input.
+A find stream's `next` returns a LIST of results, one crossing per call: one
+per match, or up to the BATCH SIZE of a stream whose entry has `batch: true`.
+That size is an argument of the stream's constructor, a `u32`; a constructor
+cannot fail, so for a size of 0, or one whose results pass 2 GiB, the first
+`next` answers `bad-batch-size` and the stream is dead. `next` allocates
+nothing: its list is the stream's own results buffer, valid until the next call
+on the stream (a WIT consumer's bindings copy it out on return). A
+`groups_func` stream's list is FLAT — every group of the first match, then
+every group of the second, and so on, each match the same number of groups,
+group 0 first.
 
 ### `wasi: 0.3.0`: the input through a `stream<u8>`
 

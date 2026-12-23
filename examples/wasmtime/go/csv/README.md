@@ -3,7 +3,7 @@
 Reads a CSV file with three columns (ID, name, email) from stdin. Uses two regexp patterns:
 
 - **`find_csv_row`** (DFA find) — counts all rows with three columns, including those with an invalid email
-- **`parse_csv_row`** (TDFA named groups) — extracts `id`, `name`, and `email` from rows that pass email validation
+- **`parse_csv_row`** (named groups) — extracts `id`, `name`, and `email` from rows that pass email validation
 
 ## Prerequisites
 

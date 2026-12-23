@@ -89,7 +89,7 @@ func compileSetStream(sc setTestCase) (*setStreamCompiled, error) {
 		return nil, err
 	}
 	set := config.SetConfig{Name: "s", Patterns: config.PatternSelector{All: true}, Find: "s_find", ScanAny: "s_scan_any", ScanAll: "s_scan_all",
-		Streaming: config.StreamingConfig{On: true, UnboundedBuffer: u}}
+		Streaming: config.StreamingConfig{On: true, MaxInputBuffer: u}}
 	w, top, sizes, err := compile.CompileFileWithSearchSizes(config.BuildConfig{Patterns: entries, Sets: []config.SetConfig{set}})
 	if err != nil {
 		return nil, err

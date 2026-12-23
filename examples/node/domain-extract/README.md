@@ -1,6 +1,6 @@
 # node — domain extraction from URLs
 
-Reads text from stdin and prints the domain of every URL found, one per line. Uses **TDFA named groups** to extract just the `host` capture group.
+Reads text from stdin and prints the domain of every URL found, one per line. Uses **named groups** to extract just the `host` capture group.
 
 See [docs/node.md](../../docs/node.md) for the full guide.
 

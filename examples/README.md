@@ -31,8 +31,8 @@ arrives and never has to be in memory whole (`streaming:` in the config; see
   async generator) and `node/secrets-stream` (async Rust on Node.js through
   components). Each sets `max_input_buffer` and pushes the rest of a chunk a
   push did not take; the three that print matched text keep only the bytes
-  the stream's keep count names, rebase the stream there, and stop past a
-  limit on them.
+  the stream's keep count names and rebase the stream there; a line longer than
+  `max_input_buffer` ends the stream with an error.
 - **one-shot stream** — `match_func`, a set's `scan_*` and `match_*`: each
   chunk is scanned where it is and nothing is kept, and the answer is an id
   or an end, with no position. `wasmtime/go/secrets-gate` streams a set's

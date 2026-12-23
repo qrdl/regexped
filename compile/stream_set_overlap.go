@@ -31,7 +31,7 @@ import (
 //   - two groups that step into one state merge (a per-state stamp).
 //
 // N grows on demand (WANT NOTES, the stub copies the old nodes); a stream that
-// needs more than NotesMax — unbounded_buffer, when a member can keep starts
+// needs more than NotesMax — max_input_buffer, when a member can keep starts
 // alive for ever — answers abi.StreamPendingStartsCap. Results come as soon as
 // they are decided, in no particular order. Nothing is re-read, so the module
 // needs no byte behind the read position; the keep count is the oldest
@@ -238,15 +238,15 @@ func buildOverlapEmit(autos []*streamAuto, ids []uint32, labels []string, owner 
 	}
 	minNotes := int64(16 * (2 + 2*nm + 2*len(o.late)))
 	if len(unb) > 0 {
-		if !st.UnboundedBuffer.IsSet() {
+		if !st.MaxInputBuffer.IsSet() {
 			return nil, nil, 0, fmt.Errorf("%s: an OVERLAPPING streaming find keeps every match start not yet decided, and %s can keep an unbounded number of them "+
-				"(each takes 16 bytes until its match is decided); add streaming: {unbounded_buffer: %s} to this set (the most bytes those starts may take: "+
-				"a stream that needs more fails), or turn streaming off for it", owner, memberList(unb), config.UnboundedBufferHint)
+				"(each takes 16 bytes until its match is decided); add streaming: {max_input_buffer: %s} to this set (the most bytes those starts may take: "+
+				"a stream that needs more fails), or turn streaming off for it", owner, memberList(unb), config.InputBufferHint)
 		}
-		o.notes = int64(min(st.UnboundedBuffer.Bytes(), 1<<31-16)) &^ 15 //nolint:gosec // capped
+		o.notes = int64(min(st.MaxInputBuffer.Bytes(), 1<<31-16)) &^ 15 //nolint:gosec // capped
 		if o.notes < minNotes {
-			return nil, nil, 0, fmt.Errorf("%s: streaming: {unbounded_buffer: %s} is below the %d bytes an OVERLAPPING streaming find of it needs "+
-				"(the starts one byte can add, 16 bytes each); raise unbounded_buffer to at least %d", owner, st.UnboundedBuffer, minNotes, minNotes)
+			return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes an OVERLAPPING streaming find of it needs "+
+				"(the starts one byte can add, 16 bytes each); raise max_input_buffer to at least %d", owner, st.MaxInputBuffer, minNotes, minNotes)
 		}
 	} else {
 		o.notes = int64(16 * (2 + sumLive + 2*nm + 2*len(o.late)))

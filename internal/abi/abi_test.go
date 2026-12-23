@@ -197,7 +197,7 @@ func TestSearchBlockLayout(t *testing.T) {
 // -9 to -11 internal), so a stub can map each to its own error.
 func TestStreamCodesAreDistinct(t *testing.T) {
 	codes := []int{StreamComplete, StreamBlockTooSmall, StreamFinished, StreamBelowFloor, StreamPositionOverflow,
-		StreamUnboundedBufferCap, StreamRebaseNotNow, StreamAttemptTooOld}
+		StreamInputBufferCap, StreamRebaseNotNow, StreamAttemptTooOld, StreamPendingStartsCap, BadBatchSize}
 	seen := map[int]bool{BTStackOverflow: true, -3: true, OverlapCacheMalformed: true, -5: true,
 		OverlapCacheOutOfOrder: true, OverlapCacheWanted: true, -9: true, -10: true, -11: true}
 	for _, c := range codes {
@@ -212,5 +212,23 @@ func TestStreamCodesAreDistinct(t *testing.T) {
 	// A groups_func result with only group 0 is a find result.
 	if StreamGroupsEntryBytes(1) != StreamFindEntryBytes || StreamGroupsEntryBytes(3) != 24 {
 		t.Errorf("groups entries: %d, %d", StreamGroupsEntryBytes(1), StreamGroupsEntryBytes(3))
+	}
+}
+
+// TestMaxBatch: the documented limits of a batch size, for a find result
+// (8 bytes), a set find result (12) and a groups result (8 per group): the
+// largest count whose results still fit in 2^31 - 1 bytes.
+func TestMaxBatch(t *testing.T) {
+	for _, c := range []struct {
+		entry int
+		want  uint32
+	}{{8, 268435455}, {12, 178956970}, {8 * 3, 89478485}} {
+		got := MaxBatch(c.entry)
+		if got != c.want {
+			t.Errorf("MaxBatch(%d) = %d, want %d", c.entry, got, c.want)
+		}
+		if n := (uint64(got) + 1) * uint64(c.entry); n < 1<<31 {
+			t.Errorf("MaxBatch(%d) = %d is not the largest: one more takes %d bytes", c.entry, got, n)
+		}
 	}
 }

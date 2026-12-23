@@ -2294,6 +2294,7 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 			Report:                    rep,
 			BTWorkBudget:              over.BTWorkBudget, // test-only overrides, as below
 			BTStackStart:              over.BTStackStart,
+			GroupsWay:                 over.GroupsWay,
 			searchSizes:               over.searchSizes,
 			Component:                 comp.Component,
 			ComponentPackage:          comp.ComponentPackage,
@@ -2316,6 +2317,7 @@ func compileFileComponentReport(cfg config.BuildConfig, output string, over Comp
 		// Test-only overrides (CompileFileOpts); zero everywhere else.
 		BTWorkBudget: over.BTWorkBudget,
 		BTStackStart: over.BTStackStart,
+		GroupsWay:    over.GroupsWay,
 	}
 	if !standalone {
 		opts.tableMemIdx = 1
@@ -2874,6 +2876,8 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		slotStreamFindNext:        setTypeI32x6ToI32,
 		slotStreamFindFinish:      byte(streamI32TypeIdx),
 		slotStreamFindRebase:      setTypeI32I32ToI32,
+		slotStreamJumpScan:        setTypeI32x3ToI32,
+		slotStreamJumpDecide:      setTypeI32x3ToI32,
 		slotStreamSubOpen:         setTypeI32I32ToI32,
 		slotStreamSubDiscardable:  byte(streamI32TypeIdx),
 		slotStreamSubPush:         setTypeI32x3ToI32,
@@ -3228,7 +3232,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		cs_bytes = p.appendStartAnywhereBodies(cs_bytes, base)
 		if p.captureBody != nil {
 			cs_bytes = p.appendCaptureBodies(cs_bytes, base+captureOff)
-			if !p.anchored {
+			if p.hasGroupsWrapper() {
 				wrapperTableMemIdx := 0
 				if !standalone {
 					wrapperTableMemIdx = 1
@@ -3245,7 +3249,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		}
 		if p.batchGroupsExport != "" {
 			if p.anchored {
-				cs_bytes = appendBatchLitChainGroupsWrapperCodeEntry(cs_bytes, base+captureOff, p.numGroups, p.outGroups(), p.captureFromMode)
+				cs_bytes = appendBatchLitChainGroupsWrapperCodeEntry(cs_bytes, base+captureOff, p.numGroups, p.outGroups(), p.captureFromMode, p.minLen)
 			} else {
 				batchTableMemIdx := 0
 				if !standalone {
@@ -3283,7 +3287,7 @@ func assembleModuleWithSets(patterns []*compiledPattern, sets []*compiledSet, me
 		if p.stream != nil {
 			opts.owners.markStream(len(cs_bytes), p.ownerName())
 		}
-		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base)
+		cs_bytes = p.appendStreamBodies(cs_bytes, tableMemIdxFor(standalone), base, globals)
 	}
 	// Set function bodies: find fn (if any), anchored match fn (if any), suffix DFA fns, prefix DFA fns.
 	tableMemIdx := 0

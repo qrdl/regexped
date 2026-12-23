@@ -75,8 +75,7 @@ set a hint or not.
   grow, by up to a fifth (`\p{Cyrillic}+`: 6.3 → 7.4 KB).
 
 **`prefer-no-match` targets:**
-- A first-byte set of roughly 17–64 distinct bytes in `find_func` mode (or
-  the equivalent shared step inside a non-anchored `groups_func`) — e.g.
+- A first-byte set of roughly 17–64 distinct bytes in `find_func` mode — e.g.
   `[a-zA-Z]{8,}`, `[a-zA-Z0-9_]{n,}`. Forces a
   SIMD-driven scan that pays off when most of the input isn't in that byte
   class, with a runtime fallback if the input turns out to be dense in it
@@ -102,6 +101,14 @@ set a hint or not.
   input is outside the patterns' opening byte classes: large on binary,
   structured, or non-ASCII-heavy data, and self-disabling on input that is
   dense in them.
+
+**A `groups_func`** takes these through its find, where it has one. Where it reads
+the text once with no find
+([engines.md](engines.md#groups_func-one-read-of-the-text)), `prefer-no-match`
+makes it skip to a byte that can start a match even where such bytes are common
+in text (`(\S+)=([0-9]+)`), and `prefer-match` changes nothing; where it is a
+find and a pass over the match, `prefer-match` crosses runs of whole UTF-8
+characters without first testing that the run is long.
 
 **Both hints also choose a `find_func` pattern's find** when the pattern is not
 provably linear — see

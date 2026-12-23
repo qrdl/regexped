@@ -13,11 +13,6 @@ import (
 	"os"
 )
 
-// limit is the most bytes kept for one row: a row that never ends would
-// otherwise keep growing (the stream stores none of those bytes; csvRows
-// does).
-const limit = 1 << 20
-
 func main() {
 	quiet := len(os.Args) > 1 && os.Args[1] == "-q"
 
@@ -42,7 +37,7 @@ func main() {
 	}()
 
 	total, valid := 0, 0
-	for ev := range csvRows(in, limit) {
+	for ev := range csvRows(in) {
 		if ev.Err != nil {
 			fmt.Fprintln(os.Stderr, "csv-stream:", ev.Err)
 			os.Exit(2)
@@ -82,9 +77,10 @@ type rowEvent struct {
 // row on the channel it returns, closing it at the end. It keeps the bytes a
 // row not reported yet can start in — the last `keep` bytes at each NEED
 // INPUT — and rebases the stream so position 0 is the first of them, so
-// positions index the kept bytes directly. More than limit kept bytes is an
-// error.
-func csvRows(in <-chan []byte, limit int) <-chan rowEvent {
+// positions index the kept bytes directly. A row longer than the config's
+// max_input_buffer is an error from Step, so the kept bytes never grow past
+// twice that.
+func csvRows(in <-chan []byte) <-chan rowEvent {
 	out := make(chan rowEvent)
 	go func() {
 		defer close(out)
@@ -120,10 +116,6 @@ func csvRows(in <-chan []byte, limit int) <-chan rowEvent {
 			}
 			// NEED INPUT: only the last Keep bytes can still be part of a row.
 			keep := int(st.Keep)
-			if keep > limit {
-				fail(fmt.Errorf("a row longer than %d bytes at offset %d", limit, origin+uint64(len(kept)-keep)))
-				return
-			}
 			drop := len(kept) - keep
 			kept = append(kept[:0], kept[drop:]...)
 			origin += uint64(drop)

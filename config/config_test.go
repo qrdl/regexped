@@ -1960,3 +1960,11 @@ func TestLoadChecksUTF8AndRegexpSyntax(t *testing.T) {
 		}
 	}
 }
+
+// TestMemorySizeOf: a size built from a number reads back as that number.
+func TestMemorySizeOf(t *testing.T) {
+	m := MemorySizeOf(65536)
+	if !m.IsSet() || m.Bytes() != 65536 || m.String() != "65536" {
+		t.Errorf("MemorySizeOf(65536) = %+v (%q)", m, m)
+	}
+}

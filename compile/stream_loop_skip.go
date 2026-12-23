@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -45,6 +46,13 @@ import (
 // of the state on every byte cost url-find +14% on text with no URL in it —
 // and a stream resumed inside a loop walks one byte before it skips again.
 //
+// In Unicode mode a skip may cross WHOLE CHARACTERS (loopSkip.utf8): the
+// ASCII bytes of the loop lead where T says, and every valid character of two
+// to four bytes leads, from every state of the run, to one state U — by quiet
+// steps, or in a RECORD skip by quiet steps and records, one at least. Without
+// it a skip stops at every byte above 0x7F, whose steps lead through the
+// states inside a character: `[^\n]*` over Cyrillic text 41 fuel a byte.
+//
 // The plain walk only: the marked walk (notes) clears a record per byte read.
 //
 // A set's lockstep PRODUCT takes the same skips (stream_set_find.go): the
@@ -61,6 +69,10 @@ import (
 // the 24-column module 9,401 → 23,800 bytes.
 const maxLoopSkips = 32
 
+// minLongRun: in a groups pass for long runs, a whole-character skip is tried
+// only where at least this much of the match is left.
+const minLongRun = 16
+
 // loopPlanBudget bounds the planning, in table reads; past it the states not
 // looked at yet get no skip.
 const loopPlanBudget = 1 << 27
@@ -70,6 +82,10 @@ const (
 	stepOther = iota
 	stepQuiet
 	stepRecord
+	// stepNever is a step no text takes: in the groups pass (whole_groups.go),
+	// which walks a match already found, a step no match can end after. Only
+	// a pass for long runs (streamFindEmit.longRuns) tells it from stepOther.
+	stepNever
 )
 
 // loopSkip is one loop skip: the states that take it share its bytes and its
@@ -82,12 +98,31 @@ type loopSkip struct {
 	// The pair (quiet only; second nil: none): the exit bytes crossed when
 	// the next byte is outside second, and the others.
 	soft, hard, second []byte
-	states             []int32 // the automaton's numbering, ascending
-	freq               int     // the exit set's share of text, per mille
-	tabOff             int32
+	// utf8: whole characters above ASCII are crossed too; after is U at every
+	// byte ≥ 0x80 that is an exit byte, and ascii is the exit bytes below it.
+	utf8   bool
+	ascii  []byte
+	states []int32 // the automaton's numbering, ascending
+	freq   int     // the exit set's share of text, per mille
+	tabOff int32
 }
 
 func (l *loopSkip) pair() bool { return l.second != nil }
+
+// constAfter is the one state every run of l ends in, when there is one.
+func (l *loopSkip) constAfter() (int32, bool) {
+	to := int32(-1)
+	for c := 0; c < 256; c++ {
+		if !l.loop[c] && !(l.utf8 && c >= 0x80) {
+			continue
+		}
+		if to >= 0 && l.after[c] != to {
+			return 0, false
+		}
+		to = l.after[c]
+	}
+	return to, to >= 0
+}
 
 // stepKind is the kind of state s's step on class cl, and where it leads.
 func (f *streamFindEmit) stepKind(s int32, cl int) (int32, int) {
@@ -95,6 +130,9 @@ func (f *streamFindEmit) stepKind(s int32, cl int) (int32, int) {
 	i := int(s)*d.nclass() + cl
 	to := d.trans[i]
 	a := d.actions[d.act[i]]
+	if f.longRuns && a.final {
+		return to, stepNever
+	}
 	if int(to) == d.final || d.dead[to] || a.final || len(a.copies) > 0 || a.fresh >= 0 {
 		return to, stepOther
 	}
@@ -138,6 +176,121 @@ func (v *loopView) loopOf(s int32, kind int, classFreq []int, work *int) (in []b
 		}
 	}
 	return nil, nil, false, true
+}
+
+// never reports whether no text holds a byte of class cl anywhere in a run
+// over whole characters: from s, from u, and from every state the loop's
+// classes lead to.
+func (v *loopView) never(s, u int32, in []bool, to []int32, cl int) bool {
+	is := func(s int32) bool { _, k := v.stepKind(s, cl); return k == stepNever }
+	if !is(s) || !is(u) {
+		return false
+	}
+	for c, y := range in {
+		if y && !is(to[c]) {
+			return false
+		}
+	}
+	return true
+}
+
+// utf8Seqs is the valid UTF-8 characters of two to four bytes, as ranges of
+// their bytes.
+var utf8Seqs = [][][2]int{
+	{{0xC2, 0xDF}, {0x80, 0xBF}},
+	{{0xE0, 0xE0}, {0xA0, 0xBF}, {0x80, 0xBF}},
+	{{0xE1, 0xEC}, {0x80, 0xBF}, {0x80, 0xBF}},
+	{{0xED, 0xED}, {0x80, 0x9F}, {0x80, 0xBF}},
+	{{0xEE, 0xEF}, {0x80, 0xBF}, {0x80, 0xBF}},
+	{{0xF0, 0xF0}, {0x90, 0xBF}, {0x80, 0xBF}, {0x80, 0xBF}},
+	{{0xF1, 0xF3}, {0x80, 0xBF}, {0x80, 0xBF}, {0x80, 0xBF}},
+	{{0xF4, 0xF4}, {0x80, 0x8F}, {0x80, 0xBF}, {0x80, 0xBF}},
+}
+
+// utf8To is the one state every valid character of several bytes leads to
+// from s, by steps a loop of kind may take (see the top); ok is false when
+// they lead to more than one, or do anything else. step is a step's state and
+// kind.
+func utf8To(s int32, kind int, step func(s int32, c int) (int32, int), work *int) (to int32, ok bool) {
+	type at struct {
+		s   int32
+		rec bool
+	}
+	to = -1
+	for _, seq := range utf8Seqs {
+		cur := []at{{s: s}}
+		for _, rg := range seq {
+			var next []at
+			for _, q := range cur {
+				for c := rg[0]; c <= rg[1]; c++ {
+					*work++
+					t, k := step(q.s, c)
+					if k == stepNever {
+						continue
+					}
+					if k != stepQuiet && (kind != stepRecord || k != stepRecord) {
+						return 0, false
+					}
+					if n := (at{t, q.rec || k == stepRecord}); !slices.Contains(next, n) {
+						next = append(next, n)
+					}
+				}
+			}
+			cur = next // none left: no text holds such a character here
+		}
+		for _, q := range cur {
+			if to < 0 {
+				to = q.s
+			}
+			if q.s != to || kind == stepRecord && !q.rec {
+				return 0, false
+			}
+		}
+	}
+	return to, to >= 0
+}
+
+// loopUTF8 is loopOf for whole characters: the loop's ASCII classes, T over
+// them, and U. found is false when s has no such loop.
+func (v *loopView) loopUTF8(s int32, kind int, classFreq []int, work *int) (in []bool, to []int32, u int32, found, ok bool) {
+	step := func(s int32, c int) (int32, int) { return v.stepKind(s, int(v.classOf[c])) }
+	u, yes := utf8To(s, kind, step, work)
+	if !yes {
+		return nil, nil, 0, false, true
+	}
+	if u2, y := utf8To(u, kind, step, work); !y || u2 != u {
+		return nil, nil, 0, false, true
+	}
+	in, to = make([]bool, v.nc), make([]int32, v.nc)
+	for cl := range v.nc {
+		t, k := v.stepKind(s, cl)
+		in[cl], to[cl] = k == kind, t
+	}
+	for c := 0x80; c < 256; c++ {
+		in[v.classOf[c]] = false
+	}
+	// A class leaves where U disagrees with s on it, or where a character of
+	// several bytes after it leads elsewhere than to U.
+	for cl := range v.nc {
+		if !in[cl] {
+			continue
+		}
+		if t, k := v.stepKind(u, cl); k != kind || t != to[cl] {
+			in[cl] = false
+			continue
+		}
+		if t, y := utf8To(to[cl], kind, step, work); !y || t != u {
+			in[cl] = false
+		}
+	}
+	if *work > loopPlanBudget || !v.loopDropRarer(kind, in, to, classFreq, work) {
+		return nil, nil, 0, false, false
+	}
+	found = s == u
+	for cl := range v.nc {
+		found = found || in[cl] && to[cl] == s
+	}
+	return in, to, u, found, true
 }
 
 // loopDropRarer settles the conflicts one at a time, as they are found: of
@@ -244,10 +397,10 @@ func (v *loopView) loopDropLight(kind int, in []bool, to []int32, classFreq []in
 func (f *streamFindEmit) planLoopSkips() {
 	d := f.auto
 	kind := f.skipKind()
-	if kind == skipNone && 6+f.baseLocals()+4 > 128 {
+	if kind == skipNone && !f.whole && 6+f.baseLocals()+5 > 128 {
 		return // no room for the skip's locals
 	}
-	v := &loopView{n: len(d.states), nc: d.nclass(), classOf: &d.classOf, unicode: d.unicode,
+	v := &loopView{n: len(d.states), nc: d.nclass(), classOf: &d.classOf, unicode: d.unicode, chars: true,
 		kinds: []int{stepQuiet, stepRecord}, stepKind: f.stepKind,
 		// An idle state has the idle skip.
 		skip: func(s int32) bool { return d.dead[s] || kind != skipNone && f.perm[s] < f.nIdle }}
@@ -270,6 +423,7 @@ type loopView struct {
 	n, nc    int
 	classOf  *[256]uint8
 	unicode  bool
+	chars    bool  // loops over whole characters are looked for (Unicode mode)
 	kinds    []int // the kinds of loop looked for, in order
 	stepKind func(s int32, cl int) (int32, int)
 	skip     func(s int32) bool // a state that takes no loop skip
@@ -304,28 +458,52 @@ func (v *loopView) plan() []*loopSkip {
 			if cnt == 0 {
 				continue
 			}
-			in, to, found, ok := v.loopOf(s, k, classFreq, &work)
+			var in []bool
+			var to []int32
+			u, found, ok := int32(0), false, true
+			if v.unicode && v.chars {
+				in, to, u, found, ok = v.loopUTF8(s, k, classFreq, &work)
+			}
+			chars := found
+			if ok && !found {
+				in, to, found, ok = v.loopOf(s, k, classFreq, &work)
+			}
 			if !ok {
 				break
 			}
 			if !found {
 				continue
 			}
-			l := &loopSkip{record: k == stepRecord}
+			l := &loopSkip{record: k == stepRecord, utf8: chars}
 			var key strings.Builder
 			fmt.Fprint(&key, k)
+			if chars {
+				fmt.Fprint(&key, "u", u)
+			}
 			for c := 0; c < 256; c++ {
 				cl := int(v.classOf[c])
 				if in[cl] {
 					l.loop[c], l.after[c] = true, to[cl]
+				} else if chars && c < 0x80 && v.never(s, u, in, to, cl) {
+					// Not probed for: a run of characters stops at the match's
+					// end at the latest, and before it this byte is not found.
+					continue
 				} else {
 					l.exit = append(l.exit, byte(c))
+					if c < 0x80 {
+						l.ascii = append(l.ascii, byte(c))
+					} else if chars {
+						l.after[c] = u
+					}
 				}
 			}
 			for cl := 0; cl < nc; cl++ {
 				if in[cl] {
 					fmt.Fprint(&key, ",", cl, ":", to[cl])
 				}
+			}
+			if chars {
+				fmt.Fprint(&key, ",", l.ascii)
 			}
 			// The exit set's sparseness in text is the one test; its SIZE
 			// has no limit. The idle skip's 128 bytes refused loops over
@@ -338,7 +516,9 @@ func (v *loopView) plan() []*loopSkip {
 			// it (30 → 41 fuel a byte) and ASCII text far less (29 →
 			// 3.5); over 630 measured cells half the fuel in total, 411
 			// cheaper, 53 dearer (36 of them on all-Cyrillic text).
-			if !shuftiBeatsScalar(l.exit) {
+			// Over whole characters the ASCII exit bytes decide: the others
+			// do not end the run.
+			if ex := l.exit; chars && !shuftiBeatsScalar(l.ascii) || !chars && !shuftiBeatsScalar(ex) {
 				continue
 			}
 			if have := byKey[key.String()]; have != nil {
@@ -363,7 +543,7 @@ func (v *loopView) plan() []*loopSkip {
 		all = all[:maxLoopSkips]
 	}
 	for _, l := range all {
-		if !l.record {
+		if !l.record && !l.utf8 {
 			v.planLoopPair(l)
 		}
 	}
@@ -385,7 +565,7 @@ func (l *loopSkip) loopStates() []int32 {
 		add(s)
 	}
 	for c := 0; c < 256; c++ {
-		if l.loop[c] {
+		if l.loop[c] || l.utf8 && c >= 0x80 {
 			add(l.after[c])
 		}
 	}
@@ -461,10 +641,39 @@ func (f *streamFindEmit) checkLoopSkips(trans []uint32) error {
 		return fmt.Errorf("internal error: %s: a streaming find's loop skip (record %v) is not borne out by its table: %s at state %d, byte %#x",
 			f.export, l.record, what, s, c)
 	}
+	inv := make([]int32, len(f.perm)) // emitted → the automaton's numbering
+	for s, e := range f.perm {
+		inv[e] = int32(s) //nolint:gosec // under 2^16
+	}
 	for _, l := range f.loops {
 		for _, s := range l.loopStates() {
+			if l.utf8 {
+				kind, work := stepQuiet, 0
+				if l.record {
+					kind = stepRecord
+				}
+				to, ok := utf8To(s, kind, func(s int32, c int) (int32, int) {
+					v := at(s, c)
+					switch {
+					case quiet(v):
+						return inv[v&0xFFFF], stepQuiet
+					case record(v):
+						return inv[v&0xFFFF], stepRecord
+					case f.longRuns && f.codes[v>>16].final:
+						return 0, stepNever
+					}
+					return 0, stepOther
+				}, &work)
+				if !ok || to != l.after[0x80] {
+					return bad(l, "a character of several bytes", s, 0x80)
+				}
+			}
 			for c := 0; c < 256; c++ {
 				if !l.loop[c] {
+					// Neither crossed nor probed for: no text holds it here.
+					if v := at(s, c); !slices.Contains(l.exit, byte(c)) && !(f.longRuns && f.codes[v>>16].final) {
+						return bad(l, "a byte the probe does not look for", s, c)
+					}
 					continue
 				}
 				v := at(s, c)
@@ -538,12 +747,69 @@ func loopNotes(loops []*loopSkip) []string {
 			what = "recording"
 		}
 		s := fmt.Sprintf("%d %s states, SIMD probe for %d bytes that leave the loop", len(l.states), what, len(l.exit))
+		if l.utf8 {
+			s = fmt.Sprintf("%d %s states, SIMD probe over whole UTF-8 characters for %d bytes that leave the loop", len(l.states), what, len(l.ascii))
+		}
 		if l.pair() {
 			s += fmt.Sprintf(" (%d of them only before one of %d bytes)", len(l.soft), len(l.second))
 		}
 		parts = append(parts, s)
 	}
 	return parts
+}
+
+// utf8Run moves the read position across a run of l's (utf8): by the probe
+// every skip takes while the text is ASCII, and from the first byte above
+// 0x7F over whole valid characters (emitUTF8BulkSkip), stopping at an ASCII
+// exit byte, before an invalid sequence, or where fewer than 16 bytes are
+// left. sk.from is the position the run began at.
+func (x *sfNext) utf8Run(l *loopSkip, sk skipLocals) {
+	w := x.w
+	ascii := func() {
+		x.probeRun(sk, 16, l.exit, func() { w.b = emitShuftiMask(w.b, l.exit, sk.v0, false) })
+	}
+	chars := func() {
+		// The bulk skip's position is the last byte consumed, relative to a
+		// base of 0 (sk.zero).
+		w.get(x.kP)
+		w.i32(1)
+		w.op(0x6B)
+		w.set(x.kP)
+		w.b = emitUTF8BulkSkip(w.b, dominantInfo{exitBytes: l.ascii, utf8: true}, false,
+			byte(x.kP), byte(x.kPE), 0, byte(sk.zero), sk.v0, byte(sk.mask), sk.v1, nil) //nolint:gosec // skipKind keeps them under 128
+		w.get(x.kP)
+		w.i32(1)
+		w.op(0x6A)
+		w.set(x.kP)
+	}
+	ifHigh := func() { // the next byte is above ASCII
+		w.get(x.kP)
+		w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+		w.i32(0x80)
+		w.op(0x4F) // ge_u
+		w.ifThen()
+	}
+	if x.f.longRuns {
+		// A run of letters is mostly above ASCII from its first byte. At
+		// least minLongRun bytes are left.
+		w.get(x.kP)
+		w.set(sk.from)
+		ifHigh()
+		chars()
+		w.els()
+	}
+	ascii()
+	w.get(x.kP)
+	w.get(x.kPE)
+	w.op(0x49) // lt_u
+	w.ifThen()
+	ifHigh()
+	chars()
+	w.end()
+	w.end()
+	if x.f.longRuns {
+		w.end()
+	}
 }
 
 // loopSkip crosses l's run from the read position: on to the first byte the
@@ -555,7 +821,23 @@ func (x *sfNext) loopSkip(l *loopSkip, sk skipLocals) {
 	if l.pair() {
 		need = 17
 	}
-	x.probeRun(sk, need, l.exit, func() {
+	probe := func(mask func()) { x.probeRun(sk, need, l.exit, mask) }
+	if l.utf8 && x.f.longRuns {
+		// A match too short for the skip to pay is walked: the pass knows
+		// where it ends.
+		w.get(x.kPE)
+		w.get(x.kP)
+		w.op(0x6B)
+		w.i32(minLongRun)
+		w.op(0x4F) // ge_u
+		w.ifThen()
+		defer w.end()
+	}
+	if l.utf8 {
+		x.utf8Run(l, sk)
+		probe = func(func()) {}
+	}
+	probe(func() {
 		w.b = emitShuftiMask(w.b, l.exit, sk.v0, false)
 		if !l.pair() {
 			return
@@ -585,6 +867,14 @@ func (x *sfNext) loopSkip(l *loopSkip, sk skipLocals) {
 		refine()
 	})
 	stateAfter := func() {
+		if to, ok := l.constAfter(); ok {
+			// A run of any bytes ends in one state.
+			if len(l.states) != 1 || l.states[0] != to {
+				w.i32(x.f.stateOf(x.f.emitted(to)))
+				w.set(x.kSt)
+			}
+			return
+		}
 		w.get(x.kP)
 		w.i32(1)
 		w.op(0x6B)
@@ -605,6 +895,27 @@ func (x *sfNext) loopSkip(l *loopSkip, sk skipLocals) {
 		w.i32(1)
 		w.op(0x6B)
 		w.tee(x.kP)
+		if l.utf8 {
+			// …or its last CHARACTER, from the first byte: the record is one
+			// of the character's steps.
+			w.op(0x1A) // drop
+			back := w.loop()
+			w.get(x.kP)
+			w.op(0x2D, 0x00, 0x00) // i32.load8_u (memory 0)
+			w.i32(0xC0)
+			w.op(0x71)
+			w.i32(0x80)
+			w.op(0x46)
+			w.ifThen()
+			w.get(x.kP)
+			w.i32(1)
+			w.op(0x6B)
+			w.set(x.kP)
+			w.br(back)
+			w.end()
+			w.end()
+			w.get(x.kP)
+		}
 		w.get(sk.from)
 		w.op(0x47) // ne
 		w.ifThen()

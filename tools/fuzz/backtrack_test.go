@@ -880,6 +880,7 @@ func TestBTMemoOverflowIsGuarded(t *testing.T) {
 			// buildBacktrackBody — the capture body, shared with set BT buckets.
 			name:   "groups/html-tags",
 			entry:  config.PatternEntry{Regexp: htmlTagsPattern, GroupsFunc: "groups"},
+			opts:   []compile.CompileOptions{{GroupsWay: compile.GroupsWayEngines}},
 			export: "groups", extra: []int32{pathsOutBase, 0},
 			wrap:   func(a string) string { return "<" + a + ">" },
 			answer: func(_ string, loc []int) int64 { return int64(loc[1]) },
@@ -1109,8 +1110,9 @@ func TestBTStackOverflowIsDistinguishable(t *testing.T) {
 	capIn := func(n int) string { return strings.Repeat("a", n) + "c" }
 	noCapIn := func(n int) string { return strings.Repeat("ab", n) + "xyzuvw" }
 	squeezed := compile.CompileOptions{MaxDFAStates: 2}
-	off := compile.CompileOptions{BTWorkBudget: compile.BTWorkBudgetOff}
-	cappedOff := off
+	engines := compile.CompileOptions{GroupsWay: compile.GroupsWayEngines}
+	// The Backtracking capture body, not the one read groups takes by itself.
+	cappedOff := compile.CompileOptions{BTWorkBudget: compile.BTWorkBudgetOff, GroupsWay: compile.GroupsWayEngines}
 	cappedOff.MaxMemory = btCaptureCap(t)
 	squeezedOff := squeezed
 	squeezedOff.BTWorkBudget = compile.BTWorkBudgetOff
@@ -1134,6 +1136,7 @@ func TestBTStackOverflowIsDistinguishable(t *testing.T) {
 		{
 			name:      "groups",
 			entry:     config.PatternEntry{Regexp: btCapturePattern, GroupsFunc: "groups"},
+			opts:      []compile.CompileOptions{engines},
 			export:    "groups",
 			extra:     []int32{pathsOutBase, 0}, // out_ptr, from
 			ok:        capIn(8191),
@@ -1146,6 +1149,7 @@ func TestBTStackOverflowIsDistinguishable(t *testing.T) {
 		{
 			name:      "groups_batch",
 			entry:     config.PatternEntry{Regexp: btCapturePattern, GroupsFunc: "groups", Hints: []string{"batch-find"}},
+			opts:      []compile.CompileOptions{engines},
 			export:    "groups_batch",
 			extra:     []int32{pathsOutBase, 16, 0},
 			ok:        capIn(8191),
@@ -1344,7 +1348,7 @@ func TestBTCaptureStackGrows(t *testing.T) {
 	for _, start := range []int{64 << 10, 256 << 10} {
 		t.Run(fmt.Sprintf("start-%dKiB", start>>10), func(t *testing.T) {
 			w, _, err := compile.Compile([]config.PatternEntry{{Regexp: btCapturePattern, GroupsFunc: "groups"}},
-				pathsTableBase, true, compile.CompileOptions{BTWorkBudget: compile.BTWorkBudgetOff, BTStackStart: start})
+				pathsTableBase, true, compile.CompileOptions{BTWorkBudget: compile.BTWorkBudgetOff, BTStackStart: start, GroupsWay: compile.GroupsWayEngines})
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -1385,7 +1389,7 @@ func TestBTCaptureMemoryCapAnswersUnknown(t *testing.T) {
 	entry := config.PatternEntry{Regexp: btCapturePattern, GroupsFunc: "groups"}
 
 	t.Run("standalone", func(t *testing.T) {
-		w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true, compile.CompileOptions{MaxMemory: memCap})
+		w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true, compile.CompileOptions{MaxMemory: memCap, GroupsWay: compile.GroupsWayEngines})
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -1406,7 +1410,7 @@ func TestBTCaptureMemoryCapAnswersUnknown(t *testing.T) {
 	})
 
 	t.Run("embedded", func(t *testing.T) {
-		w, _, err := compile.Compile([]config.PatternEntry{entry}, 0, false, compile.CompileOptions{MaxMemory: memCap})
+		w, _, err := compile.Compile([]config.PatternEntry{entry}, 0, false, compile.CompileOptions{MaxMemory: memCap, GroupsWay: compile.GroupsWayEngines})
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -1524,7 +1528,7 @@ func TestBTEmptyStackOverflowAnswersUnknown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if w, err = build(compile.CompileOptions{MaxMemory: memCap}); err == nil {
+			if w, err = build(compile.CompileOptions{MaxMemory: memCap, GroupsWay: compile.GroupsWayEngines}); err == nil {
 				return plain, w
 			} else if !errors.Is(err, compile.ErrMemoryCapTooSmall) {
 				t.Fatal(err)
@@ -1694,7 +1698,7 @@ func TestBTHighByteInRanges(t *testing.T) {
 				t.Fatalf("select: %v", serr)
 			}
 			entry := config.PatternEntry{Regexp: sh.pat, GroupsFunc: "groups"}
-			w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true)
+			w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true, compile.CompileOptions{GroupsWay: compile.GroupsWayEngines})
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -2021,7 +2025,7 @@ func TestReportMemoryCeilingsHold(t *testing.T) {
 			build := func(memCap config.MemorySize) ([]byte, compile.ReportPattern) {
 				rep := &compile.Reporter{}
 				w, _, err := compile.Compile([]config.PatternEntry{entry}, 0, true,
-					compile.CompileOptions{BTWorkBudget: c.budget, MaxMemory: memCap, Report: rep})
+					compile.CompileOptions{BTWorkBudget: c.budget, MaxMemory: memCap, Report: rep, GroupsWay: compile.GroupsWayEngines})
 				if err != nil {
 					t.Fatalf("compile: %v", err)
 				}

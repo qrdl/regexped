@@ -56,13 +56,15 @@ func btScratchCases() []btScratchCase {
 	w := func(n int) string { return strings.Repeat("w", n) }
 	a := func(n int) string { return strings.Repeat("a", n) }
 	squeezed := compile.CompileOptions{MaxDFAStates: 1}
+	// The capture body: by itself groups reads the text once and has none.
+	engines := compile.CompileOptions{GroupsWay: compile.GroupsWayEngines}
 	return []btScratchCase{
 		// The fast frame stack ends near 16 KB of greedy descent here.
-		{"groups/empty-body-loop/match", config.PatternEntry{Regexp: `^(\w*|)*c`, GroupsFunc: "groups"}, compile.CompileOptions{}, w(100000) + "c"},
-		{"groups/empty-body-loop/no-match", config.PatternEntry{Regexp: `^(\w*|)*c`, GroupsFunc: "groups"}, compile.CompileOptions{}, w(60000)},
-		{"groups/overlapping-branches", config.PatternEntry{Regexp: `^(aa|a)*b`, GroupsFunc: "groups"}, compile.CompileOptions{}, a(80000) + "b"},
+		{"groups/empty-body-loop/match", config.PatternEntry{Regexp: `^(\w*|)*c`, GroupsFunc: "groups"}, engines, w(100000) + "c"},
+		{"groups/empty-body-loop/no-match", config.PatternEntry{Regexp: `^(\w*|)*c`, GroupsFunc: "groups"}, engines, w(60000)},
+		{"groups/overlapping-branches", config.PatternEntry{Regexp: `^(aa|a)*b`, GroupsFunc: "groups"}, engines, a(80000) + "b"},
 		// Composed behind the groups wrapper, in window mode (\b).
-		{"groups/window", config.PatternEntry{Regexp: `x(\w*|)*c\b`, GroupsFunc: "groups"}, compile.CompileOptions{}, "--x" + w(70000) + "c--"},
+		{"groups/window", config.PatternEntry{Regexp: `x(\w*|)*c\b`, GroupsFunc: "groups"}, engines, "--x" + w(70000) + "c--"},
 		{"match/empty-body-loop", config.PatternEntry{Regexp: `(\w*|)*c`, MatchFunc: "match"}, squeezed, w(100000) + "c"},
 		{"find/empty-body-loop", config.PatternEntry{Regexp: `(\w*|)*c`, FindFunc: "find"}, squeezed, "--" + w(90000) + "c"},
 		// A non-greedy loop whose body can match empty: a zero-width cycle, so
@@ -70,7 +72,7 @@ func btScratchCases() []btScratchCase {
 		{"find/static-memo-ceiling", config.PatternEntry{Regexp: `(?:a?)+?xyz`, FindFunc: "find"}, squeezed, a(200000) + "xyz"},
 		// `z+`, not `z`: a capture between plain literals takes its span from
 		// the match and has no capture body at all.
-		{"groups/static-memo-ceiling", config.PatternEntry{Regexp: `((?:a?)+?)xyz+`, GroupsFunc: "groups"}, compile.CompileOptions{}, a(200000) + "xyz"},
+		{"groups/static-memo-ceiling", config.PatternEntry{Regexp: `((?:a?)+?)xyz+`, GroupsFunc: "groups"}, engines, a(200000) + "xyz"},
 	}
 }
 
@@ -308,9 +310,10 @@ func TestBTFallbackScratchHostWritesAboveTables(t *testing.T) {
 	entry := config.PatternEntry{Regexp: `^(\w*|)*c`, GroupsFunc: "groups"}
 	input := strings.Repeat("w", 100000) + "c"
 	loc := regexp.MustCompile(entry.Regexp).FindStringSubmatchIndex(input)
-	btScratchCase{entry: entry, input: input}.requireFallbackAnswers(t)
+	engines := compile.CompileOptions{GroupsWay: compile.GroupsWayEngines}
+	btScratchCase{entry: entry, input: input, opts: engines}.requireFallbackAnswers(t)
 
-	w, _, err := compile.Compile([]config.PatternEntry{entry}, 0, true, compile.CompileOptions{})
+	w, _, err := compile.Compile([]config.PatternEntry{entry}, 0, true, engines)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -582,7 +585,8 @@ func TestBTFallbackScratchComponent(t *testing.T) {
 	} {
 		t.Run(c.pattern, func(t *testing.T) {
 			pattern := c.pattern
-			h, res := newPatternResourceHarness(t, []config.PatternEntry{{Regexp: pattern, GroupsFunc: "g"}})
+			h, res := newPatternResourceHarness(t, []config.PatternEntry{{Regexp: pattern, GroupsFunc: "g"}},
+				func(cfg *config.BuildConfig) { cfg.MaxDFAStates = -1 }) // the Backtracking body, not one read
 			n := res["g"]
 			if h.inst.GetExport(h.store, abi.ScratchBaseExport) != nil {
 				t.Errorf("a component core exports %q; its allocator owns the heap", abi.ScratchBaseExport)
@@ -590,7 +594,7 @@ func TestBTFallbackScratchComponent(t *testing.T) {
 
 			inA, inB := c.inA, c.inB
 			for _, in := range []string{inA, inB} {
-				btScratchCase{entry: config.PatternEntry{Regexp: pattern, GroupsFunc: "g"}, input: in}.requireFallbackAnswers(t)
+				btScratchCase{entry: config.PatternEntry{Regexp: pattern, GroupsFunc: "g"}, input: in, opts: compile.CompileOptions{GroupsWay: compile.GroupsWayEngines}}.requireFallbackAnswers(t)
 			}
 			pa, la := h.writeInput(inA)
 			a := h.call(n.Constructor, pa, la, int32(0))

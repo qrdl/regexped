@@ -1064,11 +1064,11 @@ func testComponentStreamsAssembleAndValidate(t *testing.T, p3, withSet bool) {
 	}
 	cfg := config.BuildConfig{WasmFormat: "component", ImportModule: "t", WitPackage: "t",
 		Patterns: []config.PatternEntry{
-			{Name: "a", Regexp: `a\w*z|a`, FindFunc: "unb_find", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: unb}},
+			{Name: "a", Regexp: `a\w*z|a`, FindFunc: "unb_find", Batch: !withSet, Streaming: config.StreamingConfig{On: true, MaxInputBuffer: unb}},
 			{Name: "b", Regexp: `[a-z]+@[a-z]+\.com`, FindFunc: "mail_find", MatchFunc: "mail_match",
-				Streaming: config.StreamingConfig{On: true, MaxInputBuffer: mib, ResultsPerCall: 4}},
+				Streaming: config.StreamingConfig{On: true, MaxInputBuffer: mib}},
 			{Name: "c", Regexp: `foo[0-9]+`, MatchFunc: "plain_match"},
-			{Name: "d", Regexp: `(fo+)(?:([0-9])|x)?`, GroupsFunc: "fo_groups", Streaming: config.StreamingConfig{On: true, ResultsPerCall: 2}},
+			{Name: "d", Regexp: `(fo+)(?:([0-9])|x)?`, GroupsFunc: "fo_groups", Streaming: config.StreamingConfig{On: true}},
 			{Name: "e", Regexp: `ab+c`, MatchFunc: "pre_match", MatchPrefix: true, Streaming: on},
 		},
 		Sets: []config.SetConfig{{Name: "s", Patterns: config.PatternSelector{Names: []string{"b", "c"}},

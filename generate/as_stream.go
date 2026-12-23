@@ -43,7 +43,7 @@ export const PUSH_COMPLETE: i32 = {COMPLETE};
 export const RX_ERR_STREAM_FINISHED: i32 = {CODE:StreamFinished};
 export const RX_ERR_BELOW_FLOOR: i32 = {CODE:BelowFloor};
 export const RX_ERR_POSITION_OVERFLOW: i32 = {CODE:PositionOverflow};
-export const RX_ERR_UNBOUNDED_BUFFER_CAP: i32 = {CODE:UnboundedBufferCap};
+export const RX_ERR_INPUT_BUFFER_CAP: i32 = {CODE:InputBufferCap};
 export const RX_ERR_REBASE_NOT_NOW: i32 = {CODE:RebaseNotNow};
 export const RX_ERR_ATTEMPT_TOO_OLD: i32 = {CODE:AttemptTooOld};
 {PSC}
@@ -128,10 +128,24 @@ func genASFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set boo
 		sk = "  private sK: usize = 0;\n"
 	}
 	a := (sz.StateBytes + 7) &^ 7
+	batch := ""
+	if sz.Batch {
+		batch = `/** Opens a stream of {F} that takes up to batch results from the module at a
+ *  time: fewer calls where there are many matches. Its step() still gives them
+ *  one by one, and never waits for a batch to fill. null for a batch under 1,
+ *  or over {MAXBATCH}, or when its memory would pass max_memory. */
+export function {F}_batch(batch: i32): {T} | null {
+  if (batch < 1 || batch > {MAXBATCH}) return null;
+  const s = new {T}();
+  return s.open(batch) == 0 ? s : null;
+}
+
+`
+	}
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", f+"Stream", "{A}", fmt.Sprint(a), "{ASIZE}", fmt.Sprint(sz.StateBytes),
-		"{BB}", fmt.Sprint(sz.ResultsPerCall*entry*4), "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
+		"{BB}", fmt.Sprint(entry*4), "{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*entry)), "{LIMIT}", limit,
 		"{NOTESMAX}", fmt.Sprint(sz.NotesMax), "{HELD}", field, "{GIVE}", give, "{COUNTM}", asCountMethods(mc),
-		"{TAKEFIXED}", asTake(mc, fmt.Sprint(a+sz.ResultsPerCall*entry*4)),
+		"{TAKEFIXED}", asTake(mc, fmt.Sprintf("%d + <usize>batch * %d", a, entry*4)),
 		"{TAKEI}", asTake(mc, "want - this.icap"), "{TAKEN}", asTake(mc, "want - this.ncap"),
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{FIRST}", first, "{IDGET}", idGet, "{IDWORD}", idWord, "{SK}", sk)
@@ -159,6 +173,7 @@ export class {T} {
   private n: usize = 0;
   private ncap: usize = 0;
   private batch: i32 = 0;
+  private res: i32 = 1;
   private at: i32 = 0;
   private done: bool = false;
   private dead: i32 = 0;
@@ -168,9 +183,10 @@ export class {T} {
   private sKeep: u32 = 0;
 {SK}{HELD}
 {COUNTM}  /** @internal */
-  open(): i32 {
+  open(batch: i32): i32 {
     if (!({TAKEFIXED})) return RX_ERR_OUT_OF_MEMORY;
-    this.a = heap.alloc({A} + {BB});
+    this.res = batch;
+    this.a = heap.alloc({A} + <usize>batch * {BB});
     this.b = this.a + {A};
     return ffi_{F}_open(this.a, {ASIZE});
   }
@@ -244,7 +260,7 @@ export class {T} {
     if (this.dead != 0) return this.dead;
     if (this.done) return STEP_DONE;
     while (true) {
-      const r = ffi_{F}_next(this.a, this.i, this.n, <i32>this.ncap, this.b, {RES});
+      const r = ffi_{F}_next(this.a, this.i, this.n, <i32>this.ncap, this.b, this.res);
       if (r == 0) {
         this.sKeep = load<u32>(this.b);
         return STEP_NEED_INPUT;
@@ -295,10 +311,10 @@ export class {T} {
 /** Opens a stream of {F}; null when its memory would pass max_memory. */
 export function {F}(): {T} | null {
   const s = new {T}();
-  return s.open() == 0 ? s : null;
+  return s.open(1) == 0 ? s : null;
 }
 
-`)
+` + batch)
 }
 
 func genASOneShotStream(im, field, f string, sz *compile.StreamSize, mc *memCount) string {

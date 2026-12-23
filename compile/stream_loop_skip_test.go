@@ -25,7 +25,7 @@ func loopSkipEmit(t *testing.T, pattern string) (*streamFindEmit, []byte) {
 		t.Fatal(err)
 	}
 	pg, _ := compileProg(tree)
-	st := config.StreamingConfig{On: true, UnboundedBuffer: streamMIB(t, "64KiB").MaxInputBuffer}
+	st := config.StreamingConfig{On: true, MaxInputBuffer: streamMIB(t, "64KiB").MaxInputBuffer}
 	d, err := buildStreamFind(pg, st.MaxStatesFor(pg.unicode()), false)
 	if err != nil {
 		t.Fatal(err)

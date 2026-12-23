@@ -491,6 +491,15 @@ type CompileOptions struct {
 	TodayFind            bool
 	StartAnywhereFind    bool
 	StartAnywhereSwitchN int
+	// GroupsWay forces the way a whole-input groups_func takes
+	// (whole_groups.go). For tests and measurement: no YAML key sets it.
+	GroupsWay GroupsWay
+	// streamGroups: the entry's groups_func streams, and planWholeGroups
+	// chooses for a stream.
+	streamGroups *streamGroupsPlan
+	// groupsPass is the state limit of the groups pass that fills the groups
+	// of a match the find reported; 0: the TDFA or Backtracking does.
+	groupsPass int
 
 	tableMemIdx int // 0 = standalone (own memory[0]), 1 = embedded (memory[1] for tables)
 
@@ -573,6 +582,12 @@ type compiledPattern struct {
 	// seeds it. Meaningless (and left ffUnset) when !anchored, where the
 	// composed wrapper's find half carries the mode instead.
 	captureFromMode findFromMode
+	// affix: group 1 is the match less this many bytes at its start and end,
+	// and captureBody says no more than that (whole_capture.go).
+	affix *[2]int32
+	// oneRead: captureBody answers a groups search on its own, in one read of
+	// the text (whole_groups.go), and keeps nothing between calls.
+	oneRead bool
 
 	numGroups int // capture group count (for wrapper slot adjustment)
 	// declGroups is the group count the STUBS use: MaxCap+1 of the pattern
@@ -637,6 +652,9 @@ type compiledPattern struct {
 	// PLUS ONE, for the same reason as capStartGlobalP1 above: the zero value
 	// has to mean "not in window mode". Read it through winGlobal().
 	winGlobalP1 int32
+	// passOriginP1, plus one: the global a STREAM's groups pass finds the
+	// address of position 0 in (jgPass), after the window's two.
+	passOriginP1 int32
 
 	// findFromMode records how this pattern's find function receives the
 	// `from` position of an exported find call. It is
@@ -948,6 +966,8 @@ const (
 	slotStreamFindNext
 	slotStreamFindFinish
 	slotStreamFindRebase
+	slotStreamJumpScan
+	slotStreamJumpDecide
 	// A streaming set find's internal functions, six per automaton
 	// (stream_set_find.go): its rebase takes (a, y, apply).
 	slotStreamSubOpen
@@ -1037,7 +1057,7 @@ func (p *compiledPattern) funcLayout() []funcSlot {
 		if p.captureFallbackBody != nil {
 			add(slotCaptureFallback)
 		}
-		if !p.anchored {
+		if p.hasGroupsWrapper() {
 			add(slotGroupsWrapper)
 		}
 	}
@@ -1118,6 +1138,13 @@ func (p *compiledPattern) findWrapperOffset() int {
 // this guard; the wrapper has to carry it too.
 func (p *compiledPattern) hasGroupsFromWrapper() bool {
 	return p.groupsExport != "" && p.captureBody != nil
+}
+
+// hasGroupsWrapper reports whether the pattern joins its find and its capture
+// body in a wrapper: not where the capture body is the whole search, nor where
+// only a stream uses it (stream_groups.go).
+func (p *compiledPattern) hasGroupsWrapper() bool {
+	return p.captureBody != nil && !p.anchored && (p.stream == nil || p.stream.jumpGroups == nil)
 }
 
 // groupsFromWrapperOffsets returns the sub-index of the exported
@@ -1578,8 +1605,11 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 		buildOpts.wordTable = wt
 		tableBase += 256
 	}
-	// A streaming match_func gets its stream exports and no whole-input
-	// export (stream_emit.go); the rest of the entry compiles as before.
+	// A streaming export gets its stream exports and no whole-input export
+	// (stream_emit.go). find_func's stream runs the whole-input find, which
+	// compiles as always and is not exported (addStreamJump); so does a
+	// groups_func whose groups are filled behind the find (addStreamGroups).
+	// The rest of the entry compiles as before.
 	body := re
 	streamMatch := re.Streaming.On && re.MatchFunc != ""
 	streamFind := re.StreamsFind()
@@ -1587,32 +1617,18 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	if streamMatch {
 		body.MatchFunc = ""
 	}
-	if streamFind {
-		body.FindFunc = ""
-	}
 	if streamGroups {
-		body.GroupsFunc = ""
+		buildOpts.streamGroups = &streamGroupsPlan{entry: re}
 	}
 	p, err := compilePatternBody(body, tableBase, forceGroupsEngine, buildOpts, &rp)
 	if err == nil && p != nil && streamMatch {
 		err = p.addStreamMatch(re, rp, buildOpts.report())
 	}
 	if err == nil && p != nil && streamFind {
-		err = p.addStreamFind(re, rp, buildOpts.report(), false)
+		err = p.addStreamJump(re, rp, buildOpts.report())
 	}
 	if err == nil && p != nil && streamGroups {
-		// The whole-input groups_func's refusal, on the same program.
-		if t, perr := rp.parse(); perr == nil {
-			if mp, _ := compileProg(t); mp.prog.NumCap <= 2 {
-				err = fmt.Errorf("groups_func %q: %w", re.GroupsFunc, ErrNoCaptureGroup)
-			}
-		}
-		if err == nil {
-			err = p.addStreamFind(re, rp, buildOpts.report(), true)
-		}
-	}
-	if err == nil && p != nil && (streamMatch || streamFind || streamGroups) {
-		err = p.checkStreamLayout(re.Owner())
+		err = p.addStreamGroups(re, rp, buildOpts.streamGroups, buildOpts.report())
 	}
 	if tl := (*btTooLarge)(nil); body.FindFunc == "" && errors.As(err, &tl) {
 		tl.asGroupsSearch()
@@ -1653,7 +1669,7 @@ func compilePattern(re config.PatternEntry, tableBase int64, forceGroupsEngine E
 	buildOpts.report().outputs(p.outGroups(), hasBatchHint(re.Hints))
 	p.report, p.reportIdx = buildOpts.report(), buildOpts.report().openIndex()
 	if rep := buildOpts.report(); rep != nil && rep.cur != nil && rep.cur.Find == "" &&
-		(body.FindFunc != "" || body.GroupsFunc != "") {
+		(body.FindFunc != "" || body.GroupsFunc != "" && !p.oneRead) {
 		// Every find the classifier, the Backtracking find and the literal
 		// alternation do not name is a literal-chain body.
 		rep.findKind(findKindSpecialised, "a literal-chain body: one pass over the literal's hits")
@@ -1797,9 +1813,18 @@ func compilePatternBody(re config.PatternEntry, tableBase int64, forceGroupsEngi
 		defer func() { buildOpts.report().Note(hint.note()) }()
 	}
 
-	// A find over a literal alternation walks an Aho-Corasick automaton of
-	// its literals (lit_alt_ac.go).
-	if needFind && !needGroups {
+	if !needGroups {
+		return compileWithoutGroups(re, rp, tableBase, forceGroupsEngine, buildOpts, hint)
+	}
+	return compilePatternBodies(re, rp, tableBase, forceGroupsEngine, buildOpts, hint)
+}
+
+// compileWithoutGroups builds the bodies of an entry with no groups_func: a
+// find over a literal alternation walks an Aho-Corasick automaton of its
+// literals (lit_alt_ac.go).
+func compileWithoutGroups(re config.PatternEntry, rp resolvedPattern, tableBase int64,
+	forceGroupsEngine EngineType, buildOpts CompileOptions, hint *anchorHint) (*compiledPattern, error) {
+	if re.FindFunc != "" {
 		if a := analyseLitAltAC(rp, re.AnchorLiteral, litAltACBudget); a != nil {
 			return compileLitAltACFind(re, rp, a, tableBase, forceGroupsEngine, buildOpts)
 		}
@@ -1816,8 +1841,10 @@ const litAltACBudget = 512 * 1024
 func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase int64,
 	forceGroupsEngine EngineType, buildOpts CompileOptions, hint *anchorHint) (*compiledPattern, error) {
 	needMatch := re.MatchFunc != ""
-	needFind := re.FindFunc != ""
 	needGroups := re.CaptureStubsRequested()
+	// A groups stream searches with the find, whatever its capture body can do
+	// on its own.
+	needFind := re.FindFunc != "" || needGroups && buildOpts.streamGroups != nil
 
 	// Counted-chain SIMD verifier, default-on for every
 	// LikelyMode (promoted 2026-07-10 after a clean broad sweep).
@@ -1916,12 +1943,20 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 			}
 		}
 
+		if buildOpts.groupsPass == 0 {
+			p, pass, err := planWholeGroups(re, rp, tableBase, forceGroupsEngine, buildOpts, hint)
+			if p != nil || err != nil {
+				return p, err
+			}
+			buildOpts.groupsPass = pass
+		}
+
 		// Lenient alternation with captures. Composes the lit-chain
 		// lenient-alt findBody (fast Teddy + per-branch verify) with the
 		// standard TDFA captureBody via the groups wrapper. Win: replace
 		// TDFA's find phase (linear DFA scan) with the Teddy frontend; keep
 		// TDFA-correct capture semantics for DFA branches.
-		if !needMatch {
+		if !needMatch && buildOpts.groupsPass == 0 {
 			if lenAltp, ok := analyseLitChainAltLenient(rp, true); ok && lenientAltLinear(rp, buildOpts) {
 				lenAltp.report = buildOpts.report()
 				pt, perr := rp.parse()
@@ -3145,6 +3180,7 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 		captures = "one capture, the whole match (no capture pass)"
 		p.numGroups = 2
 		p.captureBody = appendTrivialSingleCaptureCodeEntry(nil)
+		p.affix = &[2]int32{}
 		// winGlobal must be an explicit -1 here: the field's zero value
 		// is 0, a real table-memory offset, and this path is !isTDFA &&
 		// !anchored — exactly the combination the wrapper-emission call site
@@ -3167,8 +3203,13 @@ func compilePatternBodies(re config.PatternEntry, rp resolvedPattern, tableBase 
 			captures = "one capture, the match less its literal affixes (no capture pass)"
 			p.numGroups = 2
 			p.captureBody = appendAffixSingleCaptureCodeEntry(nil, pre, suf)
+			p.affix = &[2]int32{int32(pre), int32(suf)} //nolint:gosec // a literal's length
 			return p, nil
 		}
+	}
+
+	if buildOpts.groupsPass > 0 && !anchored && p.addGroupsPass(mp, buildOpts.groupsPass, buildOpts) {
+		return p, nil
 	}
 
 	// selTDFA is the table the selector already built to decide eligibility; it
@@ -3602,6 +3643,8 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		slotStreamFindNext:        byte(streamNextTypeIdx),
 		slotStreamFindFinish:      byte(streamI32TypeIdx),
 		slotStreamFindRebase:      0x00,
+		slotStreamJumpScan:        0x02, // (a, bias, list)→i32
+		slotStreamJumpDecide:      0x02, // (a, bias, row)→i32
 		slotStreamSubOpen:         0x00,
 		slotStreamSubDiscardable:  byte(streamI32TypeIdx),
 		slotStreamSubPush:         0x02,
@@ -3849,7 +3892,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		cs = p.appendStartAnywhereBodies(cs, base)
 		if p.captureBody != nil {
 			cs = p.appendCaptureBodies(cs, base+captureOff)
-			if !p.anchored {
+			if p.hasGroupsWrapper() {
 				wrapperTableMemIdx := 0
 				if !standalone {
 					wrapperTableMemIdx = 1
@@ -3870,7 +3913,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 			if p.anchored {
 				// Path B: captureBody IS the exported groups
 				// function — no separate find function to compose over.
-				cs = appendBatchLitChainGroupsWrapperCodeEntry(cs, base+captureOff, p.numGroups, p.outGroups(), p.captureFromMode)
+				cs = appendBatchLitChainGroupsWrapperCodeEntry(cs, base+captureOff, p.numGroups, p.outGroups(), p.captureFromMode, p.minLen)
 			} else {
 				batchTableMemIdx := 0
 				if !standalone {
@@ -3910,7 +3953,7 @@ func assembleModule(patterns []*compiledPattern, memPages int32, standalone bool
 		if p.stream != nil {
 			opts.owners.markStream(len(cs), p.ownerName())
 		}
-		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base)
+		cs = p.appendStreamBodies(cs, tableMemIdxFor(standalone), base, globals)
 	}
 	opts.owners.mark(len(cs), "")
 	if opts.Component {
@@ -5557,7 +5600,7 @@ func appendBatchGroupsWrapperCodeEntry(cs []byte, findFuncIdx, captureFuncIdx, n
 //
 // Locals (beyond params 0-4): 5=pos i32, 6=count i32, 7=recBase i32,
 // 8=r i32, 9=slotVal i32 (narrowing form only).
-func buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups int, mode findFromMode) []byte {
+func buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups int, mode findFromMode, minLen int32) []byte {
 	if !mode.native() && mode != ffAnchoredZeroOnly {
 		panic("compile: batch groups over an anchored capture body with mode " +
 			mode.String() + " — see find_from.go")
@@ -5569,12 +5612,20 @@ func buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups in
 	// Locals: 5 × i32 (pos, count, recBase, r, slotVal). slotVal is unused by
 	// the native form; declaring it regardless keeps the local indices of the
 	// two forms identical.
+	// With an empty match to suppress, prevEnd after them.
 	b = append(b, 0x01)
-	b = append(b, 0x05, 0x7F)
+	if minLen == 0 {
+		b = append(b, 0x06, 0x7F)
+	} else {
+		b = append(b, 0x05, 0x7F)
+	}
 
 	// pos = start_pos; count = 0
 	b = append(b, 0x20, 0x04, 0x21, 0x05)
 	b = append(b, 0x41, 0x00, 0x21, 0x06)
+	if minLen == 0 {
+		b = append(b, 0x41, 0x7F, 0x21, 0x0A) // prevEnd = -1
+	}
 
 	b = append(b, 0x02, 0x40) // block $done
 	b = append(b, 0x03, 0x40) // loop $L
@@ -5633,8 +5684,19 @@ func buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups in
 	b = append(b, 0x20, 0x07, 0x20, 0x07, 0x28, 0x02, 0x08, 0x36, 0x02, 0x00)
 	b = append(b, 0x20, 0x07, 0x20, 0x07, 0x28, 0x02, 0x0C, 0x36, 0x02, 0x04)
 
-	// count += 1
-	b = append(b, 0x20, 0x06, 0x41, 0x01, 0x6A, 0x21, 0x06)
+	if minLen > 0 {
+		// count += 1
+		b = append(b, 0x20, 0x06, 0x41, 0x01, 0x6A, 0x21, 0x06)
+	} else {
+		// An empty match where the last reported one ended is not reported
+		// (buildBatchGroupsWrapperBody): not counted, its record is reused.
+		b = append(b, 0x20, 0x07, 0x28, 0x02, 0x00, 0x20, 0x07, 0x28, 0x02, 0x04, 0x46) // start == end
+		b = append(b, 0x20, 0x07, 0x28, 0x02, 0x00, 0x20, 0x0A, 0x46)                   // start == prevEnd
+		b = append(b, 0x71, 0x45, 0x04, 0x40)                                           // unless both: if
+		b = append(b, 0x20, 0x06, 0x41, 0x01, 0x6A, 0x21, 0x06)                         // count += 1
+		b = append(b, 0x20, 0x07, 0x28, 0x02, 0x04, 0x21, 0x0A)                         // prevEnd = end
+		b = append(b, 0x0B)
+	}
 
 	// pos = end > start ? end : start + 1, reading the absolute start/end
 	// just written to the record header at recBase+0/recBase+4.
@@ -5659,8 +5721,8 @@ func buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups in
 
 // appendBatchLitChainGroupsWrapperCodeEntry appends a size-prefixed Path B
 // batch groups wrapper body to cs.
-func appendBatchLitChainGroupsWrapperCodeEntry(cs []byte, captureFuncIdx, numGroups, outGroups int, mode findFromMode) []byte {
-	body := buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups, mode)
+func appendBatchLitChainGroupsWrapperCodeEntry(cs []byte, captureFuncIdx, numGroups, outGroups int, mode findFromMode, minLen int32) []byte {
+	body := buildBatchLitChainGroupsWrapperBody(captureFuncIdx, numGroups, outGroups, mode, minLen)
 	cs = utils.AppendULEB128(cs, uint32(len(body)))
 	return append(cs, body...)
 }

@@ -90,14 +90,14 @@ func rustStreamP3(src string, p3 bool) string {
 	}
 	return replaceEachOnce(src,
 		"{\n    inner: ", "{\n    w: wit_bindgen::StreamWriter<u8>,\n    inner: ",
-		"> {\n    Ok(", "> {\n    let (w, r) = super::wit_stream::new::<u8>();\n    Ok(",
-		ctor, strings.Replace(strings.Replace(ctor, "{ inner: ", "{ w, inner: ", 1), "::new(), ", "::new(r), ", 1),
+		"\n    Ok(", "\n    let (w, r) = super::wit_stream::new::<u8>();\n    Ok(",
+		ctor, strings.NewReplacer("{ inner: ", "{ w, inner: ", "::new()", "::new(r)", "::new(", "::new(r, ").Replace(ctor),
 		"self.inner.push(chunk)", "rx_stream_push(&self.w, chunk, |n| self.inner.push(n))",
 	)
 }
 
 // rustStreamCtor finds a stream wrapper's resource constructor.
-var rustStreamCtor = regexp.MustCompile(`\{ inner: [A-Za-z0-9_:]+::new\(\), `)
+var rustStreamCtor = regexp.MustCompile(`\{ inner: [A-Za-z0-9_:]+::new\((batch as u32)?\), `)
 
 // replaceEachOnce replaces each (old, new) pair of pairs in src, every old
 // occurring exactly once: a template that changed under it panics at
@@ -161,15 +161,36 @@ func genRustComponentStreamP2(iface, field, f, kebab string, sz *compile.StreamS
 			limit = fmt.Sprint(lim)
 		}
 		item, raw, step, conv := "(usize, usize)", "(u32, u32)", "FindStep", "(x.0 as usize, x.1 as usize)"
+		groups := 0
 		switch field {
 		case "find":
 			item, raw, step, conv = "SetMatch", iface+"::SetMatch", "SetStep", "SetMatch { pattern_id: x.id as i32, start: x.start as usize, end: x.end as usize }"
 		case "groups_func":
 			// Each match's groups, the whole-input groups iterator's item.
-			item, raw, step = "Vec<Option<Span>>", "Vec<Option<(u32, u32)>>", "GroupsStep"
-			conv = "x.into_iter().map(|g| g.map(|(s, e)| Span { start: s as usize, end: e as usize })).collect()"
+			// The bindings return one flat list, the matches' groups one after
+			// another.
+			item, raw, step = "Vec<Option<Span>>", "Option<(u32, u32)>", "GroupsStep"
+			groups = sz.Groups
 		}
-		return strings.NewReplacer("{ITEM}", item, "{RAW}", raw, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
+		edits := []string{}
+		if groups > 0 {
+			edits = append(edits, "        if let Some(x) = self.batch.next() {\n            return Ok(Step::Match({CONV}));\n        }",
+				"        if self.batch.len() > 0 {\n            return Ok(Step::Match(self.groups()));\n        }",
+				"                match self.batch.next() {\n                    Some(x) => Ok(Step::Match({CONV})),\n                    None => Ok(Step::NeedInput(0)),\n                }",
+				"                if self.batch.len() == 0 {\n                    return Ok(Step::NeedInput(0));\n                }\n                Ok(Step::Match(self.groups()))",
+				"    /// The next match, NeedInput", fmt.Sprintf("    /// The next match's groups, taken from the flat list.\n    fn groups(&mut self) -> Vec<Option<Span>> {\n        self.batch.by_ref().take(%d).map(|g| g.map(|(s, e)| Span { start: s as usize, end: e as usize })).collect()\n    }\n\n    /// The next match, NeedInput", groups))
+		}
+		if sz != nil && sz.Batch {
+			edits = append(edits, rustComponentBatchEdits...)
+		}
+		words := 2
+		switch {
+		case groups > 0:
+			words = 2 * groups
+		case field == "find":
+			words = 3
+		}
+		return strings.NewReplacer("{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*words)), "{ITEM}", item, "{RAW}", raw, "{STEP}", step, "{CONV}", conv, "{LIMIT}", limit).Replace(r.Replace(replaceEachOnce(`/// A stream of {F}: the input pushed in chunks, its matches one step at a
 /// time, in stream positions. The stream lives in the regexp component.
 pub struct {T} {
     inner: {I}::{R},
@@ -226,7 +247,7 @@ impl {T} {
     /// The next match, NeedInput(keep) once every byte pushed is read, or Done.
     ///
     /// # Errors
-    /// Err(Error::OutOfMemory), Err(Error::UnboundedBufferCap), Err(Error::AttemptTooOld):
+    /// Err(Error::OutOfMemory), Err(Error::InputBufferCap), Err(Error::AttemptTooOld):
     /// the stream is dead, every later call answers the same.
     pub fn step(&mut self) -> Result<Step<{ITEM}>> {
         if let Some(x) = self.batch.next() {
@@ -246,7 +267,7 @@ impl {T} {
     }
 }
 
-`))
+`, edits...)))
 	}
 	push := map[string]string{
 		"match_func": "Ok(c) => { self.complete |= c; c }",
@@ -386,6 +407,28 @@ impl {T} {
 }
 
 `, rustComponentPrefixEdits...)))
+}
+
+// rustComponentBatchEdits make the Rust component stub's find stream one of
+// an entry with `batch: true`: the resource is opened with the batch size,
+// checked here as the module stub checks it.
+var rustComponentBatchEdits = []string{
+	"pub fn {F}() -> Result<{T}> {\n    Ok(", `pub fn {F}() -> Result<{T}> {
+    {F}_batch(1)
+}
+
+/// Opens a stream of {F} that takes up to batch results from the component at
+/// a time: fewer calls where there are many matches. Its step still gives them
+/// one by one, and never waits for a batch to fill.
+///
+/// # Errors
+/// Err(Error::BadBatchSize) for a batch of 0, or over {MAXBATCH}.
+pub fn {F}_batch(batch: usize) -> Result<{T}> {
+    if batch == 0 || batch > {MAXBATCH} {
+        return Err(Error::BadBatchSize);
+    }
+    Ok(`,
+	"{R}::new(), ", "{R}::new(batch as u32), ",
 }
 
 // rustComponentPrefixEdits make the Rust component stub's match_func stream

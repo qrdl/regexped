@@ -197,6 +197,16 @@ func genInput(spec string, n int) ([]byte, error) {
 		}
 		return b, nil
 	}
+	if k, ok := strings.CutPrefix(spec, "late:"); ok {
+		// k starts, a run of n bytes none of them ends in, then what ends
+		// them one at a time, 300 bytes apart.
+		starts, err := strconv.Atoi(k)
+		if err != nil {
+			return nil, fmt.Errorf("bad generator segment %q", spec)
+		}
+		return []byte(strings.Repeat("a,", starts) + strings.Repeat("z", n) +
+			strings.Repeat(","+strings.Repeat("y", 300), 2*starts)), nil
+	}
 	var pre, rep, suf string
 	for _, seg := range strings.Split(spec, "|") {
 		switch {

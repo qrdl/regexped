@@ -21,7 +21,7 @@ export and as a stream, and both are driven over the same input:
 An entry is measured whether or not it says `streaming:`. One that does keeps
 its settings; one that does not is measured with `streaming: true`. An entry
 that cannot be compiled as a stream is reported with the reason — a find that
-needs `unbounded_buffer`, a hint that cannot act on a stream, an
+needs `max_input_buffer`, a hint that cannot act on a stream, an
 `overlapping: true` set — and the run goes on.
 
 ```

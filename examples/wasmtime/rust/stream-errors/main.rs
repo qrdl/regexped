@@ -6,9 +6,9 @@
 // program keeps the bytes it may still have to print — after each NeedInput,
 // the last `keep` bytes pushed, the only ones a match not reported yet can
 // start in — and rebases the stream so position 0 is the first of them, so
-// positions stay small however long the input. A line longer than LIMIT is
-// an error: the bytes kept for an unfinished line would otherwise grow with
-// it.
+// positions stay small however long the input. A line longer than the config's
+// max_input_buffer is an error from step(), so the bytes kept for an
+// unfinished line never grow past twice that.
 include!("stub.rs");
 
 use std::io::{Read, Write};
@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use errors::{error_lines, Pushed, Step};
 
 const CHUNK: usize = 4096;
-const LIMIT: usize = 1 << 20;
 
 fn main() {
     if let Err(e) = run() {
@@ -46,9 +45,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Step::Done => break,
             Step::NeedInput(keep) => {
-                if keep > LIMIT {
-                    return Err(format!("a line longer than {LIMIT} bytes at offset {}", origin + (kept.len() - keep) as u64).into());
-                }
                 // Only the last `keep` bytes can still be part of a match.
                 let drop = kept.len() - keep;
                 kept.drain(..drop);

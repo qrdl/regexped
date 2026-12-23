@@ -226,7 +226,7 @@ func witFuncs(cfg config.BuildConfig) ([]witFunc, error) {
 				if c.kind == witKindStreamGroups {
 					step = "groups-step"
 				}
-				f.sig = streamResource(kebab, shape, step, cfg.WasiP3())
+				f.sig = streamResource(kebab, shape, step, cfg.WasiP3(), re.Batch)
 			}
 			if prev, dup := claimed[kebab]; dup {
 				return nil, fmt.Errorf("%s %q and %s %q both map to the WIT name %q: rename one of them",
@@ -322,13 +322,14 @@ func ComponentArtifactsWithSets(cfg config.BuildConfig) (
 			resources[c.origin] = streamResourceNames(setsPrefix, c.kebab, c.field, cfg.WasiP3())
 		}
 	}
-	if cfg.WasiP3() {
-		for k, n := range resources {
-			if n.InputStream {
-				n.InputClosedCode = inputClosedCase(cfg)
-				resources[k] = n
-			}
+	for k, n := range resources {
+		if n.InputStream {
+			n.InputClosedCode = inputClosedCase(cfg)
 		}
+		if n.Stream {
+			n.BadBatchCode = badBatchCase(cfg)
+		}
+		resources[k] = n
 	}
 	return renderWit(cfg, pkg, world, funcs, sets),
 		exportNamesFrom(prefix, funcs),
@@ -410,6 +411,8 @@ type PatternResourceNames struct {
 	// (inputClosedCase), which such a push answers once the input's writer
 	// is gone.
 	InputClosedCode uint32
+	// BadBatchCode is its bad-batch-size case (badBatchCase).
+	BadBatchCode uint32
 }
 
 // resourceNamesFrom builds the per-resource name table for the iterating
@@ -478,7 +481,7 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 	// enum is the interface's type, and every other config keeps it.
 	psc, pscCase := ".\n", ""
 	if cfg.AnyOverlappingStream() {
-		psc = "; pending-starts-cap —\n    /// more pending match starts than unbounded_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
+		psc = "; pending-starts-cap —\n    /// more pending match starts than max_input_buffer allows (an\n    /// overlapping set find), the stream is dead.\n"
 		pscCase = ", pending-starts-cap"
 	}
 	// input-closed only under wasi 0.3.0, after every other case: a stream's
@@ -488,14 +491,20 @@ func errorCodeEnum(cfg config.BuildConfig) string {
 		psc = strings.TrimSuffix(psc, ".\n") + "; input-closed —\n    /// push after the writer of the stream's input was dropped, nothing\n    /// taken.\n"
 		icCase = ", input-closed"
 	}
+	// bad-batch-size only where a stream takes a batch size.
+	bbCase := ""
+	if cfg.AnyBatchStream() {
+		psc = strings.TrimSuffix(psc, ".\n") + "; bad-batch-size — a batch\n    /// size of 0, or one whose results pass 2 GiB: the first answer of\n    /// such a stream, which is dead.\n"
+		bbCase = ", bad-batch-size"
+	}
 	doc := "    /// The stream cases: stream-finished — push or finish after finish;\n" +
 		"    /// below-floor — rebase below the keep count; position-overflow — a\n" +
 		"    /// position would pass 2^32 - 1, 2^32 - 2 on a groups stream (rebase\n" +
-		"    /// lower); unbounded-buffer-cap — more kept bytes than unbounded_buffer\n" +
+		"    /// lower); input-buffer-cap — more kept bytes than max_input_buffer\n" +
 		"    /// allows, the stream is dead; rebase-not-now —\n" +
 		"    /// rebase only on a new stream or after need-input; attempt-too-old — an\n" +
 		"    /// attempt alive for more than 2 GiB, the stream is dead" + psc
-	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, unbounded-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + icCase + " }\n"
+	return doc + "    enum error-code { out-of-memory, malformed-cache, out-of-order, stream-finished, below-floor, position-overflow, input-buffer-cap, rebase-not-now, attempt-too-old" + pscCase + icCase + bbCase + " }\n"
 }
 
 // inputClosedCase is the error-code enum's input-closed case under wasi
@@ -505,6 +514,15 @@ func inputClosedCase(cfg config.BuildConfig) uint32 {
 		return 10
 	}
 	return 9
+}
+
+// badBatchCase is the error-code enum's bad-batch-size case, its last.
+func badBatchCase(cfg config.BuildConfig) uint32 {
+	n := inputClosedCase(cfg)
+	if cfg.WasiP3() {
+		n++
+	}
+	return n
 }
 
 // witMatcherStreamTypes are the types the matcher interface's streams use.
@@ -538,10 +556,11 @@ func witMatcherStreamTypes(funcs []witFunc) string {
 			"    variant find-step { results(list<tuple<u32, u32>>), need-input(u32), done }\n"
 	}
 	if groups {
-		out += "\n    /// One step of a groups stream: matches, each its capture groups as stream\n" +
-			"    /// positions (index 0 the whole match, none a group that took no part);\n" +
+		out += "\n    /// One step of a groups stream: the matches' capture groups as stream\n" +
+			"    /// positions, match after match — each match the same number of them,\n" +
+			"    /// the first the whole match, none a group that took no part;\n" +
 			"    /// need-input with the keep count; done.\n" +
-			"    variant groups-step { results(list<list<option<tuple<u32, u32>>>>), need-input(u32), done }\n"
+			"    variant groups-step { results(list<option<tuple<u32, u32>>>), need-input(u32), done }\n"
 	}
 	return out
 }
@@ -556,7 +575,7 @@ func streamDoc(field string) string {
 	case "find_func", "find":
 		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, need-input when every byte pushed has been\nread, done at the end. Positions count from rebase's origin."
 	case "groups_func":
-		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, each with its capture groups (index 0 the\nwhole match, none a group that took no part, the list length fixed per\npattern), need-input when every byte pushed has been read, done at the end.\nPositions count from rebase's origin."
+		return "A STREAM of the input, pushed in chunks: next answers the matches of the\nwhole input as they are decided, each with its capture groups (the first the\nwhole match, none a group that took no part, their number fixed per\npattern), need-input when every byte pushed has been read, done at the end.\nPositions count from rebase's origin."
 	case "scan_any":
 		return "A STREAM of the input: some(id) of a pattern that matches somewhere, from\nthe push that found it, or from finish."
 	case "match_any":
@@ -568,7 +587,7 @@ func streamDoc(field string) string {
 // streamResource is a stream resource's WIT; step is the find stream's step
 // type. p3 (wasi: 0.3.0): the constructor takes the input's reading end and
 // push the length of the chunk the caller has started writing to it.
-func streamResource(kebab, field, step string, p3 bool) string {
+func streamResource(kebab, field, step string, p3, batch bool) string {
 	var push, finish string
 	rebase := false
 	switch field {
@@ -585,11 +604,16 @@ func streamResource(kebab, field, step string, p3 bool) string {
 	default: // scan_all, match_all
 		push, finish = "result<ids-push, error-code>", "result<list<u32>, error-code>"
 	}
+	batchDoc, batchArg, comma := "", "", ""
+	if batch && config.IsFindStreamField(field) {
+		batchDoc = "        /// batch: the most matches one next answers, 1 or more.\n"
+		batchArg, comma = "batch: u32", ", "
+	}
 	var b strings.Builder
 	if p3 {
 		fmt.Fprintf(&b, "    resource %s {\n"+
 			"        /// data: the input. Its writer starts writing a chunk, then calls push.\n"+
-			"        constructor(data: stream<u8>);\n"+
+			"%s        constructor(data: stream<u8>%s);\n"+
 			"        /// Takes the chunk being written to data, at most len bytes: len is\n"+
 			"        /// the length of that write. Memory for len bytes is reserved before\n"+
 			"        /// they are read. A read too large for the host traps (wasmtime 52:\n"+
@@ -597,9 +621,9 @@ func streamResource(kebab, field, step string, p3 bool) string {
 			"        /// must be started before the call: a stream the host writes\n"+
 			"        /// (stdin's) is not supported — its read would have to wait, and\n"+
 			"        /// push may not.\n"+
-			"        push: func(len: u32) -> %s;\n", kebab, push)
+			"        push: func(len: u32) -> %s;\n", kebab, batchDoc, comma+batchArg, push)
 	} else {
-		fmt.Fprintf(&b, "    resource %s {\n        constructor();\n        push: func(chunk: list<u8>) -> %s;\n", kebab, push)
+		fmt.Fprintf(&b, "    resource %s {\n%s        constructor(%s);\n        push: func(chunk: list<u8>) -> %s;\n", kebab, batchDoc, batchArg, push)
 	}
 	if config.IsFindStreamField(field) {
 		fmt.Fprintf(&b, "        next: func() -> result<%s, error-code>;\n", step)

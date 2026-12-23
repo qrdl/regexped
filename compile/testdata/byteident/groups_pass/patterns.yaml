@@ -1,0 +1,10 @@
+# groups_func by the FIND and one forward PASS over the match it reports
+# (buildWholePass): the find goes straight to a literal behind a loop, to one a
+# bounded distance into the match, or backward from the text's end.
+patterns:
+  - regexp: '(\w+)@(\w+)\.com'
+    groups_func: pass_literal
+  - regexp: '(\d{2}):(\d{2})'
+    groups_func: pass_mandatory
+  - regexp: '(\w+)\.(\w+)$'
+    groups_func: pass_suffix

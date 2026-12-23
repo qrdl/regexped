@@ -29,7 +29,7 @@ import (
 // change only — a field renamed or removed, or a field's meaning or value set
 // changed; a new field does not bump it. TestReportSchemaFields pins the field
 // set, so a change that should have bumped it fails there.
-const ReportSchema = 1
+const ReportSchema = 2
 
 // VerboseLevel is how much the report says: one line per pattern and set, or
 // everything.
@@ -112,6 +112,11 @@ type ReportPattern struct {
 	// Scan is how the search finds candidate starts ("none" when it tries
 	// every position).
 	Scan string `json:"scan,omitempty"`
+	// Groups is how groups fills its groups, and why, where it is not the
+	// TDFA, Backtracking or a specialised body: "one read …" searches and
+	// fills them in one read of the text, "the find, then one pass …" fills
+	// them in one pass over the match the find reports.
+	Groups string `json:"groups,omitempty"`
 	// Memory is "constant", or "grows with input: <what>".
 	Memory string `json:"memory"`
 
@@ -157,8 +162,12 @@ type ReportStream struct {
 	ReadPast       int   `json:"read_past,omitempty"`
 	InputMin       int   `json:"input_min,omitempty"`
 	MaxInputBuffer int64 `json:"max_input_buffer,omitempty"`
-	// Unbounded: the read-past is unbounded and ReadPast is the
-	// unbounded_buffer cap; NotesRecordBytes are the notes per kept byte and
+	// Decides is when a find_func stream, which runs the whole-input find over
+	// the bytes it keeps, reports a match.
+	Decides string `json:"decides,omitempty"`
+	// Unbounded: nothing but max_input_buffer limits the bytes a stream
+	// keeps — a match, or what is read past one, can have any length;
+	// NotesRecordBytes are the notes per kept byte and
 	// NotesMaxBytes the largest notes buffer one stream asks for.
 	Unbounded        bool  `json:"unbounded,omitempty"`
 	NotesRecordBytes int   `json:"notes_record_bytes,omitempty"`
@@ -172,9 +181,9 @@ type ReportStream struct {
 	// (stream_loop_skip.go) ("": byte by byte). A set's find: per lockstep
 	// product and per member run side by side.
 	LoopSkip string `json:"loop_skip,omitempty"`
-	// Window, a set's find stream: set_switch_window, or "no effect" when
-	// the find is one automaton.
-	Window string `json:"set_switch_window,omitempty"`
+	// ReadAhead, a set's find stream of several automata: how far one may
+	// read ahead of the others.
+	ReadAhead int64 `json:"read_ahead_bytes,omitempty"`
 	// Input is how the input reaches the stream when not by push's chunk:
 	// "stream<u8>" in a wasi 0.3.0 component (the constructor takes the
 	// reading end, push the chunk's length).
@@ -262,6 +271,40 @@ const (
 	findKindAnchored    = "anchored"
 	findKindBacktrack   = "Backtracking"
 )
+
+// engineOneRead is the engine of an entry whose only body is a one-read
+// groups_func.
+const engineOneRead = "one read"
+
+// oneRead: the groups export searches on its own and keeps nothing.
+func (p *PatternReport) oneRead() bool { return p.GroupsWay == GroupsWayOneRead }
+
+// groupsWay records how a groups_func fills its groups.
+func (r *Reporter) groupsWay(way string) {
+	if r != nil && r.cur != nil {
+		r.cur.Groups = way
+	}
+}
+
+// oneRead records a one-read groups body; alone: the entry has no other.
+func (r *Reporter) oneRead(x *wholeEmit, alone bool) {
+	if r == nil || r.cur == nil {
+		return
+	}
+	r.cur.GroupsWay = GroupsWayOneRead
+	r.groupsWay("one read of the text, no find before it: " + x.note())
+	if alone {
+		r.Reason(engineOneRead + ": the groups automaton searches and fills the groups")
+	}
+}
+
+// groupsPass adds the pass's automaton to the way recorded for it.
+func (r *Reporter) groupsPass(x *wholeEmit) {
+	if r != nil && r.cur != nil {
+		r.cur.GroupsWay = GroupsWayJump
+		r.cur.Groups += "; " + x.note()
+	}
+}
 
 // scanRecord is one scan strategy a find body chose: a short kind for the
 // brief report, and the note that says it in full.
@@ -628,6 +671,13 @@ func (p PatternReport) displayName() string {
 
 // ── Memory ceilings ────────────────────────────────────────────────────────
 
+// inputCopy names the input's own copy among the terms; growsWithInput begins
+// the memory class of what has others.
+const (
+	inputCopy      = "input copy"
+	growsWithInput = "grows with input: "
+)
+
 // memTerm is one input-dependent region of one export.
 type memTerm struct {
 	what    string
@@ -741,7 +791,7 @@ func searchTerms(s SearchSize, exports []string, label string) []memTerm {
 // component) makes in the module's memory.
 func inputTerm(exports []string) memTerm {
 	return memTerm{
-		what: "input copy", exports: exports, when: "every call",
+		what: inputCopy, exports: exports, when: "every call",
 		formula: "len B", size: func(n int64) int64 { return n },
 	}
 }
@@ -751,7 +801,7 @@ func patternTerms(p PatternReport, m moduleReport) []memTerm {
 	var out []memTerm
 	var searching []string
 	for _, e := range p.Exports {
-		if e == "find" || e == "groups" {
+		if e == "find" || e == "groups" && !p.oneRead() {
 			searching = append(searching, e)
 		}
 	}
@@ -962,7 +1012,7 @@ func grows(terms []memTerm) string {
 		if i := strings.Index(w, " ("); i >= 0 {
 			w = w[:i]
 		}
-		if w == "input copy" || seen[w] {
+		if w == inputCopy || seen[w] {
 			continue
 		}
 		seen[w] = true
@@ -971,7 +1021,7 @@ func grows(terms []memTerm) string {
 	if len(what) == 0 {
 		return "constant"
 	}
-	return "grows with input: " + strings.Join(what, ", ")
+	return growsWithInput + strings.Join(what, ", ")
 }
 
 // ceilings renders terms for the report.
@@ -1273,7 +1323,7 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			Automaton: auto, States: states, Classes: classes,
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, InputMin: sz.InputMin,
 			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
-			Unbounded:      len(unb) > 0, NotesMaxBytes: sz.NotesMax, Window: "no effect (one automaton)", IdleSkip: skip})
+			Unbounded:      len(unb) > 0, NotesMaxBytes: sz.NotesMax, IdleSkip: skip})
 	} else if f != nil {
 		rs.Capabilities = append(rs.Capabilities, "find")
 		prods, side, states, classes := 0, 0, 0, 0
@@ -1301,15 +1351,15 @@ func (r *Reporter) noteSetStreams(sc config.SetConfig, st *setStreams, members, 
 			}
 		}
 		sz := f.size()
-		window := humanBytes(int64(f.window))
+		window := int64(f.window)
 		if len(f.subs) < 2 {
-			window = "no effect (one automaton)"
+			window = 0
 		}
 		rs.Streams = append(rs.Streams, ReportStream{Export: f.export, Of: "find", Shape: "find",
 			Automaton: fmt.Sprintf("%d lockstep products + %d members side by side", prods, side), States: states, Classes: classes,
 			StateBytes: sz.StateBytes, OutBytes: sz.OutBytes, ReadPast: sz.InputMin - 4, InputMin: sz.InputMin,
 			MaxInputBuffer: int64(sz.MaxInputBuffer.Bytes()), //nolint:gosec // a configured size
-			Unbounded:      unb, NotesRecordBytes: rec, NotesMaxBytes: sz.NotesMax, Window: window,
+			Unbounded:      unb, NotesRecordBytes: rec, NotesMaxBytes: sz.NotesMax, ReadAhead: window,
 			LoopSkip: strings.Join(loops, " | ")})
 	}
 	_ = idSpace
@@ -1321,8 +1371,11 @@ func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPatter
 	if name == "" {
 		name = p.Pattern
 	}
-	out := ReportPattern{Name: name, Exports: p.Exports, Streams: p.Streams}
-	if out.Exports == nil {
+	out := ReportPattern{Name: name, Exports: p.Exports, Streams: p.Streams, Groups: p.Groups}
+	// A find_func stream runs the whole-input find, which the module does not
+	// export: an entry's searching exports are all whole-input or all streams.
+	stream := slices.ContainsFunc(p.Streams, func(s ReportStream) bool { return s.Decides != "" })
+	if out.Exports == nil || stream {
 		out.Exports = []string{}
 	}
 	switch {
@@ -1330,12 +1383,15 @@ func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPatter
 		out.Engine = p.Engine.String()
 	case strings.HasPrefix(p.Reason, "specialised body"):
 		out.Engine = "specialised body"
+	case strings.HasPrefix(p.Reason, engineOneRead):
+		out.Engine = engineOneRead
 	case strings.HasPrefix(p.Reason, "refused"), strings.HasPrefix(p.Reason, "failed"):
 		out.Engine = "refused"
 	default:
 		out.Engine = "none"
 	}
-	searches := contains(p.Exports, "find") || contains(p.Exports, "groups")
+	// A one-read groups_func on its own runs no find.
+	searches := contains(p.Exports, "find") || contains(p.Exports, "groups") && !p.oneRead()
 	if searches {
 		out.Find, out.SwitchTo = p.Find, p.SwitchTo
 		out.Scan = "none"
@@ -1344,7 +1400,14 @@ func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPatter
 		}
 	}
 	terms := patternTerms(p, m)
+	if stream {
+		// Its input and answers are the stream's, which its line sizes.
+		terms = slices.DeleteFunc(terms, func(t memTerm) bool { return t.what == inputCopy || t.blocks })
+	}
 	out.Memory = grows(terms)
+	if stream {
+		out.Memory = strings.Replace(out.Memory, growsWithInput, "per open stream, grows with its input buffer (len): ", 1)
+	}
 	if !full {
 		return out
 	}
@@ -1370,7 +1433,9 @@ func buildPatternReport(p PatternReport, m moduleReport, full bool) ReportPatter
 	sort.Strings(out.Opts)
 	out.TableBytes, out.CodeBytes = p.TableBytes, p.CodeBytes
 	out.Ceilings = ceilings(terms, m)
-	out.MaxInput = maxInputs(p.Exports, terms, m)
+	if !stream {
+		out.MaxInput = maxInputs(p.Exports, terms, m)
+	}
 	return out
 }
 
@@ -1523,7 +1588,7 @@ func writeFull(w io.Writer, rep Report) {
 			}
 			line := "    engine: " + p.Engine
 			switch {
-			case p.Engine == "none" || p.Engine == "specialised body" || p.Engine == "refused":
+			case p.Engine == "none" || p.Engine == engineOneRead || p.Engine == "specialised body" || p.Engine == "refused":
 				if p.EngineReason != "" {
 					line = "    engine: " + p.EngineReason
 				}
@@ -1540,6 +1605,9 @@ func writeFull(w io.Writer, rep Report) {
 					l += " — " + p.FindReason
 				}
 				fmt.Fprintln(w, l)
+			}
+			if p.Groups != "" {
+				fmt.Fprintln(w, "    groups: "+p.Groups)
 			}
 			if p.Scan != "" {
 				l := "    scan:   " + p.Scan
@@ -1587,20 +1655,28 @@ func writeStream(w io.Writer, indent string, st ReportStream) {
 	if st.MaxInputBuffer > 0 {
 		limit = "up to max_input_buffer " + humanBytes(st.MaxInputBuffer)
 	}
-	if st.Unbounded {
-		fmt.Fprintf(w, "%sreads past a match without bound, keeps at most %d B (unbounded_buffer, K); input buffer at least %d B, %s\n",
-			more, st.ReadPast, st.InputMin, limit)
+	switch {
+	case st.Decides != "":
+		kept := "no limit on the bytes it keeps (max_memory)"
+		if st.MaxInputBuffer > 0 {
+			kept = "keeps at most " + humanBytes(st.MaxInputBuffer) + " for a match not decided yet (max_input_buffer)"
+		}
+		fmt.Fprintf(w, "%sreports a match %s; %s; input buffer at least %d B\n", more, st.Decides, kept, st.InputMin)
+	case st.Unbounded && st.NotesRecordBytes > 0:
+		fmt.Fprintf(w, "%sreads past a match without bound; input buffer at least %d B, %s\n", more, st.InputMin, limit)
 		fmt.Fprintf(w, "%snotes: %d B per kept byte, up to %s per open stream (asked for once a stream re-reads)\n",
 			more, st.NotesRecordBytes, humanBytes(st.NotesMaxBytes))
-	} else {
+	case st.Unbounded:
+		fmt.Fprintf(w, "%skeeps every pending start; input buffer at least %d B, %s\n", more, st.InputMin, limit)
+	default:
 		fmt.Fprintf(w, "%sreads up to %d B past a match (K); input buffer at least %d B, %s\n",
 			more, st.ReadPast, st.InputMin, limit)
 	}
 	if st.IdleSkip != "" {
 		fmt.Fprintf(w, "%swhile idle: %s\n", more, st.IdleSkip)
 	}
-	if st.Window != "" {
-		fmt.Fprintf(w, "%sset_switch_window: %s\n", more, st.Window)
+	if st.ReadAhead > 0 {
+		fmt.Fprintf(w, "%sone automaton reads at most %s ahead of the others\n", more, humanBytes(st.ReadAhead))
 	}
 }
 

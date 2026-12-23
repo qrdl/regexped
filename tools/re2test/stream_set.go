@@ -28,7 +28,7 @@ import (
 // BETWEEN members is unspecified, A1). The keep count at every NEED INPUT is
 // the largest of the members' own (compile.StreamFindOracle, the interpreter
 // of each member's automaton). Standalone and embedded modules alternate,
-// chunk by chunk, and so do set_switch_window 1 byte (every automaton steps
+// chunk by chunk, and so does a switch window of 1 byte (every automaton steps
 // its neighbours' bytes one at a time) and the default. Every chunk is also
 // compiled as an OVERLAPPING streaming set with find alone, driven the same
 // way against each member's match at every start (in no order), its keep
@@ -50,7 +50,7 @@ func (s *setStreamStats) print() {
 	if s.chunks == 0 && len(s.skipped) == 0 && s.skippedRows == 0 {
 		return
 	}
-	fmt.Printf("\nStream leg (sets): %d chunks (%d embedded, %d with set_switch_window 1, %d with notes, %d overlapping too), %d rows, %d drives: %d pass, %d fail\n",
+	fmt.Printf("\nStream leg (sets): %d chunks (%d embedded, %d with a switch window of 1 byte, %d with notes, %d overlapping too), %d rows, %d drives: %d pass, %d fail\n",
 		s.chunks, s.embedded, s.windowed, s.notesChunks, s.overlapChunks, s.rows, s.drives, s.pass, s.fail)
 	keys := make([]string, 0, len(s.skipped))
 	for k := range s.skipped {
@@ -103,13 +103,9 @@ func compileSetStream(engine *wasmtime.Engine, pats []string, selected []int, em
 			ids = append(ids, i)
 		}
 	}
-	st := config.StreamingConfig{On: true, UnboundedBuffer: streamUnbounded}
+	st := config.StreamingConfig{On: true, MaxInputBuffer: streamUnbounded}
 	if windowed {
-		w, err := config.ParseMemorySize("1")
-		if err != nil {
-			return nil, "", err
-		}
-		st.SetSwitchWindow = w
+		defer compile.ForceSetSwitchWindow(compile.ForceSetSwitchWindow(1))
 	}
 	sc := config.SetConfig{Name: "s", Patterns: sel, Unicode: setModeKey(), Streaming: st,
 		Find: ssFind, ScanAny: ssScanAny, ScanAll: ssScanAll, MatchAny: ssMatchAny, MatchAll: ssMatchAll}
@@ -304,7 +300,7 @@ func (ss *setStream) runFind(d findDrive) (map[int][][2]int, error) {
 	sz := ss.size(ssFind)
 	opts := d.opts
 	if d.limited {
-		opts.Limit = sz.InputMin
+		opts.Fixed = true
 	}
 	s, err := streamstub.OpenFind(ss, ssFind, sz, ss.alloc, opts)
 	if err != nil {

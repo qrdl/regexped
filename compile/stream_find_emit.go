@@ -2,7 +2,9 @@ package compile
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/qrdl/regexped/config"
@@ -98,6 +100,7 @@ type streamFindEmit struct {
 	// slots (buildStreamGroups), a result is groups × {start, end}, and a
 	// position stops at streamGroupsMaxPos.
 	groups int
+	batch  bool   // the entry's batch: true
 	pend   bool   // a state holds a pending start (Unicode mode)
 	prefix []byte // the idle skip's prefix literal (D19 (b)); nil: the exit-set skip
 	// lead: prefix is an INNER literal (stream_innerlit.go) with at most
@@ -108,8 +111,7 @@ type streamFindEmit struct {
 	auto     *streamAuto
 	readPast int
 	limit    config.MemorySize // max_input_buffer
-	perCall  int
-	codes    []sfCode // index 1..; 0 is "no action"
+	codes    []sfCode          // index 1..; 0 is "no action"
 	cmapOff  int32
 	infoOff  int32
 	transOff int32
@@ -131,7 +133,7 @@ type streamFindEmit struct {
 	// sets with side-by-side members on dense input median −11.5%.
 	rowR int32
 
-	// An UNBOUNDED read-past (unbounded_buffer): the kept bytes' cap, and the
+	// An UNBOUNDED read-past: the kept bytes' cap, and the
 	// notes (stream_notes.go) — a record of recBytes per byte, one bit per
 	// row; rowOff the per-state row table (u16: row + 1, the rejected flag in
 	// bit 15; 0 not a row); the ring's sizes, in records.
@@ -152,6 +154,7 @@ type streamFindEmit struct {
 	nIdle   int32
 	exit    []byte
 	second  []byte
+	fused   *pairTables // the two probed as one (fusedPair)
 	idleOff int32
 	// A set's existence product has several groups of idle states (members
 	// found are out of it): idleNextOff, when not 0, is each idle state's
@@ -168,6 +171,30 @@ type streamFindEmit struct {
 	// sm: a SET member run side by side (stream_set_find.go), nil for a
 	// pattern's stream.
 	sm *sfSetMode
+
+	// whole: a groups_func over a text given whole (whole_groups.go): no
+	// state block, one match a call. startOff is the state a search starts in
+	// by the byte before it (u16 × 256), 0 when it is one state whatever the
+	// byte.
+	whole bool
+	// noMatch: prefer-no-match, so the idle skip is emitted whatever starts a match.
+	noMatch bool
+	// longRuns: prefer-match on a groups pass, so its loops over whole
+	// characters are crossed 16 bytes at a time where only a rare byte can end
+	// one inside a match (`\pL+` before an `=`). Not without the hint: a run
+	// of a few letters costs more by the skip than by the walk.
+	longRuns bool
+	startOff int32
+	noIdle   bool // no idle state: the groups pass, one attempt
+}
+
+// emitted is the automaton's state s in the emitted numbering (a set
+// product's states have only one).
+func (f *streamFindEmit) emitted(s int32) int32 {
+	if f.perm == nil {
+		return s
+	}
+	return f.perm[s]
 }
 
 // sfSetMode is what a set member's find stream does differently: its results
@@ -243,14 +270,9 @@ func (f *streamFindEmit) blockBytes() int {
 	return int(f.capOff()) + 4*f.auto.nslots
 }
 
-// entryBytes is one result's bytes in out: {start, end}, a groups stream's
-// for each group.
-func (f *streamFindEmit) entryBytes() int {
-	if f.groups > 0 {
-		return abi.StreamGroupsEntryBytes(f.groups)
-	}
-	return abi.StreamFindEntryBytes
-}
+// entryBytes is a groups stream's one result's bytes in out: {start, end} for
+// each group.
+func (f *streamFindEmit) entryBytes() int { return abi.StreamGroupsEntryBytes(f.groups) }
 
 // streamGroupsMaxPos is the largest position a groups stream takes: a slot
 // of 2^32 − 1 is a group that took no part. pushBody and rebaseBody both
@@ -259,8 +281,8 @@ const streamGroupsMaxPos = 0xFFFFFFFE
 
 // size is the find stream's StreamSize.
 func (f *streamFindEmit) size() StreamSize {
-	sz := StreamSize{StateBytes: f.blockBytes(), OutBytes: f.perCall * f.entryBytes(),
-		ResultsPerCall: f.perCall, InputMin: f.readPast + 4, MaxInputBuffer: f.limit, Groups: f.groups}
+	sz := StreamSize{StateBytes: f.blockBytes(), OutBytes: f.entryBytes(),
+		InputMin: f.readPast + 4, MaxInputBuffer: f.limit, Groups: f.groups, Batch: f.batch}
 	if f.groups > 0 {
 		sz.Answer = StreamAnswerGroups
 	}
@@ -268,6 +290,13 @@ func (f *streamFindEmit) size() StreamSize {
 		sz.NotesMax = int64(f.recBytes) * int64(f.maxRecs)
 	}
 	return sz
+}
+
+// streamKeptBuffer is the input buffer a stream that keeps at most kept bytes
+// may take: the kept bytes twice, so moving them down before a push is at
+// most one copy per byte pushed, and room for a character on each side.
+func streamKeptBuffer(kept config.MemorySize) config.MemorySize {
+	return config.MemorySizeOf(min(2*kept.Bytes()+2*sjContext, math.MaxInt32))
 }
 
 // notesRecs is the ring's records for a cap of kept bytes: a power of two at
@@ -282,40 +311,9 @@ func notesRecs(keptCap uint64, recBytes int) (minRecs, maxRecs uint32) {
 	return min(8, maxRecs), maxRecs
 }
 
-// buildStreamFindEmit builds re's streaming find over rp — its groups_func
-// when groups: the find automaton carrying the capture slots — and lays its
-// tables out from tableBase: the emit, its data segment, and one past the
-// tables.
-func buildStreamFindEmit(re config.PatternEntry, rp resolvedProg, tableBase int64, groups bool) (*streamFindEmit, []byte, int64, error) {
-	owner := re.Owner()
-	limit, err := streamMaxStates(owner, re.Streaming, rp.unicode())
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	name, what, ngroups := re.FindFunc, "its streaming find automaton", 0
-	var d *streamAuto
-	if groups {
-		name, what, ngroups = re.GroupsFunc, "its streaming groups automaton", declaredGroups(re.Regexp)
-		d, err = buildStreamGroups(rp, limit, ngroups)
-	} else {
-		d, err = buildStreamFind(rp, limit, false)
-	}
-	if err != nil {
-		if groups {
-			return nil, nil, 0, streamGroupsLimitError(owner, limit)
-		}
-		return nil, nil, 0, streamLimitError(owner, what, limit)
-	}
-	if _, err := checkReadPast(d, owner, "", re.Streaming); err != nil {
-		return nil, nil, 0, err
-	}
-	f, data, end, err := newStreamFindEmit(d, owner, name, re.Streaming, tableBase, nil)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	f.groups = ngroups
-	return f, appendDataSegment(nil, f.cmapOff, data), end, nil
-}
+// errStreamTooLarge: an automaton within its state limit that has no emitted
+// form.
+var errStreamTooLarge = errors.New("too large to stream")
 
 // newStreamFindEmit lays out the find automaton d (its read-past checked)
 // from tableBase: the emit, its tables' bytes, and one past them. sm: a set
@@ -325,9 +323,8 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 	unbounded := rpast == streamReadPastUnbounded
 	if unbounded {
 		// K is the cap: the most bytes a stream may keep past a match.
-		rpast = int(min(st.UnboundedBuffer.Bytes(), 1<<31-5)) //nolint:gosec // capped
-	}
-	if mib := st.MaxInputBuffer; sm == nil && mib.IsSet() && mib.Bytes() < uint64(rpast+4) { //nolint:gosec // a small bound
+		rpast = int(min(st.MaxInputBuffer.Bytes(), 1<<31-5)) //nolint:gosec // capped
+	} else if mib := st.MaxInputBuffer; sm == nil && mib.IsSet() && mib.Bytes() < uint64(rpast+4) { //nolint:gosec // a small bound
 		return nil, nil, 0, fmt.Errorf("%s: streaming: {max_input_buffer: %s} is below the %d bytes a STREAMING %s of it needs "+
 			"(%d bytes it may keep past a match, plus 4); raise max_input_buffer to at least %d, or turn streaming off for it",
 			owner, mib, rpast+4, d.search(), rpast, rpast+4)
@@ -337,18 +334,26 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		if d.nslots > 0 {
 			what = "groups"
 		}
-		return nil, nil, 0, fmt.Errorf("%s: its streaming %s automaton needs %d registers, over %d; turn streaming off for it", owner, what, d.maxRegs, sfiRegsMask)
+		return nil, nil, 0, fmt.Errorf("%s: %w: its streaming %s automaton needs %d registers, over %d; turn streaming off for it", owner, errStreamTooLarge, what, d.maxRegs, sfiRegsMask)
 	}
 	f := &streamFindEmit{export: export, auto: d, readPast: rpast, limit: st.MaxInputBuffer,
-		perCall: st.ResultsPerCallOrDefault(), unbounded: unbounded, sm: sm}
+		unbounded: unbounded, sm: sm}
+	return f.layout(owner, st, tableBase)
+}
+
+// layout lays f's tables out from tableBase: the emit, its tables' bytes, and
+// one past them.
+func (f *streamFindEmit) layout(owner string, st config.StreamingConfig, tableBase int64) (*streamFindEmit, []byte, int64, error) {
+	d, sm, unbounded := f.auto, f.sm, f.unbounded
 	if unbounded {
-		f.keptCap = uint32(min(st.UnboundedBuffer.Bytes(), 0xFFFFFFFF)) //nolint:gosec // capped
-		f.recBytes = int32(d.notesRecordBytes())                        //nolint:gosec // ≤ 255
+		f.limit = streamKeptBuffer(st.MaxInputBuffer)
+		f.keptCap = uint32(min(st.MaxInputBuffer.Bytes(), 0xFFFFFFFF)) //nolint:gosec // capped
+		f.recBytes = int32(d.notesRecordBytes())                       //nolint:gosec // ≤ 255
 		stride := d.notesRecordBytes()
 		if sm != nil {
 			stride = int(sm.stride)
 		}
-		f.minRecs, f.maxRecs = notesRecs(st.UnboundedBuffer.Bytes(), stride)
+		f.minRecs, f.maxRecs = notesRecs(st.MaxInputBuffer.Bytes(), stride)
 	}
 	f.codes = []sfCode{{}}
 	idx := map[string]int{}
@@ -374,7 +379,7 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			at := int(f.perm[s])*nc + cl
 			a := d.actions[d.act[i]]
 			c := sfCode{rec: a.rec, recEmpty: a.recEmpty, copies: a.copies, fresh: a.fresh, final: a.final, rej: a.rej, recCaps: a.recCaps}
-			if a.rec != sfNoRec {
+			if a.rec != sfNoRec && !f.whole {
 				c.rs = f.restartAfter(st, a.rec, a.recEmpty, d.reps[cl])
 			}
 			if to != d.final && d.dead[to] {
@@ -409,7 +414,9 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			inf |= uint32(add(sfCode{rec: sfNoRec, fresh: -1, final: true, rej: e.rej, eof: true})) << sfiEOFShift //nolint:gosec // checked below
 		case sfEOFHit:
 			c := sfCode{rec: e.rec, recEmpty: e.recEmpty, fresh: -1, final: true, rej: e.rej, eof: true, recCaps: e.recCaps}
-			c.rs = f.restartAfter(st, e.rec, e.recEmpty, -1)
+			if !f.whole {
+				c.rs = f.restartAfter(st, e.rec, e.recEmpty, -1)
+			}
 			inf |= uint32(add(c)) << sfiEOFShift //nolint:gosec // checked below
 		}
 		info[f.perm[s]] = inf
@@ -418,7 +425,10 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 		return nil, nil, 0, err
 	}
 	if len(f.codes) > 0xFFFF {
-		return nil, nil, 0, fmt.Errorf("%s: its streaming find automaton has %d actions, over 65,535; turn streaming off for it", owner, len(f.codes)-1)
+		if f.whole {
+			return nil, nil, 0, errWholeTooLarge
+		}
+		return nil, nil, 0, fmt.Errorf("%s: %w: its streaming automaton has %d actions, over 65,535; turn streaming off for it", owner, errStreamTooLarge, len(f.codes)-1)
 	}
 	f.cmapOff = int32(tableBase) //nolint:gosec // a table address
 	cols := nc + 1               // the entries, then the info column
@@ -441,11 +451,20 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			size += 2 * n
 		}
 	}
-	if f.skip {
+	if f.skip && f.nIdle > 1 {
 		f.idleOff = f.cmapOff + int32(size) //nolint:gosec // a table size
 		size += 512
 	}
+	if f.whole && len(f.startStates()) > 1 {
+		if f.startOff = f.idleOff; f.startOff == 0 {
+			f.startOff = f.cmapOff + int32(size) //nolint:gosec // a table size
+			size += 512
+		}
+	}
 	for _, l := range f.loops {
+		if _, ok := l.constAfter(); ok {
+			continue // no table: its runs end in one state
+		}
 		l.tabOff = f.cmapOff + int32(size) //nolint:gosec // a table size
 		size += 512
 	}
@@ -497,16 +516,19 @@ func newStreamFindEmit(d *streamAuto, owner, export string, st config.StreamingC
 			}
 		}
 	}
-	if f.skip {
-		at := int(f.idleOff - f.cmapOff)
+	if off := max(f.idleOff, f.startOff); off != 0 {
+		at := int(off - f.cmapOff)
 		for c := 0; c < 256; c++ {
 			binary.LittleEndian.PutUint16(data[at+2*c:], uint16(f.perm[d.restart[streamKind(c)][0][0]])) //nolint:gosec // under 2^16
 		}
 	}
 	for _, l := range f.loops {
+		if l.tabOff == 0 {
+			continue
+		}
 		at := int(l.tabOff - f.cmapOff)
 		for c := 0; c < 256; c++ {
-			if l.loop[c] {
+			if l.loop[c] || l.utf8 && c >= 0x80 {
 				binary.LittleEndian.PutUint16(data[at+2*c:], uint16(f.perm[l.after[c]])) //nolint:gosec // under 2^16
 			}
 		}
@@ -1011,6 +1033,10 @@ type sfNext struct {
 	// skipLb: the plain walk's label of each loop skip (an action that
 	// enters a loop branches there); nil in the marked walk.
 	skipLb []int
+	// A text given whole (whole_groups.go): the body, and its look for the
+	// needed words, nil for none.
+	whole *wholeEmit
+	needs *needScan
 }
 
 // newSFNext is next's emitter for f.
@@ -1021,6 +1047,9 @@ func newSFNext(f *streamFindEmit, memIdx int) *sfNext {
 // pos pushes the read position; endPos the end of what was pushed.
 func (x *sfNext) pos() {
 	x.w.get(x.lP)
+	if x.f.whole {
+		return // a text given whole: positions are addresses until reported
+	}
 	x.w.get(x.lBias)
 	x.w.op(0x6A)
 }
@@ -1038,6 +1067,11 @@ func (x *sfNext) endPos() {
 // complete: the stream is done; the results of this call first.
 func (x *sfNext) complete(out int) {
 	w := x.w
+	if x.f.whole {
+		w.i32(abi.NoMatch)
+		w.op(0x0F)
+		return
+	}
 	w.get(x.lFl)
 	w.i32(sfbDone)
 	w.op(0x72)
@@ -1073,6 +1107,12 @@ const (
 // skip whose locals would pass 127 is left out.
 func (f *streamFindEmit) skipKind() int {
 	n := 6 + f.baseLocals()
+	if f.whole {
+		n = 0 // its body allocates the skip's locals first
+	}
+	if f.auto.unicode {
+		n++ // utf8Run's base
+	}
 	switch {
 	case f.prefix != nil && n+6+f.guardLocals() <= 128:
 		return skipPrefix
@@ -1080,6 +1120,43 @@ func (f *streamFindEmit) skipKind() int {
 		return skipExit
 	}
 	return skipNone
+}
+
+// locsKind is the skip whose locals the walk needs: the loop skips' are the
+// exit skip's.
+func (f *streamFindEmit) locsKind() int {
+	kind := f.skipKind()
+	if kind == skipNone && len(f.loops) > 0 {
+		kind = skipExit
+	}
+	return kind
+}
+
+// skipLocs allocates the skips' locals.
+func (x *sfNext) skipLocs(kind int) {
+	f, w := x.f, x.w
+	x.sk = &skipLocals{}
+	w.i32s(&x.sk.from, &x.sk.mask)
+	if kind == skipPrefix {
+		w.i32s(&x.sk.ln, &x.sk.as)
+		if f.guardLocals() > 0 {
+			x.sk.guard = w.i32L()
+		}
+	}
+	for _, l := range f.loops {
+		if l.utf8 {
+			x.sk.zero = w.i32L()
+			break
+		}
+	}
+	nv := 1
+	if f.pair || len(f.loops) > 0 {
+		nv = 2
+	}
+	x.sk.v0 = w.v128L()
+	if nv > 1 {
+		x.sk.v1 = w.v128L()
+	}
 }
 
 // guardLocals is the inner literal's guard local: 1 with one, else 0.
@@ -1097,8 +1174,15 @@ func (f *streamFindEmit) idleSkipNote() string {
 		if f.lead > 0 {
 			return (&innerLit{lit: f.prefix, fold: f.fold, lead: f.lead}).note()
 		}
-		return fmt.Sprintf("prefix literal %q, SIMD scan (from %d bytes pushed; fewer: a SIMD probe for its first two bytes)", f.prefix, prefixScanMin)
+		of := "pushed"
+		if f.whole {
+			of = "left"
+		}
+		return fmt.Sprintf("prefix literal %q, SIMD scan (from %d bytes %s; fewer: a SIMD probe for its first two bytes)", f.prefix, prefixScanMin, of)
 	case skipExit:
+		if f.fused != nil {
+			return fmt.Sprintf("SIMD probe for the pairs of %d bytes that leave idleness and the %d that keep the attempt", len(f.exit), len(f.second))
+		}
 		if f.pair {
 			return fmt.Sprintf("SIMD probe for %d bytes that leave idleness, then %d that keep the attempt", len(f.exit), len(f.second))
 		}
@@ -1125,34 +1209,9 @@ func (f *streamFindEmit) nextBody(memIdx int) []byte {
 	if f.sm != nil {
 		x.lreal = w.i32L()
 	}
-	nv := 0
-	kind := f.skipKind()
-	if kind == skipNone && len(f.loops) > 0 {
-		kind = skipExit // the loop skips' locals are the exit skip's
-	}
-	if kind != skipNone {
+	if kind := f.locsKind(); kind != skipNone {
 		// skipKind keeps these under 128: the skips address them as bytes.
-		x.sk = &skipLocals{}
-		w.i32s(&x.sk.from, &x.sk.mask)
-		if kind == skipPrefix {
-			w.i32s(&x.sk.ln, &x.sk.as)
-			if f.guardLocals() > 0 {
-				x.sk.guard = w.i32L()
-			}
-		}
-		nv = 1
-		if f.pair {
-			nv = 2
-		}
-	}
-	if len(f.loops) > 0 {
-		nv = 2
-	}
-	if nv > 0 {
-		x.sk.v0 = w.v128L()
-	}
-	if nv > 1 {
-		x.sk.v1 = w.v128L()
+		x.skipLocs(kind)
 	}
 	// A groups stream's slots, after the skip's locals (which must stay
 	// under 128).
@@ -1300,7 +1359,9 @@ func (x *sfNext) walk(marked bool, out int) {
 	w.get(x.lPE)
 	w.op(0x46)
 	w.ifThen()
-	{
+	if f.whole {
+		x.wholeEnd(loop, disp)
+	} else {
 		if f.sm != nil {
 			// At the window's limit, short of the real end: the set's next
 			// runs another member.
@@ -1466,7 +1527,9 @@ func (x *sfNext) walk(marked bool, out int) {
 	}
 	w.end() // dec
 	x.decide(marked, out)
-	w.br(loop)
+	if !f.whole {
+		w.br(loop)
+	}
 	w.end() // loop
 	if marked {
 		w.br(out) // past the plain copy (the loop never falls out)
@@ -1487,6 +1550,10 @@ func (x *sfNext) fatal(code int32, out int) {
 // decide reports the decided match unless rejected, and restarts.
 func (x *sfNext) decide(marked bool, out int) {
 	f, w := x.f, x.w
+	if f.whole {
+		x.wholeReport()
+		return
+	}
 	if f.unbounded {
 		x.pos()
 		w.set(x.ldp)
@@ -1517,13 +1584,8 @@ func (x *sfNext) decide(marked bool, out int) {
 	} else {
 		w.get(nxOut)
 		w.get(x.lCnt)
-		if f.groups > 0 {
-			w.i32(int32(f.entryBytes())) //nolint:gosec // checked at build
-			w.op(0x6C)
-		} else {
-			w.i32(3)
-			w.op(0x74)
-		}
+		w.i32(int32(f.entryBytes())) //nolint:gosec // checked at build
+		w.op(0x6C)
 		w.op(0x6A)
 		w.tee(x.lE)
 		w.get(x.lMS)
@@ -1617,7 +1679,9 @@ func (f *streamFindEmit) keepLocals(w *wbuf, memIdx int, st, r0 uint32, endPos f
 func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 	w := x.w
 	reg := func(r int32) uint32 { return x.lR0 + uint32(r) } //nolint:gosec // a register
-	if c.rec != sfNoRec {
+	if x.f.whole {
+		x.wholeAction(c, dec)
+	} else if c.rec != sfNoRec {
 		empty := c.rec == sfFreshReg || c.recEmpty
 		switch {
 		case c.recEmpty:
@@ -1680,6 +1744,7 @@ func (x *sfNext) actionCode(c sfCode, marked bool, out, adv, dec int) {
 	switch {
 	case c.deadNext:
 		x.complete(out)
+	case c.final && x.f.whole: // wholeAction left
 	case c.final:
 		if c.rej {
 			w.i32(1)
@@ -2378,7 +2443,7 @@ func (x *sfNext) request(out int) {
 }
 
 // keptCapCheck: at NEED INPUT, the bytes kept past a recorded match over the
-// unbounded_buffer cap make the stream dead.
+// max_input_buffer make the stream dead.
 func (x *sfNext) keptCapCheck(out int) {
 	f, w := x.f, x.w
 	f.infoOf(w, x.memIdx, x.lSt)
@@ -2391,7 +2456,7 @@ func (x *sfNext) keptCapCheck(out int) {
 	w.i32(int32(f.keptCap)) //nolint:gosec // the u32's bits
 	w.op(0x4B)              // gt_u
 	w.ifThen()
-	x.fatal(abi.StreamUnboundedBufferCap, out)
+	x.fatal(abi.StreamInputBufferCap, out)
 	w.end()
 	w.end()
 }

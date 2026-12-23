@@ -17,7 +17,7 @@
 - [Dependencies](#dependencies)
 - [License](#license)
 
-Regexped (pronounced reg-exped, short for REGexp EXPEDited) compiles regular expression patterns into standalone WebAssembly modules. It analyses your patterns, picks the best engine (DFA, TDFA, or Backtracking/BitState), emits WASM bytecode, and generates ready-to-use stubs for Rust, Go, C, JavaScript, TypeScript, and AssemblyScript.
+Regexped (pronounced reg-exped, short for REGexp EXPEDited) compiles regular expression patterns into standalone WebAssembly modules. It analyses your patterns, picks the best engine (DFA, one-read captures, TDFA, or Backtracking/BitState), emits WASM bytecode, and generates ready-to-use stubs for Rust, Go, C, JavaScript, TypeScript, and AssemblyScript.
 
 Embed high-performance regexp matchers directly into WASM applications — no full regexp engine needed at runtime.
 
@@ -26,8 +26,8 @@ Supports RE2/Perl (leftmost-first) semantics, over bytes or — in Unicode mode,
 ## Features
 
 - **DFA engine** — O(n) anchored matching and non-anchored find, word boundary assertions (`\b`, `\B`), byte class compression, SIMD prefix scan (Teddy algorithm)
-- **TDFA engine** — O(n) capture group tracking via Laurikari’s tagged DFA; register-based slot updates on DFA transitions
-- **Backtracking engine** — capture group tracking for non-TDFA-eligible patterns; a work budget per search that, once spent, hands over to a memoised body trying each (instruction, position) pair at most once, so the worst case is linear in the input
+- **Capture groups in one read** — `groups_func` fills every group while it searches, in one O(n) pass over the text with SIMD skips, any quantifier, anchor or alternation included; or, where a literal inside the match lets the search jump, in one pass over each match found
+- **TDFA and Backtracking engines** — capture groups for patterns whose one-read automaton would be too large, and matching for patterns over the DFA limits: Laurikari’s tagged DFA, or a backtracker with a work budget per search that, once spent, hands over to a memoised body trying each (instruction, position) pair at most once, so the worst case is linear in the input
 - **Pattern sets** — compile multiple patterns into a single merged DFA and declare which of five questions you need answered (`match_any`/`match_all` anchored, `scan_any`/`scan_all` non-anchored, `find` for positions and extents); one call scans for all patterns simultaneously, and `find` returns `(pattern_id, start, end)` tuples; a packed-pair SIMD probe (≤16 literals with a usable two-column window), bucketed SIMD Teddy (≤64 literals, given ≥2-byte literals and ≥4 distinct first bytes), Aho-Corasick (the rest, under a 512 KB table budget — it wins where first-byte diversity is low), or a density/hint-selected SIMD Shufti prefilter keep per-byte cost near-constant in set size, with a scalar DFA fallback for sets without mandatory literals
 - Stub generation for **Rust**, **Go** (wasip1), **C**, **JavaScript**, **TypeScript**, and **AssemblyScript** — with iterator/generator support (match, find, groups, named groups) — and a **WIT** interface (`stub_type: wit`) for a component, which any language with a WIT binding generator consumes without a regexped stub: Go through componentize-go, JavaScript through the FastEdge JS SDK, a native Rust host through `wasmtime::component::bindgen!`
 - **Core WASM modules and Component Model components** — `wasm_format:` in the config selects either a core WASM module (the default), merged into a host with `regexped merge`, or a **WASM Component Model component** with a generated WIT interface, composed with its consumer by the same `regexped merge`. A component targets **WASIp2** (0.2, the default) or **WASIp3** (0.3, `wasi: 0.3.0`, where a stream takes its input as a `stream<u8>`) — see [component.md](docs/component.md). Single patterns and pattern sets work in both (a set's `hints: [batch-find]` is module-only); the generated Rust and C stubs have the same API in both, so switching formats changes no calling code; other languages bind to the component's WIT — Go with componentize-go ([`fastedge/ua-parser`](examples/fastedge/ua-parser)), JavaScript with the FastEdge JS SDK ([`fastedge/secret-redact`](examples/fastedge/secret-redact))
@@ -62,14 +62,14 @@ See [sets.md](docs/sets.md) for the details.
 
 Regexped is on average **4–6× faster than Rust's `regex` and `regex-automata`
 crates** (geometric mean of median times over 25 scenarios: single patterns,
-Unicode text, pattern sets), with O(n) matching on every DFA and TDFA path.
+Unicode text, pattern sets), with O(n) matching on every DFA, one-read and TDFA path.
 See [docs/performance.md](docs/performance.md) for the tables.
 
 ## Resistance to hostile input
 
 Regexped-generated code is built to withstand ReDoS — input crafted to make a matcher take exponential or quadratic time, or unbounded memory:
 
-- **Linear time.** DFA and TDFA read each byte once; a Backtracking search that exhausts its work budget moves to a memoised body that tries each (instruction, position) pair at most once. Iterating `find`/`groups`, and pattern sets, stay linear over the whole scan, not just per call.
+- **Linear time.** DFA, one-read captures and TDFA read each byte once; a Backtracking search that exhausts its work budget moves to a memoised body that tries each (instruction, position) pair at most once. Iterating `find`/`groups`, and pattern sets, stay linear over the whole scan, not just per call.
 - **Bounded memory.** `max_memory:` caps the module; a search that would need more reports "unknown", never a false "no match". `regexped compile` warns when Backtracking code has no cap.
 - **Sandboxed and tested.** Everything runs inside WebAssembly with every caller buffer size-checked; `make adversary` checks that 89 hostile input shapes stay linear, streams included.
 

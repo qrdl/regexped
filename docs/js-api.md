@@ -311,6 +311,12 @@ when the input buffer is at `max_input_buffer`: step, then push the rest — or
 message naming the cause (see [streaming.md](streaming.md), "Errors"); after a
 fatal one every call throws it again.
 
+With `batch: true` on the entry a find stream's opener takes a batch size,
+`error_lines(16)`: the stub takes up to that many results from the module in
+one call, and `step` still gives them one by one. The size is brought into
+range, as the whole-input `batchSize` is
+([streaming.md](streaming.md#several-results-per-call-batch-true)).
+
 **Push bytes when you use positions.** For a `string`, `push` counts what it
 took in UTF-16 UNITS, while a match's `start`/`end` and the keep count are
 UTF-8 BYTES:

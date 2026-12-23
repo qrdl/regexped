@@ -27,7 +27,7 @@ patterns:
     name: p1
     match_func: pm
     find_func: pf
-    streaming: {unbounded_buffer: 64KiB}
+    streaming: {max_input_buffer: 64KiB}
   - regexp: '(?<k>a)(b)?'
     groups_func: pg
 sets:
@@ -39,7 +39,7 @@ sets:
     scan_all: ssall
     patterns: all
     regexps: ['foo[0-9]+']
-    streaming: {unbounded_buffer: 64KiB}
+    streaming: {max_input_buffer: 64KiB}
 `
 
 // declaredNames is every name the stub in src declares at the scope a user
@@ -185,7 +185,7 @@ func TestASStreamConstantsTakeTheNamespace(t *testing.T) {
 	names := []string{
 		"STEP_DONE", "STEP_MATCH", "STEP_NEED_INPUT", "PUSH_COMPLETE",
 		"RX_ERR_STREAM_FINISHED", "RX_ERR_BELOW_FLOOR", "RX_ERR_POSITION_OVERFLOW",
-		"RX_ERR_UNBOUNDED_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
+		"RX_ERR_INPUT_BUFFER_CAP", "RX_ERR_REBASE_NOT_NOW", "RX_ERR_ATTEMPT_TOO_OLD",
 		"RX_ERR_OUT_OF_MEMORY",
 	}
 	for _, n := range names {

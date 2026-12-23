@@ -748,9 +748,13 @@ func TestCmdCompileWasiP3(t *testing.T) {
 	tool := needWasmToolsP3(t)
 	cfg := coreSetCfg()
 	cfg.Sets[0].Streaming = config.StreamingConfig{On: true}
+	limit, err := config.ParseMemorySize("64KB")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg.Patterns = append(cfg.Patterns,
-		config.PatternEntry{Regexp: `foo[0-9]+`, FindFunc: "foo_find", MatchFunc: "foo_match", Streaming: config.StreamingConfig{On: true}},
-		config.PatternEntry{Regexp: `(\w+)=(\d+)`, GroupsFunc: "kv", Streaming: config.StreamingConfig{On: true}},
+		config.PatternEntry{Regexp: `foo[0-9]+`, FindFunc: "foo_find", MatchFunc: "foo_match", Streaming: config.StreamingConfig{On: true, MaxInputBuffer: limit}},
+		config.PatternEntry{Regexp: `(\w+)=(\d+)`, GroupsFunc: "kv", Streaming: config.StreamingConfig{On: true, MaxInputBuffer: limit}},
 		config.PatternEntry{Regexp: `bar`, FindFunc: "bar_find"})
 	rep2, rep3 := &compile.Reporter{}, &compile.Reporter{}
 	_, wit2, err := Core(cfg, rep2)

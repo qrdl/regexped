@@ -538,9 +538,23 @@ the input buffer is at `max_input_buffer`: step, then push the rest —
 `RX_PUSH_COMPLETE` (test it BEFORE the error test: it is negative and not an
 error), or an error. The stream errors are `RX_ERR_OUT_OF_MEMORY`,
 `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`,
-`RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`,
-and — only in a config with an overlapping streaming set —
-`RX_ERR_PENDING_STARTS_CAP`.
+`RX_ERR_INPUT_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`,
+only in a config with an overlapping streaming set
+`RX_ERR_PENDING_STARTS_CAP`, and only with `batch: true` on a streaming entry
+`RX_ERR_BAD_BATCH_SIZE`.
+
+With `batch: true` on the entry a find stream has a second opener:
+
+```c
+int  error_lines_batch_open(rx_error_lines_stream_t *s, rx_match_t *results, size_t batch);
+```
+
+The stub takes up to `batch` results from the module in one call, into
+`results` — the caller's array, room for `batch` of them, the stream's until
+`_close` — and `_step` still gives them one by one. A set's array is
+`rx_set_match_t`; a `groups_func`'s is `rx_stream_group_t`, `<FUNC>_GROUPS` per
+result. `RX_ERR_BAD_BATCH_SIZE` for 0 or a size out of range
+([streaming.md](streaming.md#several-results-per-call-batch-true)).
 
 A find stream's input buffer and notes come from `malloc` / `realloc` /
 `free` where libc is there (`RX_STREAM_ALLOC`, detected like `RX_SET_CACHE`
@@ -548,7 +562,9 @@ and switched off with it). Without it, hand the stream the caller's buffers
 before the first push: `_set_input` with at least `_input_min()` bytes — it
 never grows, so it is also the stream's limit; a smaller one is refused with
 `RX_ERR_RANGE` — and `_set_notes` with `_notes_max()` bytes, any contents (0
-for a pattern with no notes). In a component build both are accepted and
+for a pattern with no notes; a `find_func` stream nearly always has them).
+`_notes_max()` is enough for an input buffer of `_input_min()` bytes; a larger
+input buffer needs a notes buffer larger in proportion. In a component build both are accepted and
 unused: the component holds the stream's memory.
 
 A find stream's `_push` copies the chunk into the input buffer, and from time

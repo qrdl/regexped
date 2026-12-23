@@ -94,7 +94,7 @@ func jsStreamShared(ts, find, oneShot, match, prefix, groups, ovl bool) string {
 		psc = fmt.Sprintf("\n    [%d, '%s'],", e.code, e.msg)
 	}
 	src := streamErrorText("{PSC}", psc, "{STATUS}", streamStatusMsg, "{STATUSEND}", streamStatusMsgEnd, "{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
-		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream")).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
+		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes), "{OOM}", outOfMemoryMsg("the stream"), "{NOMEM}", fmt.Sprint(abi.BTStackOverflow)).Replace(`// ── Streams ──────────────────────────────────────────────────────────────
 // step's kinds and push's COMPLETE: numbers, so a step's kind narrows in TS.
 export const STEP_DONE = 0;
 export const STEP_MATCH = 1;
@@ -105,14 +105,14 @@ const _streamErrors = new Map([
     [{CODE:StreamFinished}, '{MSG:StreamFinished}'],
     [{CODE:BelowFloor}, "{MSG:BelowFloor}"],
     [{CODE:PositionOverflow}, '{MSG:PositionOverflow}'],
-    [{CODE:UnboundedBufferCap}, '{MSG:UnboundedBufferCap}'],
+    [{CODE:InputBufferCap}, '{MSG:InputBufferCap}'],
     [{CODE:RebaseNotNow}, '{MSG:RebaseNotNow}'],
     [{CODE:AttemptTooOld}, '{MSG:AttemptTooOld}'],{PSC}
 ]);
 // The exports, untyped: TS's WebAssembly.Exports is not callable.
 function _ex()/*: any */ { return _exp; }
 function _streamError(code/*: number */)/*: Error */ {
-    return new Error(_streamErrors.get(code) ?? '{STATUS} ' + code + '{STATUSEND}');
+    return new Error((code === {NOMEM} ? "{OOM}" : _streamErrors.get(code)) ?? '{STATUS} ' + code + '{STATUSEND}');
 }
 
 // A region, kept until _drop: the top one grows in place, any other moves to
@@ -422,8 +422,9 @@ class _RxMatchStream extends _RxOneShotStream {
 	return jsTyped(prefixEdit(prefix, src, jsPrefixEdits...), ts)
 }
 
-// jsStreamOpener is one streaming export's opener.
-func jsStreamOpener(field, f string, sz *compile.StreamSize, ts bool) (string, error) {
+// jsStreamOpener is one streaming export's opener; batchCap is the batch size
+// a `batch: true` find stream takes when its caller gives none.
+func jsStreamOpener(field, f string, sz *compile.StreamSize, batchCap int, ts bool) (string, error) {
 	if sz == nil {
 		return "", fmt.Errorf("%s %q: no stream sizes", field, f)
 	}
@@ -445,13 +446,19 @@ func jsStreamOpener(field, f string, sz *compile.StreamSize, ts bool) (string, e
 			entry, groups = 2*sz.Groups, fmt.Sprintf(", groups: %d", sz.Groups)
 			what = "every match of the whole input with its capture groups (Go's\n// FindAllSubmatchIndex), as { kind, groups }: groups[i] is [start, end], null\n// for a group that took no part"
 		}
+		res, doc, param, clamp := "1", "", "", ""
+		if sz.Batch {
+			res, param = "batchSize", fmt.Sprintf("batchSize/*: number */ = %d", batchCap)
+			doc = fmt.Sprintf("// batchSize is how many results one call into the module may take, 1 to\n// %d (adjusted to that): more, fewer calls; step gives them one by one, and\n// never waits for a batch to fill.\n", abi.MaxBatch(4*entry))
+			clamp = fmt.Sprintf("    batchSize = Math.min(Math.max(Math.trunc(batchSize) || 1, 1), %d);\n", abi.MaxBatch(4*entry))
+		}
 		return jsTyped(fmt.Sprintf(`// %[1]s() — a STREAM of the input: push chunks, step until STEP_NEED_INPUT,
 // finish, step until STEP_DONE; %[7]s. close() is mandatory.
-export function %[1]s()/*: _RxFindStream */ {
-    return new _RxFindStream({ f: '%[1]s', a: %[2]d, asize: %[3]d, res: %[4]d, entry: %[5]d, limit: %[6]s, notesMax: %[8]d%[9]s });
+%[10]sexport function %[1]s(%[11]s)/*: _RxFindStream */ {
+%[12]s    return new _RxFindStream({ f: '%[1]s', a: %[2]d, asize: %[3]d, res: %[4]s, entry: %[5]d, limit: %[6]s, notesMax: %[8]d%[9]s });
 }
 
-`, f, a, sz.StateBytes, sz.ResultsPerCall, entry, limit, what, sz.NotesMax, groups), ts), nil
+`, f, a, sz.StateBytes, res, entry, limit, what, sz.NotesMax, groups, doc, param, clamp), ts), nil
 	}
 	kind := map[string]string{"match_func": "end", "scan_any": "any", "match_any": "any"}[field]
 	if kind == "" {
@@ -501,7 +508,7 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 			if x[1] == "" {
 				continue
 			}
-			src, err := jsStreamOpener(x[0], x[1], sizes[x[1]].Stream, ts)
+			src, err := jsStreamOpener(x[0], x[1], sizes[x[1]].Stream, config.PatternBatchCap, ts)
 			if err != nil {
 				return "", err
 			}
@@ -515,7 +522,7 @@ func jsStreams(cfg config.BuildConfig, sizes map[string]compile.SearchSize, ts b
 			continue
 		}
 		for _, c := range s.Capabilities() {
-			src, err := jsStreamOpener(c.Field, c.Name, sizes[c.Name].Stream, ts)
+			src, err := jsStreamOpener(c.Field, c.Name, sizes[c.Name].Stream, defaultBatchCap(s, cfg), ts)
 			if err != nil {
 				return "", err
 			}

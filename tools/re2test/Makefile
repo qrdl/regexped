@@ -77,6 +77,9 @@ custom-tests-unicode:
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups $(CUSTOM_UNICODE)
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --search-block=armed $(CUSTOM_UNICODE)
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --search-block=off $(CUSTOM_UNICODE)
+	for w in engines one-read jump; do \
+		go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --groups-way=$$w $(CUSTOM_UNICODE) || exit 1; \
+	done
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --likelymatch $(CUSTOM_UNICODE)
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --likelynomatch $(CUSTOM_UNICODE)
 	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle --validate-groups --search-block=armed --likelymatch $(CUSTOM_UNICODE)
@@ -160,8 +163,15 @@ custom:
 $(ADJUSTED): $(TESTDATA)
 	go run ./make_adjusted $(TESTDATA) $(ADJUSTED)
 
+# Every way a groups export fills its groups, each forced in turn: the
+# compiler's own choice leaves the TDFA and most of Backtracking to the patterns
+# no automaton takes, and the pass to the finds that go straight to a literal.
 adjusted: $(ADJUSTED)
 	go run . $(RE2TEST_FLAGS) --validate-groups $(ADJUSTED)
+	for w in engines one-read jump; do \
+		go run . $(RE2TEST_FLAGS) --validate-groups --groups-way=$$w $(ADJUSTED) || exit 1; \
+		go run . $(RE2TEST_FLAGS) --validate-groups --groups-way=$$w $(CUSTOM) || exit 1; \
+	done
 
 force-backtrack: $(ADJUSTED)
 	go run . $(RE2TEST_FLAGS) --force-backtrack $(TESTDATA)
@@ -267,9 +277,10 @@ test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch 
 # mode (high bytes through --high-bytes), stream-unicode Unicode mode over
 # every block and over the Unicode variants, stream-custom the two hand-written
 # files.
-# The find_func stream is judged twice: against the interpreter of its own
-# automaton (matches, keep counts, notes), and against the row's every-match
-# column, an oracle that shares nothing with that automaton — the corpus's own
+# A find_func stream runs the whole-input find over the bytes it keeps. It is
+# judged twice: against an automaton's interpreter, which says when each match
+# is certain and what must be kept, and against the row's every-match column,
+# an oracle that shares nothing with that automaton — the corpus's own
 # column, the high-byte twin's, or Go's FindAll, which --all-matches adds for
 # the rows that have none (re2-exhaustive.txt has four columns: every row). The
 # run prints how many rows had the column and how many the interpreter alone
@@ -277,15 +288,15 @@ test: exhaustive unicode custom adjusted high-bytes force-backtrack likelymatch 
 # the same way, the every-match column being Go's FindAllSubmatchIndex (over the
 # high-byte twin where the input has high bytes).
 stream: $(TESTDATA)
-	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) -stream -stream-late-max 0 --match-only --high-bytes --all-matches $(TESTDATA)
 
 stream-unicode: $(TESTDATA) $(UNICODE_VARIANTS)
-	go run . $(RE2TEST_FLAGS) $(U) -stream --match-only --all-matches $(TESTDATA)
-	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(UNICODE_VARIANTS)
+	go run . $(RE2TEST_FLAGS) $(U) -stream -stream-late-max 0 --match-only --all-matches $(TESTDATA)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream -stream-late-max 0 --match-only --all-matches $(UNICODE_VARIANTS)
 
 stream-custom:
-	go run . $(RE2TEST_FLAGS) -stream --match-only --high-bytes --all-matches $(CUSTOM)
-	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream --match-only --all-matches $(CUSTOM_UNICODE)
+	go run . $(RE2TEST_FLAGS) -stream -stream-late-max 0 --match-only --high-bytes --all-matches $(CUSTOM)
+	go run . $(RE2TEST_FLAGS) $(U) -unicode-oracle -stream -stream-late-max 0 --match-only --all-matches $(CUSTOM_UNICODE)
 
 # SET STREAMS (--sets -stream): every set chunk compiled again as ONE streaming
 # set declaring all five capabilities and driven through its stream exports —
@@ -293,8 +304,8 @@ stream-custom:
 # first step, moved blocks and buffers, a results buffer of one, partial takes
 # under max_input_buffer, rebase, notes armed from the first byte, the misuse
 # answers — against the live Go oracle the whole-input set capabilities are
-# checked with. Standalone and embedded modules, and set_switch_window 1 and
-# the default, alternate chunk by chunk. setcaps-stream is byte mode,
+# checked with. Standalone and embedded modules, and a switch window of 1 byte
+# and the compiler's own, alternate chunk by chunk. setcaps-stream is byte mode,
 # setcaps-unicode-stream Unicode mode (custom-sets-unicode.txt included).
 setcaps-stream: $(TESTDATA)
 	go run . $(RE2TEST_FLAGS) --sets -stream --set-chunk=8  --sample=200 $(TESTDATA)

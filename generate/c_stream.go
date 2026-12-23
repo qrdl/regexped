@@ -23,7 +23,7 @@ import (
 // push's COMPLETE, the stream errors (derived names: the abi constants') and
 // the allocator switch.
 func cStreamPreamble(cfg config.BuildConfig) string {
-	return cStreamPreambleBase() + cPendingStartsCap(cfg)
+	return cStreamPreambleBase() + cPendingStartsCap(cfg) + cBadBatchSize(cfg)
 }
 
 // cPendingStartsCap is the overlapping set find stream's own error, defined
@@ -34,7 +34,16 @@ func cPendingStartsCap(cfg config.BuildConfig) string {
 		return ""
 	}
 	e := streamErrorNamed(pendingStartsCap)
-	return fmt.Sprintf("#ifndef RX_ERR_PENDING_STARTS_CAP\n#define RX_ERR_PENDING_STARTS_CAP   (%d) /* more pending match starts than unbounded_buffer (an overlapping set find): the stream is dead */\n#endif\n\n", e.code)
+	return fmt.Sprintf("#ifndef RX_ERR_PENDING_STARTS_CAP\n#define RX_ERR_PENDING_STARTS_CAP   (%d) /* more pending match starts than max_input_buffer (an overlapping set find): the stream is dead */\n#endif\n\n", e.code)
+}
+
+// cBadBatchSize is <f>_batch_open's own error, defined by a header of a config
+// with a `batch: true` stream (guarded, as cPendingStartsCap).
+func cBadBatchSize(cfg config.BuildConfig) string {
+	if !cfg.AnyBatchStream() {
+		return ""
+	}
+	return fmt.Sprintf("#ifndef RX_ERR_BAD_BATCH_SIZE\n#define RX_ERR_BAD_BATCH_SIZE   (%d) /* a batch size of 0, or a batch of that many results passes 2 GiB */\n#endif\n\n", streamErrorNamed(badBatchSize).code)
 }
 
 func cStreamPreambleBase() string {
@@ -62,7 +71,7 @@ typedef struct { size_t start, end; } rx_stream_group_t;
 #define RX_ERR_STREAM_FINISHED      ({CODE:StreamFinished}) /* push or finish after finish */
 #define RX_ERR_BELOW_FLOOR          ({CODE:BelowFloor}) /* rebase below the keep count; nothing changed */
 #define RX_ERR_POSITION_OVERFLOW    ({CODE:PositionOverflow}) /* a position would pass 2^32 - 1 (2^32 - 2 on a groups stream): rebase lower */
-#define RX_ERR_UNBOUNDED_BUFFER_CAP ({CODE:UnboundedBufferCap}) /* more kept bytes than unbounded_buffer: the stream is dead */
+#define RX_ERR_INPUT_BUFFER_CAP ({CODE:InputBufferCap}) /* more kept bytes than max_input_buffer: the stream is dead */
 #define RX_ERR_REBASE_NOT_NOW       ({CODE:RebaseNotNow}) /* rebase only on a new stream or after NEED INPUT */
 #define RX_ERR_ATTEMPT_TOO_OLD      ({CODE:AttemptTooOld}) /* an attempt alive for more than 2 GiB: the stream is dead */
 /* A find stream's input and notes buffers: malloc / realloc / free where libc
@@ -95,6 +104,15 @@ static inline void rx_stream_copy_(unsigned char *d, const unsigned char *s, siz
 #endif
 
 `)
+}
+
+// cBatchGroups is how many of a stream's result type make one result, as a
+// factor of its size: a groups stream's result is an array of its groups.
+func cBatchGroups(groups int) string {
+	if groups == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" * %d", groups)
 }
 
 // cStreamGroupsCopy is a groups stream's step copying match k of B into the
@@ -412,21 +430,25 @@ func genCFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set bool
 	if sz.MaxInputBuffer.IsSet() {
 		limit = fmt.Sprintf("%du", min(sz.MaxInputBuffer.Bytes(), 0xFFFFFFFF))
 	}
-	r := cStreamReplacer(im, f, sz, "{STEPDECL}", stepDecl, "{RES}", fmt.Sprint(sz.ResultsPerCall), "{LIMIT}", limit,
-		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
-		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+sz.ResultsPerCall*4*entry),
-		"{ENTRY}", fmt.Sprint(entry), "{MT}", mtype, "{WHAT}", what, "{FIRSTM}", first, "{KTHM}", kth,
-		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
-	h := r.Replace(`/* {F}: a STREAM of the input, pushed in chunks: {WHAT}, one step at a time, as stream positions. Fields are
+	r := cStreamReplacer(im, f, sz, "{STEPDECL}", stepDecl, "{LIMIT}", limit,
+		"{INMIN}", fmt.Sprint(sz.InputMin), "{NOTESMAX}", fmt.Sprint(sz.NotesMax), "{NOTESFIX}", fmt.Sprint(sz.NotesFixed()),
+		"{FIXED}", fmt.Sprint(((sz.StateBytes+7)/8)*8+4*entry),
+		"{ENTRY}", fmt.Sprint(entry), "{MT}", mtype, "{WHAT}", what, "{MGROUPS}", cBatchGroups(sz.Groups),
+		"{FIRSTM}", cBatchResults(sz.Batch, first), "{KTHM}", cBatchResults(sz.Batch, kth),
+		"{DONE}", fmt.Sprint(abi.StreamNextDone), "{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*entry)),
+		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
+	h := r.Replace(prefixEdit(sz.Batch, `/* {F}: a STREAM of the input, pushed in chunks: {WHAT}, one step at a time, as stream positions. Fields are
    private. {F}_close is mandatory. Its input buffer (I) and notes buffer (N)
    come from malloc where RX_STREAM_ALLOC is on, or from the caller: hand them
    over before the first push with {F}_set_input (at least {F}_input_min()
    bytes; it never grows, so it is also the stream's limit) and
    {F}_set_notes ({F}_notes_max() bytes, any contents -- the module clears
-   what it uses; 0 for a pattern with no notes). */
+   what it uses; 0: it needs none). {F}_notes_max() is enough for an input
+   buffer of {F}_input_min() bytes; a larger input buffer needs a notes
+   buffer as many times larger. */
 typedef struct {
     unsigned long long a[{W}];
-    unsigned int b[{ENTRY} * {RES}];
+    unsigned int b[{ENTRY}];
     unsigned char *i;
     size_t i_len, i_cap;
     unsigned char *n;
@@ -446,7 +468,7 @@ int {F}_finish({T} *s);
 int {F}_rebase({T} *s, size_t y);
 void {F}_close({T} *s);
 
-`)
+`, cBatchHeaderEdits...))
 	c := r.Replace(`__attribute__((import_module("{IM}"), import_name("{F}_open")))
 extern int _ffi_{F}_open(unsigned long long *a, int a_size);
 __attribute__((import_module("{IM}"), import_name("{F}_discardable")))
@@ -460,8 +482,8 @@ extern int _ffi_{F}_finish(unsigned long long *a);
 __attribute__((import_module("{IM}"), import_name("{F}_rebase")))
 extern int _ffi_{F}_rebase(unsigned long long *a, int y);
 
-`) + cStreamCount(f, mc) + r.Replace(`size_t {F}_input_min(void) { return {INMIN}; }
-size_t {F}_notes_max(void) { return {NOTESMAX}; }
+`) + cStreamCount(f, mc) + r.Replace(cBatchBody(sz.Batch, `size_t {F}_input_min(void) { return {INMIN}; }
+size_t {F}_notes_max(void) { return {NOTESFIX}; }
 
 int {F}_open({T} *s) {
     if (!s) return RX_ERR_NULL_ARG;
@@ -580,7 +602,7 @@ int {F}_step({T} *s, {STEPDECL}) {
     if (s->dead) return s->dead;
     if (s->done) return RX_STEP_DONE;
     for (;;) {
-        int r = _ffi_{F}_next(s->a, s->i, s->n, (int)s->n_cap, s->b, {RES});
+        int r = _ffi_{F}_next(s->a, s->i, s->n, (int)s->n_cap, s->b, 1);
         if (r == 0) {
             m->start = (size_t)s->b[0];
             m->end = 0;
@@ -629,6 +651,62 @@ void {F}_close({T} *s) {
     {F}_give_(s);
 }
 
-`)
+`))
 	return h, c
+}
+
+// cBatchHeaderEdits make a find stream's header one of an entry with
+// `batch: true`: opened with <f>_batch_open, it keeps its results in the
+// caller's array.
+var cBatchHeaderEdits = []string{
+	"    unsigned int b[{ENTRY}];\n", "    unsigned int b[{ENTRY}];\n    unsigned int *r; /* the results: b, or the caller's array */\n    size_t r_cap;\n",
+	"int {F}_open({T} *s);\n", `int {F}_open({T} *s);
+/* {F}_open, taking up to batch results from the module at a time: fewer
+   calls where there are many matches. {F}_step still gives them one by one,
+   and never waits for a batch to fill. results is room for batch of them, the
+   stream's until {F}_close. RX_ERR_BAD_BATCH_SIZE for a batch of 0, or over
+   {MAXBATCH}. */
+int {F}_batch_open({T} *s, {MT} *results, size_t batch);
+`,
+}
+
+// cBatchResults makes code that reads or writes results in s->b use s->r, where
+// a stream of an entry with `batch: true` (on) keeps them.
+func cBatchResults(on bool, src string) string {
+	if !on {
+		return src
+	}
+	return strings.ReplaceAll(src, "s->b[", "s->r[")
+}
+
+// cBatchBody makes a find stream's .c body, the module stub's or the
+// component stub's, one of an entry with `batch: true` (on): its results are
+// read from s->r, and <f>_batch_open points that at the caller's array —
+// whose entries are the module's own, {MT} being {ENTRY} 32-bit words.
+func cBatchBody(on bool, src string) string {
+	if !on {
+		return src
+	}
+	src = cBatchResults(on, src)
+	src = strings.Replace(src, "(int)s->n_cap, s->b, 1);", "(int)s->n_cap, s->r, (int)s->r_cap);", 1)
+	src = strings.Replace(src, "    if (count > 1) count = 1;", "    if (count > s->r_cap) count = (unsigned int)s->r_cap;", 1)
+	return replaceEachOnce(src,
+		"int {F}_open({T} *s) {\n    if (!s) return RX_ERR_NULL_ARG;\n", `static int {F}_open_({T} *s, unsigned int *res, size_t r_cap) {
+    s->r = res;
+    s->r_cap = r_cap;
+`,
+		"int {F}_set_input(", `int {F}_open({T} *s) {
+    if (!s) return RX_ERR_NULL_ARG;
+    return {F}_open_(s, s->b, 1);
+}
+
+_Static_assert(sizeof({MT}){MGROUPS} == 4 * {ENTRY}, "a result is {ENTRY} 32-bit words");
+
+int {F}_batch_open({T} *s, {MT} *results, size_t batch) {
+    if (!s || !results) return RX_ERR_NULL_ARG;
+    if (batch == 0 || batch > {MAXBATCH}) return RX_ERR_BAD_BATCH_SIZE;
+    return {F}_open_(s, (unsigned int *)results, batch);
+}
+
+int {F}_set_input(`)
 }

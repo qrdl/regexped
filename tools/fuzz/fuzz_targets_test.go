@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1529,6 +1530,54 @@ func TestNamedRuneCeilingQuoted(t *testing.T) {
 		}
 		if got := namedRuneCeiling(c.pattern, parsed); got != c.want {
 			t.Errorf("namedRuneCeiling(%q) = %#x, want %#x", c.pattern, got, c.want)
+		}
+	}
+}
+
+// TestOverlapSetLineEndUnderRunSkip: a member whose loop runs over newlines
+// and ends at `(?m:$)`, on inputs long enough for the 16-byte run skip. The
+// skip passed the newlines, and the match before one was lost.
+func TestOverlapSetLineEndUnderRunSkip(t *testing.T) {
+	for _, pats := range [][]string{
+		{`a[^b]*(?m:$)`}, {`a[^bc]*(?m:$)`}, {`a[^b]*?(?m:$)`}, {`a[^b]*\b`}, {`a[^b]*\B`}, {`a[\na-m]*(?m:$)`},
+		// Loops of one or two bytes, in a state another member accepts from.
+		{`a\n*`, `a\n*(?m:$)`}, {`a[\nz]*`, `a[\nz]*(?m:$)`}, {`a[^b]*`, `a[^b]*(?m:$)`},
+		{`az*`, `az*\b`}, {`az*`, `az*\B`}, {`a[^b]*`, `a[^b]*\B`}, {`a[^b]*`, `a[^b]*\b`},
+	} {
+		for _, hints := range [][]string{nil, {"prefer-match"}} {
+			t.Run(fmt.Sprintf("%q %v", pats, hints), func(t *testing.T) {
+				t.Parallel()
+				w, _, err := compile.CompileFile(config.BuildConfig{Sets: []config.SetConfig{{
+					Name: "s", Find: "set_find", Overlapping: true, Regexps: pats, Unicode: setModeKey(), Hints: hints}}}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range []int{0, 15, 17, 40} {
+					for _, tail := range []string{"z", "z ", " ", "z\n", "\n"} {
+						run := strings.Repeat(tail, n)
+						for _, input := range []string{"axx\nyyb" + run, "a" + run + "\nyyb" + run, "a" + run + "xb"} {
+							got, hang, err := runWasmSetFind(w, input, len(pats))
+							if err != nil || hang {
+								t.Fatalf("over %q: %v, hang %v", input, err, hang)
+							}
+							for i, p := range pats {
+								var spans [][2]int
+								for _, m := range got {
+									if m.PatternID == i {
+										spans = append(spans, [2]int{m.Start, m.End})
+									}
+								}
+								want := allStartPositionMatches(regexp.MustCompile(p), input)
+								sortSpans(want)
+								sortSpans(spans)
+								if !slices.Equal(want, spans) {
+									t.Fatalf("%q over %q: want %v, got %v", p, input, want, spans)
+								}
+							}
+						}
+					}
+				}
+			})
 		}
 	}
 }

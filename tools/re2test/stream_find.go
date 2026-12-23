@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bytecodealliance/wasmtime-go/v48"
 	"github.com/qrdl/regexped/compile"
@@ -46,12 +47,20 @@ type streamFind struct {
 	armedByJudge int
 	// notesGrew counts the drives whose N was asked for again, larger.
 	notesGrew int
-	// capped is the same pattern under unbounded_buffer: keptCapBytes, for a
-	// pattern with notes (nil otherwise).
+	// capped is the same pattern under max_input_buffer: keptCapBytes, for a
+	// find_func stream and a pattern with notes (nil otherwise).
 	capped *streamMatch
+	// jump: the stream runs the whole-input find over the kept bytes (every
+	// find_func's, some groups_func's); its matches and keep counts are judged by jumpJudge.
+	jump, unicode bool
 }
 
-// keptCapBytes is the capped module's unbounded_buffer.
+// fixedMost is the largest input buffer a drive on fixed buffers is given: the
+// module for any-length matches, under its huge max_input_buffer, is driven so
+// under keptCapBytes instead.
+const fixedMost = 1 << 20
+
+// keptCapBytes is the capped module's max_input_buffer.
 const keptCapBytes = 8
 
 // compileStreamFind compiles pattern's streaming find_func; nil with a skip
@@ -72,7 +81,7 @@ func compileStreamGroups(engine *wasmtime.Engine, pattern string, opts compile.C
 
 func compileStreamFindShape(engine *wasmtime.Engine, pattern string, opts compile.CompileOptions, embedded, groups bool) (*streamFind, string, error) {
 	re := config.PatternEntry{Regexp: pattern, FindFunc: "sfind",
-		Streaming: config.StreamingConfig{On: true, UnboundedBuffer: streamUnbounded}}
+		Streaming: config.StreamingConfig{On: true, MaxInputBuffer: streamUnbounded}}
 	field, name, newOracle := "find_func", "sfind", compile.NewStreamFindOracle
 	if groups {
 		re.FindFunc, re.GroupsFunc = "", "sgroups"
@@ -82,17 +91,17 @@ func compileStreamFindShape(engine *wasmtime.Engine, pattern string, opts compil
 	if sm == nil {
 		return nil, why, err
 	}
-	o, err := newOracle(re, opts)
-	if err != nil {
+	sf := &streamFind{streamMatch: sm, name: name, groups: sm.size.Groups, jump: sm.size.CreditOff > 0, unicode: opts.Unicode}
+	sf.oracle, err = newOracle(re, opts)
+	if err != nil && (!sf.jump || !strings.Contains(err.Error(), "states")) {
 		return nil, "", err
 	}
-	sf := &streamFind{streamMatch: sm, oracle: o, name: name, groups: sm.size.Groups}
 	if sm.size.NotesMax > 0 {
 		c, err := config.ParseMemorySize(fmt.Sprint(keptCapBytes))
 		if err != nil {
 			return nil, "", err
 		}
-		re.Streaming.UnboundedBuffer = c
+		re.Streaming.MaxInputBuffer = c
 		if sf.capped, why, err = compileStream(engine, re, field, name, opts, embedded); sf.capped == nil {
 			return nil, "", fmt.Errorf("the capped module: %s %v", why, err)
 		}
@@ -100,10 +109,10 @@ func compileStreamFindShape(engine *wasmtime.Engine, pattern string, opts compil
 	return sf, "", nil
 }
 
-// runUnboundedBufferCap drives the capped module 1 byte at a time: at every NEED INPUT
-// whose kept bytes pass the cap the module must answer StreamUnboundedBufferCap, and
+// runCapped drives the capped module 1 byte at a time: at every NEED INPUT
+// whose kept bytes pass the cap the module must answer StreamInputBufferCap, and
 // NEED INPUT otherwise; a dead stream's push answers the same code.
-func (sf *streamFind) runUnboundedBufferCap(text string) error {
+func (sf *streamFind) runCapped(text string) error {
 	m := sf.capped
 	m.cur = m.base
 	o := sf.oracle.Fresh()
@@ -117,11 +126,11 @@ func (sf *streamFind) runUnboundedBufferCap(text string) error {
 			out, _, err := s.Step()
 			var se *streamstub.Error
 			switch {
-			case errors.As(err, &se) && se.Code == abi.StreamUnboundedBufferCap:
+			case errors.As(err, &se) && se.Code == abi.StreamInputBufferCap:
 				if o.Kept() <= keptCapBytes {
 					return fmt.Errorf("kept-cap at %d with %d kept", k, o.Kept())
 				}
-				if _, _, err := s.Push([]byte("x")); !errors.As(err, &se) || se.Code != abi.StreamUnboundedBufferCap {
+				if _, _, err := s.Push([]byte("x")); !errors.As(err, &se) || se.Code != abi.StreamInputBufferCap {
 					return fmt.Errorf("push on a stream dead of its cap: %v", err)
 				}
 				return nil
@@ -188,7 +197,8 @@ type findDrive struct {
 	rebaseAbove bool
 	// high: rebase a new stream near the 4 GiB limit first.
 	high bool
-	// limited: max_input_buffer at K + 4, so pushes take part of a chunk.
+	// limited: the smallest input buffer and its notes, which never grow, so
+	// pushes take part of a chunk.
 	limited bool
 	// refuseAfterFinish: push again after finish, before draining — refused
 	// with bytes dropped — and drive on.
@@ -198,6 +208,8 @@ type findDrive struct {
 func findDrives(text string) []findDrive {
 	in := []byte(text)
 	ds := []findDrive{
+		{name: "whole, no credit", chunks: [][]byte{in}, opts: streamstub.FindOptions{NoCredit: true}},
+		{name: "1-byte, no credit", chunks: oneByteChunks(in), rebase: true, opts: streamstub.FindOptions{NoCredit: true}},
 		{name: "whole", chunks: [][]byte{in}, refuseAfterFinish: true},
 		{name: "1-byte", chunks: oneByteChunks(in), opts: streamstub.FindOptions{MoveInput: true}},
 		{name: "1-byte rebase", chunks: oneByteChunks(in), rebase: true, opts: streamstub.FindOptions{Options: streamstub.Options{MoveState: true}}},
@@ -252,6 +264,9 @@ func cutPositions(n int) []int {
 // a groups stream's group starts and ends (−1: no part in the match) — or a
 // failure.
 func (sf *streamFind) runFind(d findDrive) ([][]int, error) {
+	if sf.jump {
+		return sf.runJump(sf.streamMatch, d, false)
+	}
 	sf.cur = sf.base
 	o := sf.oracle.Fresh()
 	if d.opts.Armed {
@@ -259,7 +274,7 @@ func (sf *streamFind) runFind(d findDrive) ([][]int, error) {
 	}
 	opts := d.opts
 	if d.limited {
-		opts.Limit = sf.size.InputMin
+		opts.Fixed = true
 	}
 	s, err := streamstub.OpenFind(sf, sf.name, sf.size, sf.alloc, opts)
 	if err != nil {
@@ -471,6 +486,9 @@ func (sf *streamFind) checkRow(st *findStats, text string, all [][]int, haveAll 
 		st.unboundedRows++
 	}
 	for _, d := range findDrives(text) {
+		if !sf.jump && d.opts.NoCredit || sf.jump && d.limited && sf.size.InputMin > fixedMost {
+			continue
+		}
 		st.drives++
 		judged, grew := sf.armedByJudge, sf.notesGrew
 		got, err := sf.runFind(d)
@@ -480,10 +498,23 @@ func (sf *streamFind) checkRow(st *findStats, text string, all [][]int, haveAll 
 		case haveAll && !sameRows(extentsLike(got, all), all):
 			fails = append(fails, fmt.Sprintf("%s: matches %v, the row's every match %v", d.name, got, all))
 		}
+		if sf.jump && len(fails) > 0 {
+			break
+		}
 		st.armedByJudge += sf.armedByJudge - judged
 		st.notesGrew += sf.notesGrew - grew
 	}
-	if sf.size.NotesMax > 0 && text != "" {
+	if sf.jump {
+		whole, bytes := [][]byte{[]byte(text)}, oneByteChunks([]byte(text))
+		for _, d := range []findDrive{{name: "whole", chunks: whole}, {name: "1-byte", chunks: bytes},
+			{name: "whole, limited", chunks: whole, limited: true}, {name: "1-byte, limited", chunks: bytes, limited: true}} {
+			st.drives++
+			if _, err := sf.runJump(sf.capped, d, true); err != nil {
+				fails = append(fails, fmt.Sprintf("max_input_buffer %d, %s: %v", keptCapBytes, d.name, err))
+			}
+		}
+	}
+	if !sf.jump && sf.size.NotesMax > 0 && text != "" {
 		// The row's input repeated to 512 bytes or more: long enough for a
 		// re-reading pattern to arm its notes by the module's own judge.
 		long := strings.Repeat(text, (512+len(text)-1)/len(text))
@@ -505,9 +536,9 @@ func (sf *streamFind) checkRow(st *findStats, text string, all [][]int, haveAll 
 			st.notesGrew += sf.notesGrew - grew
 		}
 	}
-	if sf.capped != nil {
+	if !sf.jump && sf.capped != nil {
 		st.drives++
-		if err := sf.runUnboundedBufferCap(text); err != nil {
+		if err := sf.runCapped(text); err != nil {
 			fails = append(fails, fmt.Sprintf("kept cap %d: %v", keptCapBytes, err))
 		}
 	}
@@ -517,4 +548,301 @@ func (sf *streamFind) checkRow(st *findStats, text string, all [][]int, haveAll 
 		st.fail++
 	}
 	return fails
+}
+
+// row is the match r in whole-input positions, base above the stream's: its
+// extent, then a groups stream's groups.
+func (sf *streamFind) row(r streamstub.Result, base int64) []int {
+	m := []int{int(int64(r.Start) + base), int(int64(r.End) + base)}
+	for _, g := range r.Groups {
+		if g == abi.StreamGroupNone {
+			m = append(m, -1)
+		} else {
+			m = append(m, int(int64(g)+base))
+		}
+	}
+	return m
+}
+
+// oracleRows is what row must give for each match of o.
+func (sf *streamFind) oracleRows(o *compile.StreamFindOracle) [][]int {
+	if sf.groups > 0 {
+		return o.Groups()
+	}
+	return pairRows(o.Matches())
+}
+
+// jumpJudge judges what a jumping stream reported by the interpreter of the
+// pattern's one-read automaton, which decides a match at the first byte that
+// can decide it. The stream works on whole characters, so the interpreter
+// has read only those (Unicode mode: up to 3 bytes held back), and one whose
+// checks are loosened is given until the start is older than the longest
+// match (StreamSize.LateBy). The stream may be earlier than the interpreter,
+// by the byte the interpreter reads to learn that nothing longer follows;
+// that a match was not reported too early shows in the drive's answers.
+type jumpJudge struct {
+	o      *compile.StreamFindOracle // nil: the automaton is too big
+	in     []byte
+	fed    int
+	lateBy int
+	uni    bool
+	edge   bool // a match that ends where the bytes received end may wait for one more
+	floor  int  // the earliest byte kept so far: no later match starts before
+}
+
+func (j *jumpJudge) push(b []byte) {
+	j.in = append(j.in, b...)
+	end := len(j.in)
+	if j.uni {
+		end -= heldBytes(j.in)
+	}
+	if j.o != nil && end > j.fed {
+		j.o.Push(j.in[j.fed:end])
+		j.fed = end
+	}
+}
+
+// heldBytes is the length of the incomplete character in ends with.
+func heldBytes(in []byte) int {
+	for k := 1; k <= min(3, len(in)); k++ {
+		if b := in[len(in)-k:]; utf8.RuneStart(b[0]) {
+			if utf8.FullRune(b) {
+				return 0
+			}
+			return k
+		}
+	}
+	return 0
+}
+
+// check judges a NEED INPUT with keep count keep, n matches reported so far.
+func (j *jumpJudge) check(n int, keep int) error {
+	if j.o == nil {
+		j.floor = max(j.floor, len(j.in)-keep)
+		return nil
+	}
+	ms := j.o.Matches()
+	first := j.fed - j.o.Keep() // the earliest start still open
+	at := len(j.in) - keep
+	j.floor = max(j.floor, at)
+	if j.edge && n == len(ms)-1 && ms[n][1] == j.fed {
+		n, first = n+1, min(first, ms[n][0])
+	}
+	switch {
+	case n > len(ms):
+		return nil
+	case j.lateBy == 0:
+		if n != len(ms) {
+			return fmt.Errorf("%d matches reported at %d, the interpreter has %d", n, len(j.in), len(ms))
+		}
+		if at < first {
+			return fmt.Errorf("the stream keeps from %d at %d, the interpreter from %d", at, len(j.in), first)
+		}
+	case j.lateBy > 0 && n < len(ms) && ms[n][0] < j.fed-j.lateBy-3:
+		return fmt.Errorf("match %v not reported at %d", ms[n], len(j.in))
+	}
+	return nil
+}
+
+// runJump drives d over m, a stream that jumps; capped: m keeps at most
+// keptCapBytes, and the drive ends well where it answers that it cannot.
+func (sf *streamFind) runJump(m *streamMatch, d findDrive, capped bool) ([][]int, error) {
+	m.cur = m.base
+	opts := d.opts
+	if d.limited {
+		// The smallest buffers, which never grow, and the re-reading credit from nothing: a
+		// stream that waits for credit must still find room for more input.
+		opts.Fixed, opts.NoCredit = true, true
+	}
+	opts.NoAllowance = !opts.NoCredit
+	s, err := streamstub.OpenFind(m, sf.name, m.size, m.alloc, opts)
+	if err != nil {
+		return nil, err
+	}
+	j := &jumpJudge{lateBy: m.size.LateBy, uni: sf.unicode, edge: m.size.EdgeWait}
+	if sf.oracle != nil {
+		j.o = sf.oracle.Fresh()
+	}
+	total := 0
+	for _, ch := range d.chunks {
+		total += len(ch)
+	}
+	var got [][]int
+	base := int64(0)   // whole-input position − stream position
+	pushed := int64(0) // bytes taken so far
+	if d.high {
+		const y = 0xFFFFFFF0
+		if err := s.Rebase(y); err != nil {
+			return nil, fmt.Errorf("rebase a new stream: %w", err)
+		}
+		base = -y
+	}
+	errCap := errors.New("capped")
+	keep := 0
+	drain := func(finished bool) (bool, error) {
+		for {
+			out, r, err := s.Step()
+			var se *streamstub.Error
+			if capped && errors.As(err, &se) && se.Code == abi.StreamInputBufferCap {
+				// Right only when the open start is older than the limit.
+				if j.o != nil && m.size.LateBy == 0 && j.o.Keep()+len(j.in)-j.fed <= keptCapBytes {
+					return false, fmt.Errorf("over the limit at %d with %d kept", pushed, j.o.Keep())
+				}
+				if _, _, err := s.Push([]byte("x")); !errors.As(err, &se) || se.Code != abi.StreamInputBufferCap {
+					return false, fmt.Errorf("push on a stream dead of its limit: %v", err)
+				}
+				return false, errCap
+			}
+			if err != nil {
+				return false, err
+			}
+			switch out.Kind {
+			case streamstub.Match:
+				got = append(got, sf.row(r, base))
+				if at := got[len(got)-1][0]; at < j.floor {
+					return false, fmt.Errorf("match at %d, the stream kept from %d", at, j.floor)
+				}
+				if len(got) > total+1 {
+					return false, fmt.Errorf("more than %d matches over %d bytes, the last %v", total+1, total, got[len(got)-1])
+				}
+				continue
+			case streamstub.Done:
+				return true, nil
+			}
+			if finished {
+				return false, errors.New("NEED INPUT after finish")
+			}
+			keep = int(out.Value)
+			most := keptCapBytes
+			if opts.NoCredit {
+				most *= 2 // the limit is judged when it does not wait for credit
+				if sf.unicode {
+					most += utf8.UTFMax - 1 // the bytes of a character not whole yet
+				}
+			}
+			if capped && keep > most {
+				return false, fmt.Errorf("NEED INPUT at %d with %d kept, over %d", pushed, keep, most)
+			}
+			if !opts.NoCredit {
+				if err := j.check(len(got), keep); err != nil {
+					return false, err
+				}
+			}
+			need, err := s.Needed()
+			if err != nil || need < keep || need > keep+4 {
+				return false, fmt.Errorf("%d bytes needed (%v) at %d with %d kept", need, err, pushed, keep)
+			}
+			if d.rebase {
+				var se *streamstub.Error
+				if out.Value > 0 {
+					if err := s.Rebase(out.Value - 1); !errors.As(err, &se) || se.Code != abi.StreamBelowFloor {
+						return false, fmt.Errorf("rebase below the floor: %v", err)
+					}
+				}
+				y := out.Value
+				if d.rebaseAbove {
+					y += uint32(pushed%7)*3 + 1 //nolint:gosec // a small amount
+				}
+				if err := s.Rebase(y); err != nil {
+					return false, fmt.Errorf("rebase(%d): %w", y, err)
+				}
+				base = pushed - int64(y)
+			}
+			return false, nil
+		}
+	}
+	run := func() error {
+		for ci, ch := range d.chunks {
+			rest := slices.Clone(ch)
+			for stuck := 0; ; {
+				n, complete, err := s.Push(rest)
+				var se *streamstub.Error
+				if d.high && errors.As(err, &se) && se.Code == abi.StreamPositionOverflow {
+					if err := s.Rebase(0); err != nil {
+						return fmt.Errorf("rebase after the 4 GiB refusal: %w", err)
+					}
+					base = pushed
+					n, complete, err = s.Push(rest)
+				}
+				if err != nil {
+					return err
+				}
+				if d.high && !complete && base == -0xFFFFFFF0 && 0xFFFFFFF0+int64(len(rest)) > 0xFFFFFFFF {
+					return errors.New("a push past 4 GiB was taken")
+				}
+				if n == 0 && len(rest) > 0 {
+					if stuck++; stuck > 2 {
+						return fmt.Errorf("chunk %d: no byte taken with %d left", ci, len(rest))
+					}
+				} else {
+					stuck = 0
+				}
+				j.push(ch[len(ch)-len(rest) : len(ch)-len(rest)+n])
+				pushed += int64(n)
+				rest = rest[n:]
+				if complete {
+					break
+				}
+				if d.rebase && n > 0 {
+					var se2 *streamstub.Error
+					if err := s.Rebase(0); !errors.As(err, &se2) || se2.Code != abi.StreamRebaseNotNow {
+						return fmt.Errorf("rebase after a push took bytes: %v", err)
+					}
+				}
+				if d.pushAll && len(rest) == 0 {
+					break
+				}
+				done, err := drain(false)
+				if err != nil {
+					return fmt.Errorf("chunk %d: %w", ci, err)
+				}
+				if done || len(rest) == 0 {
+					break
+				}
+			}
+		}
+		if err := s.Finish(); err != nil {
+			return err
+		}
+		if d.refuseAfterFinish {
+			var se *streamstub.Error
+			if _, _, err := s.Push([]byte("xyz")); !errors.As(err, &se) || se.Code != abi.StreamFinished {
+				return fmt.Errorf("push after finish: %v", err)
+			}
+			if err := s.Finish(); !errors.As(err, &se) || se.Code != abi.StreamFinished {
+				return fmt.Errorf("finish after finish: %v", err)
+			}
+		}
+		_, err := drain(true)
+		return err
+	}
+	err = run()
+	if errors.Is(err, errCap) {
+		// The matches before it are the text's first.
+		if j.o != nil {
+			full := sf.oracle.Fresh()
+			for _, ch := range d.chunks {
+				full.Push(ch)
+			}
+			full.Finish()
+			if ms := sf.oracleRows(full); len(got) > len(ms) || !sameRows(got, ms[:len(got)]) {
+				return got, fmt.Errorf("matches before the limit %v, interpreter %v", got, ms)
+			}
+		}
+		return got, nil
+	}
+	if err != nil {
+		return got, err
+	}
+	if j.o != nil {
+		full := sf.oracle.Fresh()
+		for _, ch := range d.chunks {
+			full.Push(ch)
+		}
+		full.Finish()
+		if want := sf.oracleRows(full); !sameRows(got, want) {
+			return got, fmt.Errorf("matches %v, interpreter %v", got, want)
+		}
+	}
+	return got, nil
 }

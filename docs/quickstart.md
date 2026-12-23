@@ -35,7 +35,7 @@ the compiler will do with each pattern:
 ```
 $ regexped check --verbose
 email  match,find  Compiled DFA  switch → start-anywhere  scan: SIMD literal                     memory: grows with input: per-search notes
-date   groups      TDFA          linear                   scan: SIMD literal, mandatory literal  memory: constant
+date   groups      Compiled DFA  linear                   scan: SIMD literal, mandatory literal  memory: constant
 ```
 
 [cli.md](cli.md#the-report---verbose-and---verbose-format) explains every

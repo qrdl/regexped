@@ -7,16 +7,14 @@ import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import * as rx from './accounts.js';
 
-// The most bytes kept for one line: a line that never ends would otherwise
-// keep growing (the stream stores none of those bytes; lines() does).
-const LIMIT = 1 << 20;
-
 // lines yields every match of a find stream over source — an async iterable
 // of byte chunks — as the matched bytes. At each NEED INPUT it keeps only the
 // last `keep` bytes pushed (the only ones a match not reported yet can start
 // in) and rebases the stream, so position 0 is the first of them and a
-// match's start and end index the kept bytes directly. Flow control: a push
-// may take only part of a chunk; the rest is pushed at the next NEED INPUT.
+// match's start and end index the kept bytes directly. A line longer than the
+// config's max_input_buffer is an error from step(), so the kept bytes never
+// grow past twice that. Flow control: a push may take only part of a chunk; the
+// rest is pushed at the next NEED INPUT.
 //
 // The kept bytes are buf[from, to). Dropping bytes moves `from`; a chunk is
 // appended at `to`. When the buffer's end is reached the kept bytes move to
@@ -38,7 +36,6 @@ async function* lines(source, open) {
             }
             if (st.kind === rx.STEP_DONE) return;
             // STEP_NEED_INPUT
-            if (st.keep > LIMIT) throw new Error(`a line longer than ${LIMIT} bytes`);
             from = to - st.keep;
             s.rebase(st.keep);
             if (chunk.length === 0) {

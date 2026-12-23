@@ -27,13 +27,13 @@
 - [Pattern sets](sets.md) — multi-pattern composition, YAML schema, output format, frontend selection
 
 **Streams**
-- [Streaming](streaming.md) — `streaming:`: the input pushed in chunks, each match as it is decided; the model, flow control, positions and the keep count, `unbounded_buffer`, errors, memory, costs
+- [Streaming](streaming.md) — `streaming:`: the input pushed in chunks, each match as it is decided; the model, flow control, positions and the keep count, `max_input_buffer`, batches, errors, memory, costs
 - [What streaming costs](streaming_perf.md) — streams against the whole-input exports of the same regexps, in instructions executed: log, CSV and secret-scanning scenarios, every capability, chunks of 256 B to 64 KiB, and how to measure your own config
 - [Memory model](memory.md) — where memory lives and what is copied in a merged module, a standalone module and a component, for the whole-input API and for streams
 
 **Internals**
 - [Performance](performance.md) — regexped against the `regex` crate and `regex-automata`: averages and per-scenario tables
-- [Engines](engines.md) — DFA, TDFA, Backtracking, engine selection
+- [Engines](engines.md) — DFA, one-read captures, TDFA, Backtracking, engine selection
 - [Keeping time and memory linear](complexity.md) — every mechanism against quadratic scans and unbounded memory, what each costs, and what is still not linear
 - [RE2 test coverage](re2.md) — pass/skip counts per engine and skip reasons
 - [WASM internals](wasm.md) — WASM interface, memory layout, table formats

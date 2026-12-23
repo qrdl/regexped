@@ -350,9 +350,18 @@ latter, rebase's floor ([streaming.md](streaming.md#match_prefix-a-match-from-th
 free when it returns. The stream's memory is a field of the value (a module
 build) or inside the component, and `Drop` gives it back — moving the value is
 fine. The stream errors are variants of `Error`: `OutOfMemory`,
-`StreamFinished`, `BelowFloor`, `PositionOverflow`, `UnboundedBufferCap`,
+`StreamFinished`, `BelowFloor`, `PositionOverflow`, `InputBufferCap`,
 `RebaseNotNow`, `AttemptTooOld`, and — only in a config with an
-overlapping streaming set — `PendingStartsCap`. A synchronous loop is
+overlapping streaming set — `PendingStartsCap`, only with
+`batch: true` on a streaming entry — `BadBatchSize`.
+
+With `batch: true` on the entry a find stream has a second opener,
+`error_lines_batch(batch: usize) -> Result<ErrorLinesStream>`: the stub takes
+up to `batch` results from the module in one call, and `step` still gives them
+one by one. `BadBatchSize` for 0 or a size out of range
+([streaming.md](streaming.md#several-results-per-call-batch-true)).
+
+A synchronous loop is
 [stream-errors](../examples/wasmtime/rust/stream-errors) (a `wasi: 0.3.0`
 component); an async one, with
 `futures`, [secrets-stream](../examples/node/secrets-stream).

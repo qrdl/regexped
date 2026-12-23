@@ -33,13 +33,14 @@ func streamTypeName(funcName string) string {
 // rustStreamErrorDocs document the error variants a streaming config's Error
 // gains.
 var rustStreamErrorDocs = map[string]string{
-	"StreamFinished":     "push or finish after finish.",
-	"BelowFloor":         "rebase(y) with y below the keep count; nothing changed.",
-	"PositionOverflow":   "a position would pass 2^32 - 1 (2^32 - 2 on a groups_func stream): a push, nothing taken (rebase first), or rebase(2^32 - 1) on a groups_func stream, nothing changed.",
-	"UnboundedBufferCap": "the stream would keep more bytes than its unbounded_buffer allows. The stream is dead.",
-	"RebaseNotNow":       "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
-	"AttemptTooOld":      "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
-	"PendingStartsCap":   "an overlapping set find stream would hold more pending match starts than its unbounded_buffer allows. The stream is dead.",
+	"StreamFinished":   "push or finish after finish.",
+	"BelowFloor":       "rebase(y) with y below the keep count; nothing changed.",
+	"PositionOverflow": "a position would pass 2^32 - 1 (2^32 - 2 on a groups_func stream): a push, nothing taken (rebase first), or rebase(2^32 - 1) on a groups_func stream, nothing changed.",
+	"InputBufferCap":   "the stream would keep more bytes than its max_input_buffer allows. The stream is dead.",
+	"RebaseNotNow":     "rebase other than on a new stream or after NeedInput with no byte taken since; nothing changed.",
+	"AttemptTooOld":    "an attempt has been alive for more than 2^31 bytes. The stream is dead.",
+	"PendingStartsCap": "an overlapping set find stream would hold more pending match starts than its max_input_buffer allows. The stream is dead.",
+	badBatchSize:       "a batch size of 0, or one whose results pass 2 GiB; nothing opened.",
 }
 
 // rustStreamErrorPreamble is rustErrorPreamble with the stream variants;
@@ -66,7 +67,7 @@ func rustStreamErrorPreamble(statusMap bool, cfg config.BuildConfig) string {
 
 // rustStreamShared are the types every stream shares.
 func rustStreamShared() string {
-	return streamErrorText().Replace(`/// What a stream's step yields.
+	return streamErrorText("{OOM}", fmt.Sprint(abi.BTStackOverflow)).Replace(`/// What a stream's step yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step<M> {
     /// A match: (start, end) for a find stream, the input's end for a match stream.
@@ -93,6 +94,7 @@ pub enum Pushed {
 /// The Error of a stream status.
 fn rx_stream_error(code: i32) -> Error {
     match code {
+        {OOM} => Error::OutOfMemory, // a search that could not get memory
 {CODEARMS}        c => Error::Stream(c),
     }
 }
@@ -489,13 +491,14 @@ func genRustFindStream(im, f string, sz *compile.StreamSize, mc *memCount, set b
 		limit = fmt.Sprint(sz.MaxInputBuffer.Bytes())
 	}
 	r := strings.NewReplacer("{IM}", im, "{F}", f, "{T}", t, "{W}", fmt.Sprint(words),
-		"{ASIZE}", fmt.Sprint(sz.StateBytes), "{RES}", fmt.Sprint(sz.ResultsPerCall),
+		"{ASIZE}", fmt.Sprint(sz.StateBytes),
 		"{LIMIT}", limit, "{NOTESMAX}", fmt.Sprint(sz.NotesMax),
-		"{FIXED}", fmt.Sprint(words*8+sz.ResultsPerCall*4*entry), "{COUNT}", rustStreamCount(mc),
+		"{FIXED}", fmt.Sprint(words*8+4*entry), "{ABYTES}", fmt.Sprint(words*8), "{EBYTES}", fmt.Sprint(4*entry),
+		"{MAXBATCH}", fmt.Sprint(abi.MaxBatch(4*entry)), "{COUNT}", rustStreamCount(mc),
 		"{ENTRY}", fmt.Sprint(entry), "{ITEM}", item, "{FIRST}", first, "{KTH}", kth, "{WHAT}", what,
 		"{COMPLETE}", fmt.Sprint(abi.StreamComplete), "{DONE}", fmt.Sprint(abi.StreamNextDone),
 		"{WANT}", fmt.Sprint(abi.StreamNextWantNotes))
-	return r.Replace(strings.Replace(`#[link(wasm_import_module = "{IM}")]
+	return r.Replace(prefixEdit(sz.Batch, strings.Replace(`#[link(wasm_import_module = "{IM}")]
 unsafe extern "C" {
     #[link_name = "{F}_open"]
     fn ffi_{F}_open(a: *mut u8, a_size: i32) -> i32;
@@ -514,7 +517,7 @@ unsafe extern "C" {
 /// A stream of {F}: the input pushed in chunks, {WHAT}
 pub struct {T} {
     a: [u64; {W}],
-    b: [u32; {ENTRY} * {RES}],
+    b: [u32; {ENTRY}],
     /// I: the bytes the module may still read; its capacity is the region.
     i: Vec<u8>,
     /// N: the notes the module asked for.
@@ -539,7 +542,7 @@ const {F}_NOTES_MAX: usize = {NOTESMAX};
 /// # Errors
 /// Err(Error::OutOfMemory) when the stream's fixed memory would pass max_memory.
 pub fn {F}() -> Result<{T}> {
-    let mut s = {T} { a: [0; {W}], b: [0; {ENTRY} * {RES}], i: Vec::new(), n: Vec::new(), started: false,
+    let mut s = {T} { a: [0; {W}], b: [0; {ENTRY}], i: Vec::new(), n: Vec::new(), started: false,
         batch: 0, at: 0, done: false, dead: None, held: 0 };
     if !s.take({FIXED}) {
         return Err(Error::OutOfMemory);
@@ -655,7 +658,7 @@ impl {T} {
     /// The next match, NeedInput(keep) once every byte pushed is read, or Done.
     ///
     /// # Errors
-    /// Err(Error::OutOfMemory) when the notes cannot be had, Err(Error::UnboundedBufferCap),
+    /// Err(Error::OutOfMemory) when the notes cannot be had, Err(Error::InputBufferCap),
     /// Err(Error::AttemptTooOld): the stream is dead, every later call answers the same.
     pub fn step(&mut self) -> Result<Step<{ITEM}>> {
         if self.at < self.batch {
@@ -672,7 +675,7 @@ impl {T} {
         loop {
             let r = unsafe {
                 ffi_{F}_next(self.a.as_mut_ptr() as *mut u8, self.i.as_ptr(), self.n.as_mut_ptr(), self.n.len() as i32,
-                    self.b.as_mut_ptr() as *mut u8, {RES})
+                    self.b.as_mut_ptr() as *mut u8, 1)
             };
             match r {
                 0 => return Ok(Step::NeedInput(self.b[0] as usize)),
@@ -714,5 +717,37 @@ impl Drop for {T} {
     }
 }
 
-`, "{GROUPSAT}", groupsAt, 1))
+`, "{GROUPSAT}", groupsAt, 1), rustBatchEdits...))
+}
+
+// rustBatchEdits make a find stream's template one of an entry with
+// `batch: true`: B holds as many results as the opener says.
+var rustBatchEdits = []string{
+	"    b: [u32; {ENTRY}],\n", "    /// B: room for a batch of results.\n    b: Vec<u32>,\n",
+	`pub fn {F}() -> Result<{T}> {
+    let mut s = {T} { a: [0; {W}], b: [0; {ENTRY}], i:`, `pub fn {F}() -> Result<{T}> {
+    {F}_batch(1)
+}
+
+/// Opens a stream of {F} that takes up to batch results from the module at a
+/// time: fewer calls where there are many matches. Its step still gives them
+/// one by one, and never waits for a batch to fill.
+///
+/// # Errors
+/// Err(Error::BadBatchSize) for a batch of 0, or over {MAXBATCH};
+/// Err(Error::OutOfMemory) when the stream's fixed memory cannot be had.
+pub fn {F}_batch(batch: usize) -> Result<{T}> {
+    if batch == 0 || batch > {MAXBATCH} {
+        return Err(Error::BadBatchSize);
+    }
+    let mut s = {T} { a: [0; {W}], b: Vec::new(), i:`,
+	`    if !s.take({FIXED}) {
+        return Err(Error::OutOfMemory);
+    }
+`, `    if !s.take({ABYTES} + batch * {EBYTES}) || s.b.try_reserve_exact(batch * {ENTRY}).is_err() {
+        return Err(Error::OutOfMemory);
+    }
+    s.b.resize(batch * {ENTRY}, 0);
+`,
+	"self.b.as_mut_ptr() as *mut u8, 1)", "self.b.as_mut_ptr() as *mut u8, (self.b.len() / {ENTRY}) as i32)",
 }

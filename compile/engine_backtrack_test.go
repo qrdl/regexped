@@ -1912,7 +1912,7 @@ func TestEnginesCovGroupsOnlyBTLimits(t *testing.T) {
 		if got := len(enginesCovProg(t, pattern).Inst); got <= maxBTFallbackInstructions {
 			t.Skipf("witness pattern produces %d instructions, need > %d", got, maxBTFallbackInstructions)
 		}
-		_, _, err := Compile([]config.PatternEntry{{Regexp: pattern, GroupsFunc: "g"}}, 0, true)
+		_, _, err := Compile([]config.PatternEntry{{Regexp: pattern, GroupsFunc: "g"}}, 0, true, CompileOptions{GroupsWay: GroupsWayEngines})
 		if !errors.Is(err, ErrBTProgramTooLarge) {
 			t.Fatalf("Compile(groups): err = %v, want ErrBTProgramTooLarge", err)
 		}
@@ -2229,7 +2229,7 @@ func TestForcedBacktrackMatchesSelectedBacktrack(t *testing.T) {
 			continue
 		}
 
-		selected, _, err := Compile(entry, 0, true)
+		selected, _, err := Compile(entry, 0, true, CompileOptions{GroupsWay: GroupsWayEngines})
 		if err != nil {
 			t.Fatalf("Compile(%q): %v", pat, err)
 		}

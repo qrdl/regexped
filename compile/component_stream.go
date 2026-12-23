@@ -29,13 +29,16 @@ import (
 //
 //	@0  I's address   @4  I's capacity   @8  the bytes I holds
 //	@12 N's address   @16 N's capacity   @20 dead: the error-code + 1, 0 alive
-//	@24 A, then B 8-aligned after it; a find stream's next result area
-//	    (16 bytes) 8-aligned after B; a groups stream's lowered results
-//	    after that (streamGroupsAreaBytes)
+//	@24 A; then a one-shot stream's B, 8-aligned; a find stream's next
+//	    result area (16 bytes), with `batch: true` the batch size, and last
+//	    B, room for that many results (one without)
+//
+// With `batch: true` the constructor takes the batch size too, last. A
+// constructor cannot fail: one it cannot take makes a stream that is dead of
+// bad-batch-size, or of out-of-memory where the results do not fit.
 //
 // Under `wasi: 0.3.0` (streamIn) the input is a `stream<u8>`: the
-// constructor takes its reading end (kept after the representation's last
-// field, inOff), and push takes (rep, len) — the stub has started writing the
+// constructor takes its reading end (kept at inOff), and push takes (rep, len) — the stub has started writing the
 // chunk — and READS it where today's adapter copies the lowered block: a
 // `find` stream into I's free tail, a one-shot stream into a block of len
 // bytes on the per-call chain (freed by the post-return, as the lowered block
@@ -69,6 +72,10 @@ const (
 	streamCodeLast      = abi.StreamPendingStartsCap
 	streamFindStepAreaB = 16
 )
+
+// streamGroupBytes is one group of a lowered match: option<tuple<u32, u32>>
+// (@0 the option, @4 start, @8 end).
+const streamGroupBytes = 12
 
 // streamIn is a wasi 0.3.0 stream resource's input builtins, by import index:
 // read is the async-lowered stream.read (handle, ptr, n) → result, cancel
@@ -117,8 +124,16 @@ func appendStreamInputImports(sec []byte, resources []patternResource, readType,
 }
 
 // inOff is where a wasi 0.3.0 stream keeps its input's reading end: after
-// everything else in the representation, so the 0.2 layout does not move.
-func (e *streamExport) inOff() int32 { return (e.repBytes() + 3) &^ 3 }
+// the other fields — a find stream's B comes behind it.
+func (e *streamExport) inOff() int32 {
+	if e.oneShot {
+		return (e.bOff() + int32(e.size.OutBytes) + 3) &^ 3 //nolint:gosec // a stream's fixed memory is far under 2 GiB
+	}
+	if e.size.Batch {
+		return e.batchOff() + 4
+	}
+	return e.nextAreaOff() + streamFindStepAreaB
+}
 
 // closedOff is where a wasi 0.3.0 stream notes, non-zero, that a read found
 // its input's writer gone: it never reads that end again (the host traps on
@@ -126,43 +141,49 @@ func (e *streamExport) inOff() int32 { return (e.repBytes() + 3) &^ 3 }
 // input-closed.
 func (e *streamExport) closedOff() int32 { return e.inOff() + 4 }
 
-// allocBytes is the representation's size.
+// allocBytes is the representation's size, with room for one result.
 func (e *streamExport) allocBytes() int32 {
-	if e.in != nil {
+	switch {
+	case !e.oneShot:
+		return e.bOff() + e.resultBytes()
+	case e.in != nil:
 		return e.inOff() + 8
 	}
-	return e.repBytes()
+	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // a stream's fixed memory is far under 2 GiB
 }
 
-func (e *streamExport) bOff() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // bounded by checkStreamLayout
-func (e *streamExport) repBytes() int32 {
-	if !e.oneShot {
-		return e.groupsAreaOff() + int32(streamGroupsAreaBytes(e.size)) //nolint:gosec // bounded by checkStreamLayout
+// aEnd is where the state block ends, 8-aligned.
+func (e *streamExport) aEnd() int32 { return srA + (int32(e.size.StateBytes)+7)&^7 } //nolint:gosec // a stream's fixed memory is far under 2 GiB
+
+// bOff is where the answer area is.
+func (e *streamExport) bOff() int32 {
+	if e.oneShot {
+		return e.aEnd()
 	}
-	return e.bOff() + int32(e.size.OutBytes) //nolint:gosec // bounded by checkStreamLayout
+	end := e.inOff()
+	if e.in != nil {
+		end += 8
+	}
+	return (end + 7) &^ 7
+}
+
+// resultBytes is what one result takes in a find stream's B: a groups
+// stream's is lowered where it is (lowerGroups), 12 bytes a group against the
+// 8 the module writes.
+func (e *streamExport) resultBytes() int32 {
+	if e.size.Groups > 0 {
+		return int32(streamGroupBytes * e.size.Groups) //nolint:gosec // a stream's fixed memory is far under 2 GiB
+	}
+	return int32(e.size.OutBytes) //nolint:gosec // a stream's fixed memory is far under 2 GiB
 }
 
 // nextAreaOff is where a find stream's next writes its result: in the
 // representation, so next allocates nothing per call (the area is reused,
 // and its ok discriminant always written).
-func (e *streamExport) nextAreaOff() int32 {
-	return (e.bOff() + int32(e.size.OutBytes) + 7) &^ 7 //nolint:gosec // bounded by checkStreamLayout
-}
+func (e *streamExport) nextAreaOff() int32 { return e.aEnd() }
 
-// groupsAreaOff is where a groups stream's next lowers its results: the
-// list of results — (address, length) of each one's groups, 8 bytes — then
-// each one's groups, option<tuple<u32, u32>> of 12 bytes (@0 the option, @4
-// start, @8 end).
-func (e *streamExport) groupsAreaOff() int32 { return e.nextAreaOff() + streamFindStepAreaB }
-
-// streamGroupsAreaBytes is a groups stream's lowered results' bytes in a
-// component (groupsAreaOff); 0 for every other stream.
-func streamGroupsAreaBytes(sz StreamSize) int64 {
-	if sz.Groups == 0 {
-		return 0
-	}
-	return int64(sz.ResultsPerCall) * (8 + 12*int64(sz.Groups))
-}
+// batchOff is where a find stream with `batch: true` keeps its batch size.
+func (e *streamExport) batchOff() int32 { return e.nextAreaOff() + streamFindStepAreaB }
 
 // coreFn is the absolute index of the export's k-th core function.
 func (e *streamExport) coreFn(k int) uint32 { return uint32(e.at + k) } //nolint:gosec // a function index
@@ -223,13 +244,17 @@ const (
 )
 
 // streamType is the adapter's core type: under wasi 0.3.0 the constructor
-// takes the stream handle, (i32) → i32, and push (rep, len) → retptr.
+// takes the stream handle too, and push (rep, len) → retptr; with
+// `batch: true` the constructor takes the batch size, last.
 func (a componentAdapter) streamType() streamAdapterType {
-	if a.stream != nil && a.stream.in != nil {
-		switch a.kind {
-		case adapterStreamCtor:
+	if a.stream != nil {
+		in := a.stream.in != nil
+		switch {
+		case a.kind == adapterStreamCtor && in && a.stream.size.Batch:
+			return satI32x2
+		case a.kind == adapterStreamCtor && (in || a.stream.size.Batch):
 			return satI32
-		case adapterStreamPush:
+		case a.kind == adapterStreamPush && in:
 			return satI32x2
 		}
 	}
@@ -316,9 +341,16 @@ func (c *streamComp) area(w *wbuf, align, size int32, l uint32) {
 }
 
 // errCode leaves the WIT error-code of the module code in local code: a
-// stream code maps in order; anything else is not an answer a module gives,
-// and traps.
+// stream code maps in order, a search that ran out of memory
+// (abi.BTStackOverflow) to out-of-memory; anything else is not an answer a
+// module gives, and traps.
 func (c *streamComp) errCode(w *wbuf, code uint32) {
+	w.get(code)
+	w.i32(abi.BTStackOverflow)
+	w.op(opEQ)
+	w.ifResult(0x7F)
+	w.i32(errCodeOutOfMemory)
+	w.els()
 	w.get(code)
 	w.i32(streamCodeFirst + 1)
 	w.op(0x48) // lt_s: below −12
@@ -333,6 +365,7 @@ func (c *streamComp) errCode(w *wbuf, code uint32) {
 	w.i32(errCodeStreamFirst + streamCodeFirst)
 	w.get(code)
 	w.op(0x6B) // 3 + (−12 − code)
+	w.end()
 }
 
 // errOut writes err(the error-code on the stack) into the area in local
@@ -389,22 +422,69 @@ func (c *streamComp) freeAt(w *wbuf, off int32, tmp uint32) {
 }
 
 // ctor: () → handle; under wasi 0.3.0 (data) → handle, data the input's
-// reading end, kept at inOff.
+// reading end, kept at inOff. With `batch: true` its last parameter is the
+// batch size.
 func (c *streamComp) ctor(resNew uint32) []byte {
 	nParams := uint32(0)
 	if c.e.in != nil {
 		nParams = 1
 	}
+	pBatch := nParams
+	if c.e.size.Batch {
+		nParams++
+	}
 	w := newWbuf(nParams)
 	var lRep, lChain uint32
 	w.i32s(&lRep, &lChain)
-	w.b = lset(gget(w.b, c.chain), lChain)
-	w.b = callRealloc(w.b, int(c.realloc), 8, c.e.allocBytes())
-	w.tee(lRep)
-	w.i32(0)
-	w.i32(srBytes)
-	w.op(0xFC, 0x0B, 0x00) // memory.fill: the header
-	w.b = gset(lget(w.b, lChain), c.chain)
+	header := func() {
+		w.i32(0)
+		w.i32(srBytes)
+		w.op(0xFC, 0x0B, 0x00) // memory.fill: the header
+	}
+	if c.e.size.Batch {
+		var lDead, lSize uint32
+		w.i32s(&lDead, &lSize)
+		lSz64, lNeed := w.i64L(), w.i64L()
+		sizeOf := func() {
+			w.get(pBatch)
+			w.i32(c.e.resultBytes())
+			w.op(0x6C)
+			w.i32(c.e.bOff())
+			w.op(0x6A)
+			w.set(lSize)
+		}
+		one := func(code uint32) {
+			w.i32(int32(code) + 1) //nolint:gosec // an enum case
+			w.set(lDead)
+			w.i32(1)
+			w.set(pBatch)
+		}
+		w.getAdd(pBatch, -1)
+		w.i32(int32(abi.MaxBatch(c.e.size.OutBytes))) //nolint:gosec // under 2^31
+		w.op(opGEU)
+		w.ifThen()
+		one(c.e.badBatch)
+		w.end()
+		sizeOf()
+		c.alloc(w, lSize, lRep, lChain, lSz64, lNeed, func() {
+			one(errCodeOutOfMemory)
+			sizeOf()
+		})
+		w.get(lRep)
+		header()
+		w.get(lRep)
+		w.get(lDead)
+		w.b = st32(w.b, srDead)
+		w.get(lRep)
+		w.get(pBatch)
+		w.b = st32(w.b, c.e.batchOff())
+	} else {
+		w.b = lset(gget(w.b, c.chain), lChain)
+		w.b = callRealloc(w.b, int(c.realloc), 8, c.e.allocBytes())
+		w.tee(lRep)
+		header()
+		w.b = gset(lget(w.b, lChain), c.chain)
+	}
 	if c.e.in != nil {
 		w.get(lRep)
 		w.get(0)
@@ -416,7 +496,7 @@ func (c *streamComp) ctor(resNew uint32) []byte {
 	w.get(lRep)
 	w.i32(srA)
 	w.op(0x6A)
-	w.i32(int32(c.e.size.StateBytes)) //nolint:gosec // bounded by checkStreamLayout
+	w.i32(int32(c.e.size.StateBytes)) //nolint:gosec // a stream's fixed memory is far under 2 GiB
 	w.call(c.e.coreFn(0))
 	w.ifThen()
 	w.op(0x00) // the block is the module's own size: never refused
@@ -598,7 +678,7 @@ func split(w *wbuf, st, n, tmp64 uint32) {
 // scratch. n = 0 reads no bit: a push or finish on a stream already complete
 // answers 0 and leaves B as the push that completed it wrote it.
 func (c *streamComp) idsList(w *wbuf, n, list, lw, lId, lv uint32) {
-	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // bounded by checkStreamLayout
+	words := int32(c.e.size.OutBytes / 8) //nolint:gosec // a stream's fixed memory is far under 2 GiB
 	w.b = emitBitmapIDs(w.b, int(c.realloc), n, list, lId, lw, lv, words,
 		func(b []byte) []byte { return lget(b, 0) }, c.e.bOff())
 }
@@ -1080,7 +1160,12 @@ func (c *streamComp) next() []byte {
 	w.get(pRep)
 	w.b = ld32(w.b, srNCap)
 	b()
-	w.i32(int32(e.size.ResultsPerCall)) //nolint:gosec // a small count
+	if e.size.Batch {
+		w.get(pRep)
+		w.b = ld32(w.b, e.batchOff())
+	} else {
+		w.i32(1)
+	}
 	w.call(e.coreFn(3))
 	w.tee(lR)
 	w.i32(abi.StreamNextWantNotes)
@@ -1156,16 +1241,15 @@ func (c *streamComp) next() []byte {
 	errOut(w, lArea, 4, lT)
 	w.end()
 	// Results: a find stream's list is B's entries where they are (the same
-	// layout); a groups stream's is lowered into its area.
+	// layout); a groups stream's groups, match after match, are lowered there.
 	w.get(lArea)
 	w.i32(0)
 	w.op(0x3A, 0x00, 0x04)
 	w.get(lArea)
 	if e.size.Groups > 0 {
 		c.lowerGroups(w, lR)
-	} else {
-		b()
 	}
+	b()
 	w.b = st32(w.b, 8)
 	w.get(lArea)
 	w.get(lR)
@@ -1174,82 +1258,50 @@ func (c *streamComp) next() []byte {
 	return w.endBody()
 }
 
-// lowerGroups lowers the lr results in B into the groups area
-// (groupsAreaOff) and pushes the list's address: for each result, its
-// groups as options — none where the start is abi.StreamGroupNone.
+// lowerGroups lowers the lr results in B where they are, and makes lr the
+// number of their groups: each group an option, none where its start is
+// abi.StreamGroupNone. A lowered group is longer than the module's, so the
+// last goes first.
 func (c *streamComp) lowerGroups(w *wbuf, lr uint32) {
 	const pRep = 0
-	e := c.e
-	groups := int32(e.size.Groups)                              //nolint:gosec // a small count
-	inner := e.groupsAreaOff() + 8*int32(e.size.ResultsPerCall) //nolint:gosec // bounded by checkStreamLayout
-	var lK, lSrc, lDst, lG, lV uint32
-	w.i32s(&lK, &lSrc, &lDst, &lG, &lV)
-	w.get(pRep)
-	w.i32(e.bOff())
-	w.op(0x6A)
-	w.set(lSrc)
-	w.get(pRep)
-	w.i32(inner)
-	w.op(0x6A)
-	w.set(lDst)
-	w.i32(0)
-	w.set(lK)
-	brk := w.block()
-	l := w.loop()
-	w.get(lK)
+	var lG, lSrc, lDst, lV, lE uint32
+	w.i32s(&lG, &lSrc, &lDst, &lV, &lE)
 	w.get(lr)
-	w.op(0x4F) // ge_u
-	w.brIf(brk)
-	// The result's list entry: its groups' address and count.
-	w.get(pRep)
-	w.get(lK)
-	w.i32(3)
-	w.op(0x74, 0x6A) // shl; add
-	w.tee(lV)
-	w.get(lDst)
-	w.b = st32(w.b, e.groupsAreaOff())
-	w.get(lV)
-	w.i32(groups)
-	w.b = st32(w.b, uint32(e.groupsAreaOff()+4)) //nolint:gosec // bounded by checkStreamLayout
-	w.i32(0)
+	w.i32(int32(c.e.size.Groups)) //nolint:gosec // a small count
+	w.op(0x6C)
+	w.tee(lr)
 	w.set(lG)
-	gbrk := w.block()
-	gl := w.loop()
-	w.get(lG)
-	w.i32(groups)
-	w.op(0x46)
-	w.brIf(gbrk)
-	w.get(lDst)
+	at := func(dst uint32, bytes int32) {
+		w.get(pRep)
+		w.i32(c.e.bOff())
+		w.op(0x6A)
+		w.get(lG)
+		w.i32(bytes)
+		w.op(0x6C, 0x6A)
+		w.set(dst)
+	}
+	l := w.loop() // at least one result, so at least one group
+	w.inc(lG, -1)
+	at(lSrc, 8)
+	at(lDst, streamGroupBytes)
 	w.get(lSrc)
 	w.b = ld32(w.b, 0)
-	w.tee(lV)
+	w.set(lV)
+	w.get(lSrc)
+	w.b = ld32(w.b, 4)
+	w.set(lE)
+	w.get(lDst)
+	w.get(lV)
 	w.i32(-1)
-	w.op(0x47)             // ne: the group took part
+	w.op(opNE)             // the group took part
 	w.op(0x3A, 0x00, 0x00) // i32.store8
 	w.get(lDst)
 	w.get(lV)
 	w.b = st32(w.b, 4)
 	w.get(lDst)
-	w.get(lSrc)
-	w.b = ld32(w.b, 4)
+	w.get(lE)
 	w.b = st32(w.b, 8)
-	for _, x := range [][2]uint32{{lSrc, 8}, {lDst, 12}, {lG, 1}} {
-		w.get(x[0])
-		w.i32(int32(x[1])) //nolint:gosec // small
-		w.op(0x6A)
-		w.set(x[0])
-	}
-	w.br(gl)
+	w.get(lG)
+	w.brIf(l)
 	w.end()
-	w.end()
-	w.get(lK)
-	w.i32(1)
-	w.op(0x6A)
-	w.set(lK)
-	w.br(l)
-	w.end()
-	w.end()
-	w.get(pRep)
-	w.i32(e.groupsAreaOff())
-	w.op(0x6A)
 }

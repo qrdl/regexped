@@ -48,7 +48,7 @@ func jsonFields(t reflect.Type, seen map[reflect.Type]bool, out *[]string) {
 // removed is a BREAKING change: bump ReportSchema, then update this list. A
 // field added only extends the list. docs/cli.md states the rule.
 func TestReportSchemaFields(t *testing.T) {
-	if ReportSchema != 1 {
+	if ReportSchema != 2 {
 		t.Fatalf("ReportSchema is %d: update the pinned list below with it", ReportSchema)
 	}
 	var got []string
@@ -71,7 +71,7 @@ func TestReportSchemaFields(t *testing.T) {
 		"ReportModule.bytes", "ReportModule.in_set", "ReportModule.kind", "ReportModule.max_memory",
 		"ReportModule.patterns_total", "ReportModule.prefix_dedup_pool_size", "ReportModule.static_bytes",
 		"ReportPattern.code_bytes", "ReportPattern.engine", "ReportPattern.engine_reason", "ReportPattern.expanded",
-		"ReportPattern.exports", "ReportPattern.find", "ReportPattern.find_reason", "ReportPattern.limits",
+		"ReportPattern.exports", "ReportPattern.find", "ReportPattern.groups", "ReportPattern.find_reason", "ReportPattern.limits",
 		"ReportPattern.max_input", "ReportPattern.memory", "ReportPattern.memory_ceilings", "ReportPattern.mode",
 		"ReportPattern.name", "ReportPattern.opts", "ReportPattern.regexp", "ReportPattern.scan",
 		"ReportPattern.scan_detail", "ReportPattern.switch_to", "ReportPattern.table_bytes",
@@ -82,7 +82,7 @@ func TestReportSchemaFields(t *testing.T) {
 		"ReportPattern.streams",
 		"ReportSizes.16MiB", "ReportSizes.1KiB", "ReportSizes.1MiB", "ReportSizes.64KiB",
 		"ReportStream.answer_bytes", "ReportStream.automaton", "ReportStream.byte_classes", "ReportStream.export", "ReportStream.idle_skip", "ReportStream.loop_skip",
-		"ReportStream.of", "ReportStream.input", "ReportStream.set_switch_window", "ReportStream.shape", "ReportStream.state_block_bytes", "ReportStream.states",
+		"ReportStream.of", "ReportStream.input", "ReportStream.decides", "ReportStream.read_ahead_bytes", "ReportStream.shape", "ReportStream.state_block_bytes", "ReportStream.states",
 		"ReportStream.read_past", "ReportStream.input_min", "ReportStream.max_input_buffer",
 		"ReportStream.unbounded", "ReportStream.notes_record_bytes", "ReportStream.notes_max_bytes",
 		"ScanUnionDiag.counter", "ScanUnionDiag.direct", "ScanUnionDiag.states", "ScanUnionDiag.wide",
@@ -405,6 +405,7 @@ func TestReportSearchKindsAndFixedStack(t *testing.T) {
 			{Name: "date", Regexp: `^(\d{4})-(\d{2})`, GroupsFunc: "dg"},
 			{Name: "amb", Regexp: `(\b|0*)0`, FindFunc: "af"},
 			{Name: "time", Regexp: `\b(\d\d):(\d\d)\b`, GroupsFunc: "tg"},
+			{Name: "one", Regexp: `(\d+)-(\d+)`, GroupsFunc: "og"},
 		}}
 	byName := map[string]ReportPattern{}
 	for _, p := range reportOf(t, cfg).Patterns {
@@ -417,7 +418,16 @@ func TestReportSearchKindsAndFixedStack(t *testing.T) {
 		strings.Contains(p.FindReason, "over the limits") {
 		t.Errorf("amb: search %q, reason %q", p.Find, p.FindReason)
 	}
-	p := byName["time"]
+	if p := byName["one"]; p.Engine != engineOneRead || !strings.HasPrefix(p.Groups, "one read of the text") || p.Memory != "constant" {
+		t.Errorf("one: engine %q, groups %q, memory %q", p.Engine, p.Groups, p.Memory)
+	}
+	rep := &Reporter{}
+	w, _, err := Compile(cfg.Patterns[2:3], 0, false, CompileOptions{GroupsWay: GroupsWayEngines, MaxMemory: cfg.MaxMemory, Report: rep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep.NoteCompile(cfg, w, false)
+	p := rep.Report(VerboseFull).Patterns[0]
 	if p.Engine != "Backtracking" {
 		t.Fatalf("time: engine %q, the test needs Backtracking", p.Engine)
 	}

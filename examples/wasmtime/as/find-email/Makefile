@@ -1,4 +1,4 @@
-# find-email: find email addresses and their named groups (TDFA)
+# find-email: find email addresses and their named groups
 #
 # regexped must be built first: run `make` in the repo root.
 #

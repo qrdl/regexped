@@ -236,8 +236,8 @@ func prepare(engine *wasmtime.Engine, path string, raw []byte, user, whole confi
 		e.detail, _, _ = strings.Cut(err.Error(), "\n")
 		e.detail = tempFilePrefix.ReplaceAllString(e.detail, "")
 		e.skip = "cannot stream as written"
-		if strings.Contains(e.detail, "unbounded_buffer") && strings.Contains(e.detail, "unbounded number of bytes") {
-			e.skip = "needs unbounded_buffer"
+		if strings.Contains(e.detail, "add streaming: {max_input_buffer") {
+			e.skip = "needs max_input_buffer"
 		}
 		return e
 	}
@@ -257,20 +257,11 @@ func describeSettings(s config.StreamingConfig) string {
 		return "streaming: true (not in the config)"
 	}
 	var parts []string
-	if s.UnboundedBuffer.IsSet() {
-		parts = append(parts, "unbounded_buffer: "+s.UnboundedBuffer.String())
-	}
 	if s.MaxStates > 0 {
 		parts = append(parts, fmt.Sprintf("max_states: %d", s.MaxStates))
 	}
 	if s.MaxInputBuffer.IsSet() {
 		parts = append(parts, "max_input_buffer: "+s.MaxInputBuffer.String())
-	}
-	if s.ResultsPerCall > 0 {
-		parts = append(parts, fmt.Sprintf("results_per_call: %d", s.ResultsPerCall))
-	}
-	if s.SetSwitchWindow.IsSet() {
-		parts = append(parts, "set_switch_window: "+s.SetSwitchWindow.String())
 	}
 	if len(parts) == 0 {
 		return "streaming: true"

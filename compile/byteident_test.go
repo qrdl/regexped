@@ -76,13 +76,53 @@ func loadByteIdentConfig(t *testing.T, name string) config.BuildConfig {
 	return cfg
 }
 
+// byteIdentEngines are the fixtures that pin a TDFA or Backtracking capture
+// body. A groups_func takes one only where no groups automaton can serve it
+// (whole_groups.go), so these are compiled with that way asked for.
+var byteIdentEngines = map[string]bool{
+	"bt_alt_dispatch": true, "bt_groups": true, "tdfa_groups": true,
+	"unicode_bt": true, "unicode_tdfa": true, "unicode_tdfa_char_run": true,
+}
+
+// byteIdentOptions are the options fixture name is compiled with.
+func byteIdentOptions(name string) CompileSetOptions {
+	if byteIdentEngines[name] {
+		return CompileSetOptions{GroupsWay: GroupsWayEngines}
+	}
+	return CompileSetOptions{}
+}
+
+// TestByteIdenticalGroupsWays: each fixture named for a way a groups_func over
+// a whole text fills its groups takes that way, and the byteIdentEngines ones
+// take none of the automata.
+func TestByteIdenticalGroupsWays(t *testing.T) {
+	want := map[string]GroupsWay{
+		"groups_one_read": GroupsWayOneRead, "groups_pass": GroupsWayJump, "groups_words": GroupsWayOneRead,
+		"unicode_groups_one_read": GroupsWayOneRead, "unicode_groups_pass": GroupsWayJump,
+	}
+	for name := range byteIdentEngines {
+		want[name] = GroupsWayAuto
+	}
+	for name, way := range want {
+		rep := &Reporter{}
+		if _, _, _, err := compileFileDiagReport(loadByteIdentConfig(t, name), "", byteIdentOptions(name), rep); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range rep.Patterns {
+			if p.GroupsWay != way {
+				t.Errorf("%s: %q fills its groups by way %d (%s), want %d", name, p.Pattern, p.GroupsWay, p.Groups, way)
+			}
+		}
+	}
+}
+
 func TestByteIdentical(t *testing.T) {
 	for _, name := range byteIdentFixtures(t) {
 		t.Run(name, func(t *testing.T) {
 			cfg := loadByteIdentConfig(t, name)
 			// Standalone (cfg.Output empty) so the module is self-contained
 			// and the comparison needs no merge step.
-			got, _, err := CompileFile(cfg, "")
+			got, _, _, err := CompileFileOpts(cfg, "", byteIdentOptions(name))
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}

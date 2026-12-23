@@ -1142,7 +1142,7 @@ func TestFindFromShapesReachDistinctBodies(t *testing.T) {
 	// Empirical, and a floor rather than a target: a DROP means the corpus
 	// shrank. It is NOT evidence that every emitter is covered — see the doc
 	// comment, and TestEveryEmitterIsReachedBySweeps for that claim.
-	const minBodies = 12
+	const minBodies = 20
 	if len(byFingerprint) < minBodies {
 		t.Errorf("find-from shapes reach only %d distinct find bodies, want >= %d — "+
 			"the corpus has shrunk; `make from-coverage` (TestEveryEmitterIsReachedBySweeps) "+
@@ -1943,7 +1943,7 @@ func TestUnicodeCharacterRunSkip(t *testing.T) {
 			if eng, err := compile.SelectEngine(pat, compile.CompileOptions{Unicode: true}); err != nil || eng != compile.EngineTDFA {
 				t.Fatalf("%q: engine %v (%v), want TDFA", pat, eng, err)
 			}
-			w, _, err := compile.Compile([]config.PatternEntry{{Regexp: pat, GroupsFunc: "groups"}}, pathsTableBase, true, compile.CompileOptions{Unicode: true})
+			w, _, err := compile.Compile([]config.PatternEntry{{Regexp: pat, GroupsFunc: "groups"}}, pathsTableBase, true, compile.CompileOptions{Unicode: true, GroupsWay: compile.GroupsWayEngines})
 			if err != nil {
 				t.Fatalf("compile %q: %v", pat, err)
 			}
@@ -2437,66 +2437,89 @@ func fmtSlots(v []int) string {
 	return strings.Join(parts, ",")
 }
 
-func compileGroupsShape(pat string, eng compile.EngineType) ([]byte, error) {
+func compileGroupsShape(pat string, eng compile.EngineType, way compile.GroupsWay) ([]byte, error) {
 	if eng != 0 {
 		return compileGroupsForced(pat, eng)
 	}
-	return compileGroups(pat)
+	o := runOpts()
+	o.GroupsWay = way
+	w, _, err := compile.Compile([]config.PatternEntry{{Regexp: pat, GroupsFunc: "groups"}}, pathsTableBase, true, o)
+	return w, err
+}
+
+// groupsWays are the ways a groups export fills its groups
+// (compile.CompileOptions.GroupsWay), by name.
+var groupsWays = []struct {
+	name string
+	way  compile.GroupsWay
+}{{"auto", compile.GroupsWayAuto}, {"engines", compile.GroupsWayEngines}, {"one-read", compile.GroupsWayOneRead}, {"jump", compile.GroupsWayJump}}
+
+// eachGroupsShape runs f over every groupsFromShapes entry by every way; an
+// entry that forces an engine has one.
+func eachGroupsShape(t *testing.T, f func(t *testing.T, name, pat, input string, w []byte)) {
+	for _, c := range groupsFromShapes {
+		for _, g := range groupsWays {
+			if c.engine != 0 && g.way != compile.GroupsWayEngines {
+				continue
+			}
+			t.Run(c.name+"/"+g.name, func(t *testing.T) {
+				w, err := compileGroupsShape(c.pat, c.engine, g.way)
+				if err != nil {
+					t.Fatalf("compile %q: %v", c.pat, err)
+				}
+				f(t, c.name, c.pat, c.input, w)
+			})
+		}
+	}
 }
 
 // TestGroupsFromStartsAtOrAfterFrom drives groups at every start position.
 func TestGroupsFromStartsAtOrAfterFrom(t *testing.T) {
-	for _, c := range groupsFromShapes {
-		t.Run(c.name, func(t *testing.T) {
-			re, err := regexp.Compile(c.pat)
-			if err != nil {
-				t.Skipf("Go rejects %q: %v", c.pat, err)
-			}
-			slots := 2 * (re.NumSubexp() + 1)
-			w, err := compileGroupsShape(c.pat, c.engine)
-			if err != nil {
-				t.Skipf("compile %q: %v", c.pat, err)
-			}
-			call, done, ok := groupsCaller(t, w, c.input, slots)
-			if !ok {
-				t.Skip("module would not instantiate")
-			}
-			defer done()
-			ends := groupsEndsAt(t, c.pat, c.input)
+	eachGroupsShape(t, func(t *testing.T, _, pat, input string, w []byte) {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			t.Skipf("Go rejects %q: %v", pat, err)
+		}
+		slots := 2 * (re.NumSubexp() + 1)
+		call, done, ok := groupsCaller(t, w, input, slots)
+		if !ok {
+			t.Skip("module would not instantiate")
+		}
+		defer done()
+		ends := groupsEndsAt(t, pat, input)
 
-			for from := 0; from <= len(c.input); from++ {
-				got, state := call(from)
-				switch state {
-				case findHang:
-					t.Fatalf("from=%d: watchdog fired", from)
-				case findOverflow:
-					t.Skipf("from=%d: BT stack overflow", from)
-				}
-				want, wantOK := groupsFirstFrom(ends, from)
-
-				if state == findNone {
-					if wantOK {
-						t.Errorf("from=%d: got no-match, want %s", from, fmtSlots(want))
-					}
-					continue
-				}
-				if got[0] < from {
-					t.Errorf("from=%d: returned start %d precedes from — "+
-						"the find-from offset is not reaching this capture body",
-						from, got[0])
-					continue
-				}
-				if !wantOK {
-					t.Errorf("from=%d: got %s, want no-match", from, fmtSlots(got))
-					continue
-				}
-				if fmtSlots(got) != fmtSlots(want) {
-					t.Errorf("from=%d: slots differ\n  got  %s\n  want %s",
-						from, fmtSlots(got), fmtSlots(want))
-				}
+		for from := 0; from <= len(input); from++ {
+			got, state := call(from)
+			switch state {
+			case findHang:
+				t.Fatalf("from=%d: watchdog fired", from)
+			case findOverflow:
+				t.Skipf("from=%d: BT stack overflow", from)
 			}
-		})
-	}
+			want, wantOK := groupsFirstFrom(ends, from)
+
+			if state == findNone {
+				if wantOK {
+					t.Errorf("from=%d: got no-match, want %s", from, fmtSlots(want))
+				}
+				continue
+			}
+			if got[0] < from {
+				t.Errorf("from=%d: returned start %d precedes from — "+
+					"the find-from offset is not reaching this capture body",
+					from, got[0])
+				continue
+			}
+			if !wantOK {
+				t.Errorf("from=%d: got %s, want no-match", from, fmtSlots(got))
+				continue
+			}
+			if fmtSlots(got) != fmtSlots(want) {
+				t.Errorf("from=%d: slots differ\n  got  %s\n  want %s",
+					from, fmtSlots(got), fmtSlots(want))
+			}
+		}
+	})
 }
 
 // TestGroupsFromShapesReachDistinctBodies is the corpus-collapse detector, with
@@ -2504,17 +2527,13 @@ func TestGroupsFromStartsAtOrAfterFrom(t *testing.T) {
 // that every capture emitter is covered.
 func TestGroupsFromShapesReachDistinctBodies(t *testing.T) {
 	byFP := map[string][]string{}
-	for _, c := range groupsFromShapes {
-		w, err := compileGroupsShape(c.pat, c.engine)
-		if err != nil {
-			t.Skipf("compile %q: %v", c.pat, err)
-		}
+	eachGroupsShape(t, func(t *testing.T, name, _, _ string, w []byte) {
 		fp, err := localsFingerprint(w)
 		if err != nil {
-			t.Fatalf("%s: %v", c.name, err)
+			t.Fatalf("%s: %v", name, err)
 		}
-		byFP[fp] = append(byFP[fp], c.name)
-	}
+		byFP[fp] = append(byFP[fp], name)
+	})
 	keys := make([]string, 0, len(byFP))
 	for k := range byFP {
 		keys = append(keys, k)
@@ -2527,7 +2546,7 @@ func TestGroupsFromShapesReachDistinctBodies(t *testing.T) {
 		}
 		t.Logf("%-50s %s", short, strings.Join(byFP[k], ", "))
 	}
-	const minBodies = 6
+	const minBodies = 20
 	if len(byFP) < minBodies {
 		t.Errorf("groups shapes reach only %d distinct bodies, want >= %d — the corpus has shrunk",
 			len(byFP), minBodies)
@@ -2618,65 +2637,59 @@ func groupsCallerModule(t *testing.T, mod *wasmtime.Module, input string, slots 
 // `empty_capable` and `trivial_whole` are the shapes that matter here; the rest
 // are along for the ride and confirm the loop does not disturb them.
 func TestGroupsFromIterationMatchesGo(t *testing.T) {
-	for _, c := range groupsFromShapes {
-		t.Run(c.name, func(t *testing.T) {
-			re, err := regexp.Compile(c.pat)
-			if err != nil {
-				t.Skipf("Go rejects %q: %v", c.pat, err)
-			}
-			slots := 2 * (re.NumSubexp() + 1)
-			w, err := compileGroupsShape(c.pat, c.engine)
-			if err != nil {
-				t.Skipf("compile %q: %v", c.pat, err)
-			}
-			call, done, ok := groupsCaller(t, w, c.input, slots)
-			if !ok {
-				t.Skip("module would not instantiate")
-			}
-			defer done()
+	eachGroupsShape(t, func(t *testing.T, _, pat, input string, w []byte) {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			t.Skipf("Go rejects %q: %v", pat, err)
+		}
+		slots := 2 * (re.NumSubexp() + 1)
+		call, done, ok := groupsCaller(t, w, input, slots)
+		if !ok {
+			t.Skip("module would not instantiate")
+		}
+		defer done()
 
-			var got [][]int
-			budget := 4*len(c.input) + 16
-			off, prevEnd := 0, -1
-			for steps := 0; off <= len(c.input); steps++ {
-				if steps > budget {
-					t.Fatalf("iteration did not terminate within %d steps (off=%d)", budget, off)
-				}
-				m, state := call(off)
-				if state == findHang {
-					t.Fatalf("off=%d: watchdog fired", off)
-				}
-				if state == findOverflow {
-					t.Skipf("off=%d: BT stack overflow", off)
-				}
-				if state == findNone {
-					break
-				}
-				if m[0] != m[1] || m[0] != prevEnd {
-					got = append(got, m)
-					prevEnd = m[1]
-				}
-				adv := m[1] - off
-				if adv <= 0 {
-					adv = 1
-				}
-				off += adv
+		var got [][]int
+		budget := 4*len(input) + 16
+		off, prevEnd := 0, -1
+		for steps := 0; off <= len(input); steps++ {
+			if steps > budget {
+				t.Fatalf("iteration did not terminate within %d steps (off=%d)", budget, off)
 			}
+			m, state := call(off)
+			if state == findHang {
+				t.Fatalf("off=%d: watchdog fired", off)
+			}
+			if state == findOverflow {
+				t.Skipf("off=%d: BT stack overflow", off)
+			}
+			if state == findNone {
+				break
+			}
+			if m[0] != m[1] || m[0] != prevEnd {
+				got = append(got, m)
+				prevEnd = m[1]
+			}
+			adv := m[1] - off
+			if adv <= 0 {
+				adv = 1
+			}
+			off += adv
+		}
 
-			want := append([][]int(nil), re.FindAllStringSubmatchIndex(c.input, -1)...)
-			gs, ws := make([]string, len(got)), make([]string, len(want))
-			for i, v := range got {
-				gs[i] = fmtSlots(v)
-			}
-			for i, v := range want {
-				ws[i] = fmtSlots(v)
-			}
-			if strings.Join(gs, " | ") != strings.Join(ws, " | ") {
-				t.Errorf("groups iteration over %q:\n  got  %s\n  want %s",
-					c.input, strings.Join(gs, " | "), strings.Join(ws, " | "))
-			}
-		})
-	}
+		want := append([][]int(nil), re.FindAllStringSubmatchIndex(input, -1)...)
+		gs, ws := make([]string, len(got)), make([]string, len(want))
+		for i, v := range got {
+			gs[i] = fmtSlots(v)
+		}
+		for i, v := range want {
+			ws[i] = fmtSlots(v)
+		}
+		if strings.Join(gs, " | ") != strings.Join(ws, " | ") {
+			t.Errorf("groups iteration over %q:\n  got  %s\n  want %s",
+				input, strings.Join(gs, " | "), strings.Join(ws, " | "))
+		}
+	})
 }
 
 // The batch groups export writes several matches per call into a
@@ -2696,53 +2709,55 @@ func TestBatchGroupsMatchesGo(t *testing.T) {
 		{`(\w+)=(\w+)`, "a=b&cc=dd&=x&y="},
 		{`(x)(?:[a-z]*y)?`, "xaxy xx xay"},
 	} {
-		t.Run(c.pat+"/"+c.input, func(t *testing.T) {
-			re := regexp.MustCompile(c.pat)
-			nGroups := re.NumSubexp() + 1
-			w, _, err := compile.Compile([]config.PatternEntry{{
-				Regexp: c.pat, GroupsFunc: "groups", Hints: []string{"batch-find"},
-			}}, pathsTableBase, true)
-			if err != nil {
-				// Fixed, valid fixtures: a compile failure is the regression,
-				// not a reason to stop testing.
-				t.Fatalf("compile: %v", err)
-			}
-			store, inst, mem, release, err := instantiate(w)
-			defer release()
-			if err != nil {
-				t.Fatalf("instantiate: %v", err)
-			}
-			fn := inst.GetFunc(store, "groups_batch")
-			if fn == nil {
-				// The config above asks for the batch export by name
-				// (Hints: batch-find), so its absence IS the regression this
-				// test exists to catch.
-				t.Fatal("no groups_batch export: the config requested it via " +
-					"hints: [batch-find]")
-			}
-			copy(mem.UnsafeData(store)[pathsInputBase:], c.input)
-			res, callErr := fn.Call(store, pathsInputBase, int32(len(c.input)), outBase, outCap, int32(0))
-			if callErr != nil {
-				t.Fatalf("call: %v", callErr)
-			}
-			n := int(res.(int32))
-			buf := mem.UnsafeData(store)
-			rec := 8 + nGroups*8 // (start,end) then numGroups (start,end) slot pairs
-			var got [][]int
-			for i := 0; i < n; i++ {
-				base := int(outBase) + i*rec + 8
-				m := make([]int, nGroups*2)
-				for j := range m {
-					m[j] = int(int32(binary.LittleEndian.Uint32(buf[base+j*4:])))
+		for _, g := range groupsWays {
+			t.Run(c.pat+"/"+c.input+"/"+g.name, func(t *testing.T) {
+				re := regexp.MustCompile(c.pat)
+				nGroups := re.NumSubexp() + 1
+				w, _, err := compile.Compile([]config.PatternEntry{{
+					Regexp: c.pat, GroupsFunc: "groups", Hints: []string{"batch-find"},
+				}}, pathsTableBase, true, compile.CompileOptions{GroupsWay: g.way})
+				if err != nil {
+					// Fixed, valid fixtures: a compile failure is the regression,
+					// not a reason to stop testing.
+					t.Fatalf("compile: %v", err)
 				}
-				got = append(got, m)
-			}
-			want := goGroupsAll(re, c.input)
-			if fmtGroups(got) != fmtGroups(want) {
-				t.Errorf("batch groups over %q (n=%d):\n  got  %s\n  want %s",
-					c.input, n, fmtGroups(got), fmtGroups(want))
-			}
-		})
+				store, inst, mem, release, err := instantiate(w)
+				defer release()
+				if err != nil {
+					t.Fatalf("instantiate: %v", err)
+				}
+				fn := inst.GetFunc(store, "groups_batch")
+				if fn == nil {
+					// The config above asks for the batch export by name
+					// (Hints: batch-find), so its absence IS the regression this
+					// test exists to catch.
+					t.Fatal("no groups_batch export: the config requested it via " +
+						"hints: [batch-find]")
+				}
+				copy(mem.UnsafeData(store)[pathsInputBase:], c.input)
+				res, callErr := fn.Call(store, pathsInputBase, int32(len(c.input)), outBase, outCap, int32(0))
+				if callErr != nil {
+					t.Fatalf("call: %v", callErr)
+				}
+				n := int(res.(int32))
+				buf := mem.UnsafeData(store)
+				rec := 8 + nGroups*8 // (start,end) then numGroups (start,end) slot pairs
+				var got [][]int
+				for i := 0; i < n; i++ {
+					base := int(outBase) + i*rec + 8
+					m := make([]int, nGroups*2)
+					for j := range m {
+						m[j] = int(int32(binary.LittleEndian.Uint32(buf[base+j*4:])))
+					}
+					got = append(got, m)
+				}
+				want := goGroupsAll(re, c.input)
+				if fmtGroups(got) != fmtGroups(want) {
+					t.Errorf("batch groups over %q (n=%d):\n  got  %s\n  want %s",
+						c.input, n, fmtGroups(got), fmtGroups(want))
+				}
+			})
+		}
 	}
 }
 
@@ -2878,7 +2893,7 @@ func TestBatchGroupsAbsoluteSlotsSurviveAGroupsCall(t *testing.T) {
 				GroupsFunc: "groups",
 				Hints:      []string{"batch-find"},
 			}
-			w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true)
+			w, _, err := compile.Compile([]config.PatternEntry{entry}, pathsTableBase, true, compile.CompileOptions{GroupsWay: compile.GroupsWayEngines})
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -4635,7 +4650,7 @@ func TestUnicodeModeSelectedGroupsMatchGo(t *testing.T) {
 			t.Fatalf("%s: SelectEngine: %v", c.pat, err)
 		}
 		w, _, err := compile.Compile([]config.PatternEntry{{Regexp: c.pat, GroupsFunc: "groups"}},
-			pathsTableBase, true, compile.CompileOptions{Unicode: true})
+			pathsTableBase, true, compile.CompileOptions{Unicode: true, GroupsWay: compile.GroupsWayEngines})
 		if err != nil {
 			t.Fatalf("%s: compile: %v", c.pat, err)
 		}
@@ -4697,7 +4712,8 @@ func (m *streamFuelModule) alloc(n int) (int32, error) {
 		}
 	}
 	m.cur = int32(end) //nolint:gosec // a test region
-	return at, nil
+	// What the module may use for the length of a call begins past it.
+	return at, setScratchBase(m.st, m.inst, m.cur)
 }
 
 // A streaming find's notes grow to what a re-read needs in ONE request: they
@@ -4778,7 +4794,7 @@ func TestStreamFindNotesGrowthLinear(t *testing.T) {
 		{`a\w*z|a`, "a", func(n int) int { return n }},
 		{`//[^\n]+|/\*(?s:.*?)\*/`, "/", func(int) int { return 1 }},
 	} {
-		re := config.PatternEntry{Regexp: c.pat, FindFunc: "sfind", Streaming: config.StreamingConfig{On: true, UnboundedBuffer: unb}}
+		re := config.PatternEntry{Regexp: c.pat, FindFunc: "sfind", Streaming: config.StreamingConfig{On: true, MaxInputBuffer: unb}}
 		w, top, sizes, err := compile.CompileWithSearchSizes([]config.PatternEntry{re}, pathsTableBase, true, 0, compile.CompileOptions{ForceByteMode: true})
 		if err != nil {
 			t.Fatal(err)

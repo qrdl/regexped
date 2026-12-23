@@ -219,6 +219,9 @@ type SetConfig struct {
 	// mode; the rules that combine this key with its members' are in the
 	// compiler, because a member's own choice can come from its pattern text.
 	Unicode *bool `yaml:"unicode"`
+	// Batch lets the caller of the set's streaming find take several results
+	// per call into the module: the stubs' open functions take the number.
+	Batch bool `yaml:"batch"`
 	// Streaming turns every capability of the set into a STREAM that reads
 	// the input in chunks (streaming.go). Off when absent.
 	Streaming StreamingConfig `yaml:"streaming"`
@@ -1017,6 +1020,11 @@ type PatternEntry struct {
 	// entry carrying it has a find to scan with.
 	AnchorLiteral string `yaml:"anchor_literal"`
 
+	// Batch lets the caller of a streaming find_func or groups_func take
+	// several results per call into the module: the stubs' open functions
+	// take the number.
+	Batch bool `yaml:"batch"`
+
 	// Streaming turns the entry's match_func and find_func into STREAMS that
 	// read the input in chunks (streaming.go). Off when absent.
 	Streaming StreamingConfig `yaml:"streaming"`
@@ -1481,6 +1489,11 @@ func ParseMemorySize(s string) (MemorySize, error) {
 		bytes = whole.Uint64()
 	}
 	return MemorySize{set: true, bytes: bytes, text: strings.TrimSpace(s)}, nil
+}
+
+// MemorySizeOf is the size of n bytes.
+func MemorySizeOf(n uint64) MemorySize {
+	return MemorySize{set: true, bytes: n, text: strconv.FormatUint(n, 10)}
 }
 
 // UnmarshalYAML implements yaml.NodeUnmarshaler. It takes the NODE, not a

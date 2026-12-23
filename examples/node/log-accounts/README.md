@@ -45,12 +45,14 @@ The Makefile installs nothing. Install these first:
 - **The keep count and `rebase`.** At `STEP_NEED_INPUT` only the last
   `st.keep` bytes pushed can still be part of a line not reported yet; the
   generator drops the rest and calls `rebase(st.keep)`.
-- **A limit on the kept bytes.** A line that never ends keeps every byte —
-  kept by the generator, not by the stream. Past 1 MiB the program stops:
+- **A limit on the longest line.** Until a line ends, a match may still start
+  at its first byte, so the stream keeps the line, and so does the generator.
+  `max_input_buffer` is also the limit on that: a longer line ends the stream
+  with an error from `step`:
 
   ```
   $ head -c 2000000 /dev/zero | tr '\0' x > long.log && node main.mjs long.log
-  log-accounts: a line longer than 1048576 bytes
+  log-accounts: regexped: the stream would keep more bytes than its max_input_buffer allows; the stream is dead
   ```
 - **`PUSH_COMPLETE`** ends the reading early: nothing more can be reported.
 - **`close()` is mandatory** (in a `finally` here): it frees the stream's

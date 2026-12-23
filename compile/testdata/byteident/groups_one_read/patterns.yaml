@@ -1,0 +1,10 @@
+# groups_func by ONE READ of the text (whole_groups.go): no find before it, the
+# captures kept in registers as the text is read. A greedy pattern, a
+# non-greedy one and one with a word boundary, which the TDFA refuses.
+patterns:
+  - regexp: '([a-z]+)\s+([0-9]+)'
+    groups_func: one_read_greedy
+  - regexp: '(a.*?b)(c+)'
+    groups_func: one_read_lazy
+  - regexp: '\b([a-z]+)(\d)\b'
+    groups_func: one_read_word

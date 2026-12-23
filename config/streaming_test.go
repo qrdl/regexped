@@ -35,32 +35,20 @@ func TestStreamingAcceptedForms(t *testing.T) {
 	}
 
 	cfg, err := loadCfgSrc(t, head+`    streaming:
-      unbounded_buffer: 64KB
       max_states: 8192
       max_input_buffer: 4
-      results_per_call: 64
-sets:
-  - name: s
-    find: sf
-    patterns: all
-    streaming:
-      set_switch_window: 2KiB
 `)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st := cfg.Patterns[0].Streaming
-	if !st.On || st.UnboundedBuffer.Bytes() != 64000 || st.MaxInputBuffer.Bytes() != 4 ||
-		st.MaxStatesFor(false) != 8192 || st.MaxStatesFor(true) != 8192 || st.ResultsPerCallOrDefault() != 64 {
+	if !st.On || st.MaxInputBuffer.Bytes() != 4 ||
+		st.MaxStatesFor(false) != 8192 || st.MaxStatesFor(true) != 8192 {
 		t.Errorf("settings read back wrong: %+v", st)
-	}
-	if got := cfg.Sets[0].Streaming.SetSwitchWindowBytes(); got != 2048 {
-		t.Errorf("set_switch_window = %d, want 2048", got)
 	}
 
 	var zero StreamingConfig
-	if zero.MaxStatesFor(false) != DefaultStreamMaxStates || zero.MaxStatesFor(true) != DefaultStreamMaxStatesUnicode ||
-		zero.ResultsPerCallOrDefault() != DefaultResultsPerCall || zero.SetSwitchWindowBytes() != DefaultSetSwitchWindow {
+	if zero.MaxStatesFor(false) != DefaultStreamMaxStates || zero.MaxStatesFor(true) != DefaultStreamMaxStatesUnicode {
 		t.Errorf("defaults wrong")
 	}
 }
@@ -113,6 +101,21 @@ func TestStreamingStreamedExports(t *testing.T) {
 	if !cfgP.AnyStreaming() || !cfgS.AnyStreaming() || (BuildConfig{Patterns: []PatternEntry{{Regexp: "a"}}}).AnyStreaming() {
 		t.Error("AnyStreaming wrong")
 	}
+	// Only a streaming entry with batch: true is opened with a batch size.
+	for _, c := range []struct {
+		cfg  BuildConfig
+		want bool
+	}{
+		{cfgP, false},
+		{BuildConfig{Patterns: []PatternEntry{{Regexp: "a", FindFunc: "f", Batch: true, Streaming: on}}}, true},
+		{BuildConfig{Patterns: []PatternEntry{{Regexp: "a", FindFunc: "f", Batch: true}}}, false},
+		{BuildConfig{Sets: []SetConfig{{Name: "s", Find: "f", Batch: true, Streaming: on}}}, true},
+		{BuildConfig{Sets: []SetConfig{{Name: "s", Find: "f", Batch: true}}}, false},
+	} {
+		if got := c.cfg.AnyBatchStream(); got != c.want {
+			t.Errorf("AnyBatchStream(%+v) = %v, want %v", c.cfg, got, c.want)
+		}
+	}
 	// Only a streaming overlapping find answers pending-starts-cap.
 	ov := SetConfig{Name: "o", Find: "f", Overlapping: true, Streaming: on}
 	for _, c := range []struct {
@@ -147,44 +150,32 @@ func TestStreamingLoadErrors(t *testing.T) {
 		{"not a bool or map", pat("    find_func: f\n", " yes"), "want true, false, or a map"},
 		{"a list", pat("    find_func: f\n", " [1]"), "want true, false, or a map"},
 		{"unknown setting", pat("    find_func: f\n", "\n      max_pending: 4"), `unknown setting "max_pending"`},
-		{"unbounded_buffer true", pat("    find_func: f\n", "\n      unbounded_buffer: true"), "takes a size"},
-		{"unbounded_buffer 0", pat("    find_func: f\n", "\n      unbounded_buffer: 0"), "at least 1 byte"},
-		{"unbounded_buffer not a size", pat("    find_func: f\n", "\n      unbounded_buffer: lots"), "is not a size"},
+		{"retired unbounded_buffer", pat("    find_func: f\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer is no longer a setting: write max_input_buffer"},
+		{"retired results_per_call", pat("    find_func: f\n", "\n      results_per_call: 2"), "results_per_call is no longer a setting: write batch: true"},
+		{"retired set_switch_window", set("    find: sf\n", "\n      set_switch_window: 1KB"), "set_switch_window is no longer a setting: remove it"},
 		{"max_states 0", pat("    find_func: f\n", "\n      max_states: 0"), "want a whole number from 1"},
 		{"max_states over 65,536", pat("    match_func: m\n", "\n      max_states: 65537"), "max_states must be at most 65536"},
+		{"max_input_buffer true", pat("    find_func: f\n", "\n      max_input_buffer: true"), "takes a size"},
 		{"max_input_buffer 3", pat("    find_func: f\n", "\n      max_input_buffer: 3"), "at least 4 bytes"},
 		{"max_input_buffer 4GiB", pat("    find_func: f\n", "\n      max_input_buffer: 4GiB"), "at most 4294967295 bytes"},
 		{"max_input_buffer not a size", pat("    find_func: f\n", "\n      max_input_buffer: x"), "is not a size"},
-		{"results_per_call 0", pat("    find_func: f\n", "\n      results_per_call: 0"), "want a whole number from 1"},
-		// 268,435,456 results of 8 bytes are 2 GiB: in a component the
-		// results area's offset wrapped to 0, and next wrote over the resource.
-		{"results_per_call over 2 GiB", pat("    find_func: f\n", "\n      results_per_call: 268435456"), "results_per_call must be at most 268435455"},
-		{"set_switch_window 0", pat("    find_func: f\n", "\n      set_switch_window: 0"), "at least 1 byte"},
-		{"set_switch_window not a size", pat("    find_func: f\n", "\n      set_switch_window: y"), "is not a size"},
 
 		{"nothing to stream", pat("    name: n\n", " true"), "nothing to stream"},
-		{"groups_func unbounded_buffer is fine, match_func's is not", pat("    groups_func: g\n  - regexp: b\n    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func or groups_func"},
-		{"groups_func prefer-match", pat("    groups_func: g\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
-		{"anchor_literal on a streaming groups_func", pat("    groups_func: g\n    anchor_literal: a\n", " true"), "anchor_literal cannot act"},
-		{"match_func unbounded_buffer", pat("    match_func: m\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find_func"},
+		{"groups_func max_input_buffer is fine, match_func's is not", pat("    groups_func: g\n  - regexp: b\n    match_func: m\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find_func or groups_func"},
 		{"match_func max_input_buffer", pat("    match_func: m\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find_func"},
-		{"match_func results_per_call", pat("    match_func: m\n", "\n      results_per_call: 2"), "results_per_call acts only on a streaming find_func"},
-		{"pattern set_switch_window", pat("    find_func: f\n", "\n      set_switch_window: 1KB"), "set_switch_window acts only on a set's find"},
-		{"pattern prefer-match", pat("    find_func: f\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
+		{"pattern prefer-match", pat("    match_func: m\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
 		{"pattern prefer-no-match", pat("    match_func: m\n    hints: [prefer-no-match]\n", " true"), `"prefer-no-match" cannot act`},
-		{"pattern batch-find", pat("    find_func: f\n    hints: [batch-find]\n", " true"), `"batch-find" cannot act`},
-		{"anchor_literal on a streaming find", pat("    find_func: f\n    anchor_literal: a\n", " true"), "anchor_literal cannot act"},
+		{"pattern batch-find", pat("    find_func: f\n    hints: [batch-find]\n", " true"), `write batch: true`},
 		{"anchor_literal, streaming set only", "patterns:\n  - regexp: 'xa+'\n    name: a\n    match_func: m\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 			"anchor_literal cannot act"},
 
-		{"set overlapping set_switch_window", set("    find: sf\n    overlapping: true\n", "\n      set_switch_window: 1KB"), "set_switch_window cannot act on an overlapping find"},
+		{"batch with nothing to batch", pat("    match_func: m\n    batch: true\n", " true"), "batch: true has nothing to batch"},
+		{"batch without streaming", pat("    find_func: f\n    batch: true\n", " false"), "batch: true acts only on a streaming entry"},
+		{"set batch with nothing to batch", set("    scan_any: sa\n    batch: true\n", " true"), "batch: true has nothing to batch"},
+		{"set batch without streaming", set("    find: sf\n    batch: true\n", " false"), "batch: true acts only on a streaming entry"},
 		{"set prefer-match", set("    find: sf\n    hints: [prefer-match]\n", " true"), `"prefer-match" cannot act`},
-		{"set batch-find", set("    find: sf\n    hints: [batch-find]\n", " true"), `"batch-find" cannot act`},
-		{"set no find unbounded_buffer", set("    scan_any: sa\n", "\n      unbounded_buffer: 1KB"), "unbounded_buffer acts only on a streaming find"},
+		{"set batch-find", set("    find: sf\n    hints: [batch-find]\n", " true"), `write batch: true`},
 		{"set no find max_input_buffer", set("    scan_any: sa\n", "\n      max_input_buffer: 1KB"), "max_input_buffer acts only on a streaming find"},
-		{"set no find results_per_call", set("    match_all: ma\n", "\n      results_per_call: 3"), "results_per_call acts only on a streaming find"},
-		{"set no find set_switch_window", set("    scan_all: sa\n", "\n      set_switch_window: 1KB"), "set_switch_window acts only on a streaming find"},
-		{"set results_per_call over 2 GiB", set("    find: sf\n", "\n      results_per_call: 178956971"), "results_per_call must be at most 178956970"},
 	}
 	for _, c := range cases {
 		_, err := loadCfgSrc(t, c.src)
@@ -203,25 +194,27 @@ func TestStreamingLoadErrors(t *testing.T) {
 func TestStreamingSettingsThatCanAct(t *testing.T) {
 	for _, src := range []string{
 		// A groups_func stream takes the find stream's settings.
-		"patterns:\n  - regexp: 'x(a)+'\n    groups_func: g\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
+		"patterns:\n  - regexp: 'x(a)+'\n    groups_func: g\n    streaming:\n      max_input_buffer: 4KB\n      max_states: 100\n",
 		// anchor_literal acts in a set that does not stream.
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\n    streaming: true\nsets:\n  - name: s\n    find: sf\n    patterns: all\n",
 		// A pattern that does not stream keeps its anchor_literal beside a streaming set.
 		"patterns:\n  - regexp: 'xa+'\n    name: a\n    find_func: f\n    anchor_literal: x\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming: true\n",
 		// Every find setting on a set's find; a set's own regexps are no pattern's.
-		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    scan_any: sa\n    regexps: ['b+']\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      set_switch_window: 1KB\n      max_states: 100\n",
-		// An overlapping find streams, its unbounded_buffer the cap on its
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    scan_any: sa\n    regexps: ['b+']\n    streaming:\n      max_input_buffer: 4KB\n      max_states: 100\n",
+		// An overlapping find streams, its max_input_buffer the cap on its
 		// pending match starts.
-		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    overlapping: true\n    patterns: all\n    streaming:\n      unbounded_buffer: 1KB\n      max_input_buffer: 4KB\n      results_per_call: 8\n      max_states: 100\n",
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    overlapping: true\n    patterns: all\n    streaming:\n      max_input_buffer: 4KB\n      max_states: 100\n",
 		// A match_func stream with max_states, the one setting it takes.
 		"patterns:\n  - regexp: 'a+'\n    match_func: m\n    streaming:\n      max_states: 100\n",
 		// max_states and max_input_buffer at their most.
 		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_input_buffer: 4294967295\n",
 		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      max_states: 65536\n",
-		// results_per_call at its most: the results area alone at 2 GiB - 1
-		// or under (compile then refuses it with its state block).
-		"patterns:\n  - regexp: 'a+'\n    find_func: f\n    streaming:\n      results_per_call: 268435455\n",
-		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    patterns: all\n    streaming:\n      results_per_call: 178956970\n",
+		// A streaming find_func takes the whole-input find's hints and its
+		// anchor literal, and batch: true.
+		"patterns:\n  - regexp: 'xa+'\n    find_func: f\n    hints: [prefer-match]\n    anchor_literal: x\n    batch: true\n    streaming: true\n",
+		"patterns:\n  - regexp: '(x)a+'\n    groups_func: g\n    hints: [prefer-no-match]\n    anchor_literal: x\n    streaming: true\n",
+		"patterns:\n  - regexp: 'x(a)+'\n    groups_func: g\n    batch: true\n    streaming: true\n",
+		"patterns:\n  - regexp: 'a+'\nsets:\n  - name: s\n    find: sf\n    batch: true\n    patterns: all\n    streaming: true\n",
 	} {
 		if _, err := loadCfgSrc(t, src); err != nil {
 			t.Errorf("%v\n%s", err, src)

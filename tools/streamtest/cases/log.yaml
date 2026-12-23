@@ -1,6 +1,7 @@
 # docs/streaming_perf.md, "Log file": single patterns and a set over a service
-# log (streamtest -gen log / log-quiet). No entry says `streaming:`; streamtest
-# measures each with `streaming: true`.
+# log (streamtest -gen log / log-quiet). An entry that does not say
+# `streaming:` is measured with `streaming: true`; a find whose match can have
+# any length needs a limit to stream at all.
 wasm_file: log.wasm
 
 patterns:
@@ -8,6 +9,7 @@ patterns:
   - name: error_line
     regexp: '(?m)^[^\n]* ERROR [^\n]*'
     find_func: error_lines
+    streaming: {max_input_buffer: 64KiB}
   # Every line's timestamp: a match about every 100 bytes.
   - name: timestamp
     regexp: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
@@ -19,6 +21,7 @@ patterns:
   - name: slow
     regexp: 'took [0-9]{4,}ms'
     find_func: slow_requests
+    streaming: {max_input_buffer: 64KiB}
 
 sets:
   - name: events

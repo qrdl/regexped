@@ -88,6 +88,10 @@ type compileJob struct {
 	// YAML is jobStream's config, as written: a streaming setting is a
 	// config.MemorySize, which JSON cannot carry.
 	YAML string
+	// Window, over 0, is how far one automaton of jobStream's or
+	// jobStreamComponent's set find stream may read ahead of the others
+	// (compile.ForceSetSwitchWindow).
+	Window uint32
 	// Warm asks the child to build the compiled module with wasmtime too and
 	// return it serialized, so a module too slow for Cranelift is killed with
 	// the compile.
@@ -108,6 +112,7 @@ type jobOpts struct {
 	CompiledDFAThreshold, BTWorkBudget, BTStackStart int
 	KeepUnreadTables, TodayFind, StartAnywhereFind   bool
 	StartAnywhereSwitchN                             int
+	GroupsWay                                        compile.GroupsWay
 }
 
 // toJobOpts is o as a job carries it. It panics when o sets anything jobOpts
@@ -122,7 +127,7 @@ func toJobOpts(o compile.CompileOptions) jobOpts {
 		ForceEngine: o.ForceEngine, LikelyMode: o.LikelyMode,
 		CompiledDFAThreshold: o.CompiledDFAThreshold, BTWorkBudget: o.BTWorkBudget, BTStackStart: o.BTStackStart,
 		KeepUnreadTables: o.KeepUnreadTables, TodayFind: o.TodayFind, StartAnywhereFind: o.StartAnywhereFind,
-		StartAnywhereSwitchN: o.StartAnywhereSwitchN,
+		StartAnywhereSwitchN: o.StartAnywhereSwitchN, GroupsWay: o.GroupsWay,
 	}
 	if !reflect.DeepEqual(j.options(), o) {
 		panic(fmt.Sprintf("tools/fuzz: compile options the compile child does not carry: %+v", o))
@@ -140,7 +145,7 @@ func (j jobOpts) options() compile.CompileOptions {
 		ForceEngine: j.ForceEngine, LikelyMode: j.LikelyMode,
 		CompiledDFAThreshold: j.CompiledDFAThreshold, BTWorkBudget: j.BTWorkBudget, BTStackStart: j.BTStackStart,
 		KeepUnreadTables: j.KeepUnreadTables, TodayFind: j.TodayFind, StartAnywhereFind: j.StartAnywhereFind,
-		StartAnywhereSwitchN: j.StartAnywhereSwitchN,
+		StartAnywhereSwitchN: j.StartAnywhereSwitchN, GroupsWay: j.GroupsWay,
 	}
 }
 
@@ -229,6 +234,9 @@ func (j compileJob) run() (compileResult, error) {
 	case jobWarm:
 		r.Wasm = j.Wasm
 	case jobStream:
+		if j.Window > 0 {
+			defer compile.ForceSetSwitchWindow(compile.ForceSetSwitchWindow(j.Window))
+		}
 		// Loaded as `regexped` loads a config file, so every load rule
 		// applies: a config the CLI refuses is never compiled here.
 		var cfg config.BuildConfig
@@ -244,6 +252,9 @@ func (j compileJob) run() (compileResult, error) {
 			}
 		}
 	case jobStreamComponent:
+		if j.Window > 0 {
+			defer compile.ForceSetSwitchWindow(compile.ForceSetSwitchWindow(j.Window))
+		}
 		var cfg config.BuildConfig
 		if cfg, err = loadYAML(j.YAML); err != nil {
 			break

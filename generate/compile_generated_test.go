@@ -554,13 +554,13 @@ func TestGeneratedCLinksEveryFunctionNoLibc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unb := config.StreamingConfig{On: true, UnboundedBuffer: kb}
+	unb := config.StreamingConfig{On: true, MaxInputBuffer: kb}
 	every := func(component, capped bool) config.BuildConfig {
 		cfg := config.BuildConfig{
 			ImportModule: "every",
 			Patterns: []config.PatternEntry{
 				{Name: "mail", Regexp: `(?<user>[a-z]+)@(?<host>[a-z.]+)`, MatchFunc: "mail_match",
-					FindFunc: "mail_find", GroupsFunc: "mail_groups", Streaming: config.StreamingConfig{On: true}},
+					FindFunc: "mail_find", GroupsFunc: "mail_groups", Batch: true, Streaming: unb},
 				{Name: "bt", Regexp: `^(aa|a)*b`, FindFunc: "bt_find", GroupsFunc: "bt_groups"},
 				{Name: "notes", Regexp: `a*b|a`, FindFunc: "notes_find"},
 				{Name: "unb", Regexp: `a\w*z|a`, FindFunc: "unb_find", Streaming: unb},
@@ -573,7 +573,7 @@ func TestGeneratedCLinksEveryFunctionNoLibc(t *testing.T) {
 				{Name: "ovl", Patterns: config.PatternSelector{Names: []string{"digits"}}, Regexps: []string{`[a-z]+`},
 					Find: "o_find", Overlapping: true},
 				{Name: "streamed", Regexps: []string{`[0-9]+`, `x\w*y|x`}, MatchAny: "s_match_any", MatchAll: "s_match_all",
-					ScanAny: "s_scan_any", ScanAll: "s_scan_all", Find: "s_find", Streaming: unb},
+					ScanAny: "s_scan_any", ScanAll: "s_scan_all", Find: "s_find", Batch: true, Streaming: unb},
 			},
 		}
 		if component {

@@ -208,9 +208,9 @@ compile-only config (no `stub_type` and no `stub_file`), which generates no sour
 | An export must not collide with a helper named after another export: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`; `<func>_init`, `_next`, `_free`, `_notes_bytes`, `_set_notes` and `rx_<func>_iter_t` for every `find_func` and `groups_func`; `<FUNC>_GROUPS` for every `groups_func`; `<find>_init`, `_free`, `_notes_bytes`, `_set_notes`, `_cache_bytes`, `_set_cache`, `rx_<find>_cache_plan_`, `rx_<find>_cache_head_`, `rx_<find>_given_at_` for a set's `find` | `c` | The C stub declares them beside the exports, with these affixes whatever the name's casing. |
 | An export must not be named `rx_<find>_cache_plan_` for a set's `find` | `rust` | The Rust stub's answer-cache sizing function. |
 | An export must not collide with an import: `_ffi_<func>` for every `match_func`, `find_func` and `groups_func`, `ffi_<cap>` for every set capability; nor with `<FUNC>_GROUPS` and `<func>_capture` for a `groups_func` | `as` | The AssemblyScript stub declares each import under that name beside the export, and a `groups_func`'s group count and capture accessor. |
-| Export names must not collide with a name a STREAMING stub declares for itself: the step and push names (`Step`, `Pushed` in Rust; `Step`, `StepKind`, `StepMatch`, `StepNeedInput`, `StepDone`, `StreamSpan` in Go; `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, `PUSH_COMPLETE` in JS, TS and AssemblyScript, plus AssemblyScript's `GROUP_UNSET`; `RX_STEP_MATCH`, `RX_STEP_NEED_INPUT`, `RX_STEP_DONE`, `RX_PUSH_COMPLETE`, `rx_stream_group_t`, `RX_GROUP_UNSET` in C), the stream errors (Go's `ErrStreamFinished`, `ErrBelowFloor`, `ErrPositionOverflow`, `ErrUnboundedBufferCap`, `ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrPendingStartsCap`, `ErrStreamStatus`; `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_UNBOUNDED_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`, `RX_ERR_PENDING_STARTS_CAP` in C and AssemblyScript, plus C's `RX_ERR_BLOCK_TOO_SMALL`), and the stub's private helpers (JS and TS: `_ex`, `_streamError`, `_streamErrors`, `_region`, `_resize`, `_drop`, `_units`, `_RxFindStream`, `_RxOneShotStream`, `_RxMatchStream`; C: `RX_STREAM_DEFINED`, `RX_STREAM_ALLOC`, `rx_stream_copy_`, `RX_STREAM_COPY_`, `RX_STREAM_MOVE_`; Rust: `rx_stream_error`; Go: `rxStreamError`) | all | Declared by a stub with a `streaming:` entry. Refused whether or not the config streams today, so turning streaming on never breaks a working config. |
+| Export names must not collide with a name a STREAMING stub declares for itself: the step and push names (`Step`, `Pushed` in Rust; `Step`, `StepKind`, `StepMatch`, `StepNeedInput`, `StepDone`, `StreamSpan` in Go; `STEP_MATCH`, `STEP_NEED_INPUT`, `STEP_DONE`, `PUSH_COMPLETE` in JS, TS and AssemblyScript, plus AssemblyScript's `GROUP_UNSET`; `RX_STEP_MATCH`, `RX_STEP_NEED_INPUT`, `RX_STEP_DONE`, `RX_PUSH_COMPLETE`, `rx_stream_group_t`, `RX_GROUP_UNSET` in C), the stream errors (Go's `ErrStreamFinished`, `ErrBelowFloor`, `ErrPositionOverflow`, `ErrInputBufferCap`, `ErrRebaseNotNow`, `ErrAttemptTooOld`, `ErrPendingStartsCap`, `ErrBadBatchSize`, `ErrStreamStatus`; `RX_ERR_STREAM_FINISHED`, `RX_ERR_BELOW_FLOOR`, `RX_ERR_POSITION_OVERFLOW`, `RX_ERR_INPUT_BUFFER_CAP`, `RX_ERR_REBASE_NOT_NOW`, `RX_ERR_ATTEMPT_TOO_OLD`, `RX_ERR_PENDING_STARTS_CAP`, `RX_ERR_BAD_BATCH_SIZE` in C and AssemblyScript, plus C's `RX_ERR_BLOCK_TOO_SMALL`), and the stub's private helpers (JS and TS: `_ex`, `_streamError`, `_streamErrors`, `_region`, `_resize`, `_drop`, `_units`, `_RxFindStream`, `_RxOneShotStream`, `_RxMatchStream`; C: `RX_STREAM_DEFINED`, `RX_STREAM_ALLOC`, `rx_stream_copy_`, `RX_STREAM_COPY_`, `RX_STREAM_MOVE_`; Rust: `rx_stream_error`; Go: `rxStreamError`) | all | Declared by a stub with a `streaming:` entry. Refused whether or not the config streams today, so turning streaming on never breaks a working config. |
 | Export names must not collide with a name the `max_memory` count declares: `rx_take`, `rx_give`, `RX_HELD`, `RX_MAX_MEMORY`, `RX_MODULE_MEMORY` (Rust); `rxMemHeld`, `rxMemTake`, `rxMemGive`, `rxMaxMemory`, `rxModuleMemory` (Go); `rx_mem_held_`, `rx_mem_take_`, `rx_mem_give_`, `rx_max_memory_`, `rx_module_memory_` (C); `_rxMemHeld`, `_rxMemTake`, `_rxMemGive`, `_RX_MAX_MEMORY`, `_RX_MODULE_MEMORY`, `_rxZeroed`, `_RX_REFUSED` (AssemblyScript) | `rust`, `go`, `c`, `as` | A merged build with `max_memory:` counts what its iterators and streams hold under these names. Refused whether or not `max_memory` is set. |
-| An export must not collide with a name a stream derives from another export that can stream (`match_func`, `find_func`, `groups_func`, every set capability): the module exports `<f>_open`, `_push`, `_finish`, `_rebase`, `_discardable`, `_next`; the stream type `<f>Stream` (Go, TS; PascalCase in AssemblyScript) or `rx_<f>_stream_t` (C); C's `<f>_step`, `<f>_close`, `<f>_set_input`, `<f>_set_notes`, `<f>_input_min`, `<f>_notes_max`, the `.c` file's statics `<f>_take_`, `<f>_give_`, `<f>_answers_`, `<f>_grow_`, `<f>_one_`, and its imports `_ffi_<f>_open` …; AssemblyScript's imports `ffi_<f>_open` …; Rust's `<f>_INPUT_LIMIT` and `<f>_NOTES_MAX` for a find stream | all | Reserved for every export that CAN stream, for the same reason. |
+| An export must not collide with a name a stream derives from another export that can stream (`match_func`, `find_func`, `groups_func`, every set capability): the module exports `<f>_open`, `_push`, `_finish`, `_rebase`, `_discardable`, `_next`; the stream type `<f>Stream` (Go, TS; PascalCase in AssemblyScript) or `rx_<f>_stream_t` (C); C's `<f>_step`, `<f>_close`, `<f>_set_input`, `<f>_set_notes`, `<f>_input_min`, `<f>_notes_max`, `<f>_batch_open`, the `.c` file's statics `<f>_take_`, `<f>_give_`, `<f>_answers_`, `<f>_grow_`, `<f>_one_`, and its imports `_ffi_<f>_open` …; AssemblyScript's imports `ffi_<f>_open` …; Rust's `<f>_INPUT_LIMIT` and `<f>_NOTES_MAX` for a find stream | all | Reserved for every export that CAN stream, for the same reason. |
 | `namespace:` must be a valid identifier and not a reserved word | all | It is interpolated verbatim into generated identifiers in Go/JS/TS/AS/C. |
 | An export must not be the blank identifier `_` | all | Shape-legal, but `pub fn _` is invalid Rust and `func _()` is invalid Go. |
 | Capture group names must be usable as identifiers, unique, and not collide after sanitising | all, when `groups_func` is set | Group names become generated constants and a name→index lookup. `regexp/syntax` accepts `(?<a>x)(?<a>y)` and `(?<host>x)(?<Host>y)`; both would collapse to one generated symbol, so this check is ours. |
@@ -222,8 +222,11 @@ compile-only config (no `stub_type` and no `stub_file`), which generates no sour
 
 Setting `groups_func` triggers capture-tracking compilation:
 - **No capture pass** — a pattern whose one capture group is the whole match, or the match less a literal prefix and suffix, reads the group off the match the find reports: `(a+)$`, `<([^>]+)>`, `\b(\w+)\b`, `(a+?)b`. `--verbose` says "one capture … (no capture pass)"
-- **TDFA engine** — used when the pattern has no non-greedy quantifiers, no `(?m)` line anchors or end-of-text `$`/`\z`, no word boundaries, and no ambiguous alternations (Laurikari's tagged DFA, O(n)): `(a*)(a*)`, `(\S+)\s+(\S+)`, `(.*)(foo)`, `^(a+)b`
-- **Backtracking engine** — used automatically for patterns that are not TDFA-eligible (e.g. `((a)|(ab))`, `(a+?)(b+)`, `\b(\w+)=(\w+)`, `(a+)(b)$`); see [engines.md](engines.md#engine-selection)
+- **One read** — most other patterns: the automaton a stream's `groups_func` runs reads the text once and fills the groups as it goes, with no find before it: `(\d+)-(\d+)`, `"([^"]*)": "([^"]*)"`, `(?m)^(\S+) (ERROR|WARN) (.*)`
+- **The find, then one pass over the match** — where the find goes straight to a literal inside the match, or starts from the end of the text: `(\w+)=(\w+)`, `(\d{2}):(\d{2})`, `(\w+)\.(\w+)$`
+- The two engines below, where that automaton is over 4,096 states (16,384 in Unicode mode; a written `max_dfa_states` replaces both), and Backtracking alone under `max_dfa_states: 0`:
+  - **TDFA engine** — used when the pattern has no non-greedy quantifiers, no `(?m)` line anchors or end-of-text `$`/`\z`, no word boundaries, and no ambiguous alternations (Laurikari's tagged DFA, O(n))
+  - **Backtracking engine** — used for patterns that are not TDFA-eligible; see [engines.md](engines.md#engine-selection)
 
 Setting only `match_func` and/or `find_func` uses the **DFA engine**. Capture groups are stripped from the pattern before compilation.
 
@@ -238,7 +241,7 @@ is ever left out of `find` or the scan pair to make a build succeed.
 
 | Key | Default | Bounds | Past it |
 |---|---|---|---|
-| `max_dfa_states` | 1,024 (16,384 in Unicode mode) | every DFA/TDFA: a single pattern's, a set member's, a set bucket's | Backtracking |
+| `max_dfa_states` | 1,024 (16,384 in Unicode mode) | every DFA/TDFA: a single pattern's, a set member's, a set bucket's. Written, it also replaces the 4,096 (16,384) states of a `groups_func`'s automaton | Backtracking; a `groups_func`: the TDFA, else Backtracking |
 | `max_bt_instructions` | 20,000 | a Backtracking program | compile error naming `max_bt_instructions` (and `max_dfa_states`, when raising it would keep the pattern on a DFA) |
 | `max_tdfa_regs` | 32 | a TDFA's capture registers | Backtracking |
 | `max_set_bucket_size` | 128 bytes per `max_dfa_states` state | one set bucket's table | the member goes to another bucket (more buckets, a dearer walk) |
@@ -299,7 +302,7 @@ is unaffected; `examples/wasmtime/go/sql-injection` sets one. See
 [complexity.md](complexity.md) for every per-input-byte memory cost.
 
 It warns too, once per entry, for a [streaming](streaming.md) find with
-`unbounded_buffer` when no cap is set: each stream keeps at most that many
+`max_input_buffer` when no cap is set: each stream keeps a bounded number of
 bytes plus their notes, but nothing limits all the open streams together.
 
 ```yaml
@@ -725,32 +728,35 @@ the entry it is written on.
 ```yaml
 streaming: true                  # on, every setting at its default ({} is the same)
 streaming:
-  unbounded_buffer: 64KiB        # allows a pattern whose read-past is unbounded; the per-stream cap
-                                 #   (an overlapping set's find: the cap on its pending match starts)
-  max_input_buffer: 1MiB         # a find stream's input buffer (at least the read-past K + 4 bytes, at most 4 GiB − 1)
-  results_per_call: 16           # results one step collects (default 1; the results area at most 2 GiB − 1)
+  max_input_buffer: 64KiB        # the most bytes one find stream keeps for a match not decided yet, 4 bytes to
+                                 #   4 GiB − 1 (an overlapping set's find: the cap on its pending match starts)
   max_states: 8192               # every streaming automaton (default 4,096; 16,384 in Unicode mode; at most 65,536)
-  set_switch_window: 4KiB        # a set's find, not overlapping: how far one automaton may read ahead (default 4 KiB)
 ```
 
-Load errors, each naming the entry and line: an unknown setting; `true` or a
-size of 0 for `unbounded_buffer`; `max_input_buffer` under 4 bytes or over 4 GiB − 1; `max_states` over 65,536;
-`results_per_call` over 268,435,455 on a pattern or 178,956,970 on a set (its
-results area, 8 or 12 bytes a result — 8 per group for a `groups_func` — over
-2 GiB − 1);
-`set_switch_window` of 0; a setting where it cannot act (`unbounded_buffer`,
-`max_input_buffer`, `results_per_call` without a find stream,
-`set_switch_window` outside a set's `find`, or on an `overlapping: true` one); `streaming:` on a pattern with no
-`match_func`, `find_func` or `groups_func`; `hints: [batch-find]`, or a
-set's `prefer-match` / `prefer-no-match` on a streaming entry; `anchor_literal:`
-where no export would scan for it. Compile errors: an automaton over
-`max_states`; a find stream whose state block and results area together pass
-2 GiB − 1; a pattern whose read-past is unbounded with no
-`unbounded_buffer`; an overlapping streaming set with a member whose match can
-grow without bound and no `unbounded_buffer`, or an `unbounded_buffer` below
-what its members need at the least (16 bytes × (2 + 2 per member + 2 per
-member that can match empty in Unicode mode)); `max_input_buffer` under K + 4 (K is what `compile
---verbose` reports as "reads up to K B past a match"); a streaming
+`batch: true`, beside `streaming:` on the same entry, lets the caller open the
+entry's find streams with a batch size: how many results the stub takes from
+the module in one call ([streaming.md](streaming.md#several-results-per-call-batch-true)).
+
+Load errors, each naming the entry and line: an unknown setting, and the
+settings that no longer exist (`unbounded_buffer`, `results_per_call`,
+`set_switch_window`), with what to write instead; `true` for
+`max_input_buffer`, or a size under 4 bytes or over 4 GiB − 1; `max_states`
+over 65,536; a setting where it cannot act (`max_input_buffer` and
+`batch: true` without a find stream; `batch: true` without `streaming:`);
+`streaming:` on a pattern with no `match_func`, `find_func` or `groups_func`;
+`hints: [batch-find]` on a streaming entry; `prefer-match` / `prefer-no-match`
+on a streaming set, or on a streaming pattern with neither `find_func` nor
+`groups_func`;
+`anchor_literal:` where no export would scan for it. Compile errors: an automaton over
+`max_states`; no `max_input_buffer` where what a stream keeps can grow without
+end — a `find_func` whose match can have any length, a `groups_func` that takes
+the find first and whose match can ([streaming.md](streaming.md#what-streams)),
+a set member that reads past a match without bound, an overlapping set's member
+whose match can have any length; a `max_input_buffer` too small: on a
+`groups_func` of one read or a set's `find`, under K + 4 (K is what `compile --verbose=full`
+reports as "reads up to K B past a match"), on an overlapping set's `find`,
+under what its members need at the least (16 bytes × (2 + 2 per member + 2 per
+member that can match empty in Unicode mode)); a streaming
 `groups_func` on a pattern with no capture group that can take part in a
 match. A `groups_func` on a streaming pattern streams; for a whole-input
 groups search beside a stream, put it on an entry of its own without
@@ -1091,7 +1097,7 @@ sets:
 $ regexped check --verbose
 email  find    Compiled DFA  linear                   scan: SIMD literal                  memory: grows with input: per-search notes
 word   find    Compiled DFA  switch → start-anywhere  scan: Shufti or scalar first bytes  memory: grows with input: per-search notes
-kv     groups  Backtracking  switch → start-anywhere  scan: SIMD literal                  memory: grows with input: per-search notes, Backtracking frame stack, Backtracking fallback memo
+kv     groups  Compiled DFA  switch → start-anywhere  scan: SIMD literal                  memory: grows with input: per-search notes
 set s  find    2 members     frontend scalar          0 buckets, 2 split out              memory: grows with input: per-search notes
 ```
 
@@ -1099,7 +1105,7 @@ set s  find    2 members     frontend scalar          0 buckets, 2 split out    
 |---|---|---|
 | 1 | name (or the regexp, unnamed) | `set` and its name |
 | 2 | exports: `match`, `find`, `groups` | capabilities |
-| 3 | engine, or `specialised body` / `none` | member count |
+| 3 | engine, `one read` (a `groups` alone that needs no find), or `specialised body` / `none` | member count |
 | 4 | the search behind `find` and `groups` (below) | literal frontend |
 | 5 | how that search finds candidate starts (`scan:`) | buckets, and members split out to their own search |
 | 6 | `memory: constant`, or what grows with the input | the same |
@@ -1131,24 +1137,23 @@ The same config, abridged to one pattern and the set:
 
 ```
 $ regexped check --verbose=full
-Module: standalone module, 46415 bytes, 512.0 KiB of tables, max_memory 16.0 MiB
+Module: standalone module, 44227 bytes, 448.0 KiB of tables, max_memory 16.0 MiB
 
 Patterns (3)
   …
   kv                   (\w+)=(a+|ab)c
     mode:   byte
     exports: groups
-    engine: Backtracking — captures present but TDFA-ineligible (non-greedy quantifier, line anchor, word boundary or ambiguous alternation)
+    engine: Compiled DFA — no captures; promoted to direct-index dispatch
     search: switch → start-anywhere — not provably linear
+    groups: the find, then one pass over the match: the find goes straight to a literal, behind a loop one read would step through; 8 states, 7 byte classes
     scan:   SIMD literal — prefix scan: hybrid SIMD, 1-byte prefix
     limit:  DFA states 7 of 1024
-    size:   tables 7259 B, code 6367 B
-    memory: grows with input: per-search notes, Backtracking frame stack, Backtracking fallback memo
+    size:   tables 7771 B, code 3811 B
+    memory: grows with input: per-search notes
       input copy [groups, caller memory] len B, every call — 1KiB 1.0 KiB, 64KiB 64.0 KiB, 1MiB 1.0 MiB, 16MiB 16.0 MiB
       per-search notes [groups, caller memory] (len + 1) × 2 B, once a search arms — 1KiB 2.0 KiB, 64KiB 128.0 KiB, 1MiB 2.0 MiB, 16MiB 32.0 MiB
-      Backtracking frame stack (capture) [groups, module memory] max(65536, 2 × (len + 1) × 32) B, during a call — 1KiB 64.1 KiB, 64KiB 4.0 MiB, 1MiB 64.0 MiB, 16MiB 1.0 GiB
-      Backtracking fallback memo (capture) [groups, module memory] (len + 1) × 1 B, once its work budget trips — 1KiB 1.0 KiB, 64KiB 64.0 KiB, 1MiB 1.0 MiB, 16MiB 16.0 MiB
-      largest input under max_memory: groups 231.0 KiB
+      largest input under max_memory: groups 5.1 MiB
     opts:   find: switch — not provably linear, literal-anchored find (SIMD literal scan + backward DFA), u8 state ids
 
 Set "s"
@@ -1176,8 +1181,8 @@ can need, not what a given input uses — computed at compile time from the same
 sizing the stubs use; nothing is measured. A Backtracking frame stack's
 ceiling is, per position, one frame for each alternation the longest path
 through the program without consuming a byte passes, doubled for the way the
-stack grows; real inputs usually stay well below it (`(?:(a)|(a?b))*?c` over
-64 KiB of `a`: 2.3 MB taken, 12.8 MB the sum of its ceilings). A Backtracking
+stack grows; real inputs usually stay well below it (`(?:(a)|(a?b))*?c` on
+Backtracking, over 64 KiB of `a`: 2.3 MB taken, 12.8 MB the sum of its ceilings). A Backtracking
 program with no alternation pushes no frame, so its stack keeps the bytes it
 is given at entry: a fixed size, listed but not counted as growing. A set's
 `set buffers` — the tuples, gate array, scratch descriptor and bitmap a
@@ -1218,7 +1223,7 @@ does not cap.
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "level": "brief",
   "patterns": [ { "name": "…", "exports": ["find"], "engine": "…", "find": "…",
                   "switch_to": "…", "scan": "…", "memory": "…" } ],
@@ -1237,14 +1242,13 @@ fields left out, so a script written against `brief` works on `full`.
 A streaming export shows as `find(stream)` / `match(stream)` in the brief
 report. The full report gives each stream a `stream:` line (`streams` in JSON):
 its shape (one-shot or find), its automaton's states and byte classes, the
-state block and answer area per open stream, and for a find stream the bytes it
-reads past a match (K), the smallest input buffer (K + 4), its
-`max_input_buffer`, and with `unbounded_buffer` the notes per kept byte and the
-largest notes buffer one stream asks for.
+state block and answer area per open stream, and for a find stream when it
+reports a match, the most bytes it keeps or reads past one (K), its smallest
+input buffer, its `max_input_buffer`, and the notes it keeps per byte.
 
 `schema` is the structure's version. It changes only on a BREAKING change — a
 field renamed or removed, or a field's meaning or values changed — and a new
-field does not change it, so a script can check `.schema == 1` and fail loudly
+field does not change it, so a script can check `.schema == 2` and fail loudly
 instead of reading a field that is no longer there. For example, a CI gate on
 Backtracking anywhere in the module — a pattern on it, a find whose switch
 hands over to it, or a set member on it. A pattern's `engine` alone misses the
@@ -1254,7 +1258,7 @@ which only the full report carries:
 
 ```sh
 regexped check --verbose=full --verbose-format=json > report.json &&
-  jq -e '.schema == 1 and ([.patterns[], .sets[] | .memory_ceilings[]?
+  jq -e '.schema == 2 and ([.patterns[], .sets[] | .memory_ceilings[]?
          | select(.what | startswith("Backtracking"))] | length == 0)' report.json
 ```
 

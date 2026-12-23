@@ -226,7 +226,7 @@ func TestStreamReproducesPlanNumbers(t *testing.T) {
 	}
 	sc := cfg.Sets[0]
 	sc.Streaming = config.StreamingConfig{On: true}
-	sc.Streaming.UnboundedBuffer, _ = config.ParseMemorySize("64KB")
+	sc.Streaming.MaxInputBuffer, _ = config.ParseMemorySize("64KB")
 	sc.Find, sc.Overlapping, sc.Hints = "f", false, nil
 	ss, err := buildStreamSet(cfg, sc)
 	if err != nil {
